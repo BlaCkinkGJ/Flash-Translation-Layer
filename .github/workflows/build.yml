@@ -212,3 +212,19 @@ jobs:
       with:
         name: coverage-rust-lcov
         path: coverage-rust.lcov
+
+  # The completion handshake is the one place where a thread signals another,
+  # and a lost wakeup hangs the caller rather than failing a test. Loom replaces
+  # the scheduler, so the same `finish` and `wait` the device callbacks run are
+  # explored over every interleaving. No extra tooling beyond the pin.
+  loom-model:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: pin the rust toolchain
+      run: |
+        version=$(sed -n 's/.*--default-toolchain \([^ ]*\).*/\1/p' docker/Dockerfile)
+        rustup toolchain install "$version" --profile minimal --component clippy --component rustfmt
+        rustup default "$version"
+    - name: make cargo-loom
+      run: make cargo-loom

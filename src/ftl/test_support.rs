@@ -246,8 +246,10 @@ pub struct CoreFixture {
     pub dev: *mut device,
     pub pgftl: Box<PageFtl>,
     /// The operations installed for the fixture's life: the ramdisk's, with
-    /// [`keep_geometry_open`] in place of its `open`.
-    ops: Box<device_operations>,
+    /// [`keep_geometry_open`] in place of its `open`. Held as a raw pointer
+    /// because the device keeps a pointer to it, and moving a `Box` retags what
+    /// it points at, which Miri rejects once the device reads it.
+    ops: *mut device_operations,
     /// The operations to restore on drop.
     saved_ops: *const device_operations,
 }
@@ -282,14 +284,14 @@ impl CoreFixture {
 
         let saved_ops = unsafe { (*dev).d_op };
         let real = unsafe { &*saved_ops };
-        let ops = Box::new(device_operations {
+        let ops = Box::into_raw(Box::new(device_operations {
             open: Some(keep_geometry_open),
             write: real.write,
             read: real.read,
             erase: real.erase,
             close: real.close,
-        });
-        unsafe { (*dev).d_op = &*ops };
+        }));
+        unsafe { (*dev).d_op = ops };
 
         CoreFixture {
             dev,
@@ -345,6 +347,7 @@ impl Drop for CoreFixture {
             (*self.dev).d_op = self.saved_ops;
             assert_eq!(ffi_ramdisk_close(self.dev), 0);
             assert_eq!(ffi_device_module_exit(self.dev), 0);
+            drop(Box::from_raw(self.ops));
         }
     }
 }
