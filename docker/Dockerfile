@@ -20,7 +20,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh \
-    && sh /tmp/rustup.sh -y --profile minimal --default-toolchain 1.99.1
+    && sh /tmp/rustup.sh -y --profile minimal --default-toolchain 1.100.1
 
 RUN chsh -s $(which zsh)
 RUN pip3 install lizard==1.17.0

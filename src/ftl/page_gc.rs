@@ -691,11 +691,8 @@ mod tests {
         assert!(f.gc_bit(0));
 
         // Nothing was relocated: both LPNs still point into segment 0.
-        for lpn in 0..2 {
-            assert_eq!(
-                f.pgftl.trans_map[lpn],
-                device_address::from_segment_page(0, lpn as u32).lpn
-            );
+        for (lpn, entry) in f.pgftl.trans_map[..2].iter().enumerate() {
+            assert_eq!(*entry, device_address::from_segment_page(0, lpn as u32).lpn);
         }
         assert_eq!(f.free(1), PAGES_PER_SEGMENT as i32);
     }

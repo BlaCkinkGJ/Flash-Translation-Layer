@@ -341,18 +341,16 @@ fn checkpoint_save(pgftl: &PageFtl, path: &str) -> io::Result<()> {
     buffer.extend_from_slice(&(pages_per_segment as u64).to_le_bytes());
     buffer.extend_from_slice(&(entries as u64).to_le_bytes());
     buffer.extend_from_slice(&0u32.to_le_bytes());
-    for lpn in 0..entries {
-        buffer.extend_from_slice(&pgftl.trans_map[lpn].to_le_bytes());
+    for entry in &pgftl.trans_map[..entries] {
+        buffer.extend_from_slice(&entry.to_le_bytes());
     }
-    for segnum in 0..nr_segments {
+    for segment in &pgftl.segments[..nr_segments] {
         // The programmed pages of a segment are the pages below its free page
         // count, so the count is enough to rebuild `use_bits`. It is clamped
         // into that range, because the load refuses a file outside it and a
         // counter the FTL itself broke must not make every mapping in the file
         // unreadable.
-        let free = pgftl.segments[segnum]
-            .free_pages()
-            .clamp(0, pages_per_segment as i32);
+        let free = segment.free_pages().clamp(0, pages_per_segment as i32);
         buffer.extend_from_slice(&(free as u32).to_le_bytes());
     }
 
@@ -523,10 +521,9 @@ fn checkpoint_load(pgftl: &mut PageFtl, path: &str) -> io::Result<bool> {
         free_pages.push(free);
     }
 
-    for lpn in 0..entries {
+    for (lpn, slot) in pgftl.trans_map[..entries].iter_mut().enumerate() {
         let offset = lpn * size_of::<u32>();
-        let entry = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap());
-        pgftl.trans_map[lpn] = entry;
+        *slot = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap());
     }
     pgftl.alloc_segnum = alloc_segnum;
     restore_segments(pgftl, &free_pages);
@@ -1116,8 +1113,7 @@ mod tests {
 
         let pgftl = f.pgftl.as_mut();
         let mut bitmaps = Vec::new();
-        for segnum in 0..=NR_SEGMENTS {
-            let segment = &pgftl.segments[segnum];
+        for segment in &pgftl.segments[..=NR_SEGMENTS] {
             assert!(!segment.use_bits.is_empty());
             assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32);
             assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 0);
@@ -1319,10 +1315,8 @@ mod tests {
         pgftl.segments[0].nr_valid_pages.store(1, Ordering::SeqCst);
         pgftl.gc_list.insert(0, 0);
         set_bit(&mut pgftl.gc_seg_bits, 0);
-        for segnum in 0..SEGMENTS {
-            pgftl.segments[segnum]
-                .nr_free_pages
-                .store(0, Ordering::SeqCst);
+        for segment in &pgftl.segments[..SEGMENTS] {
+            segment.nr_free_pages.store(0, Ordering::SeqCst);
         }
         assert!(!unsafe { f.with_failing_read(|f| gc_thread_iteration(f.pgftl.as_mut(), false)) });
 
@@ -1677,12 +1671,11 @@ mod tests {
         let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
         assert_eq!(unsafe { open(&mut f.pgftl, name_c.as_ptr(), FLAGS) }, 0);
         let pgftl = f.pgftl.as_mut();
-        for lpn in 0..pgftl.map_entries() {
-            assert_eq!(pgftl.trans_map[lpn], PADDR_EMPTY);
+        for entry in &pgftl.trans_map[..pgftl.map_entries()] {
+            assert_eq!(*entry, PADDR_EMPTY);
         }
         assert_eq!(pgftl.alloc_segnum, 0);
-        for segnum in 0..NR_SEGMENTS {
-            let segment = &pgftl.segments[segnum];
+        for segment in &pgftl.segments[..NR_SEGMENTS] {
             assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32);
             assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 0);
         }
@@ -1773,12 +1766,8 @@ mod tests {
             let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
             assert_eq!(unsafe { open(&mut f.pgftl, name_c.as_ptr(), FLAGS) }, 0);
             let pgftl = f.pgftl.as_mut();
-            for lpn in 0..pgftl.map_entries() {
-                assert_eq!(
-                    pgftl.trans_map[lpn], PADDR_EMPTY,
-                    "case {} entry {}",
-                    index, lpn
-                );
+            for (lpn, entry) in pgftl.trans_map[..pgftl.map_entries()].iter().enumerate() {
+                assert_eq!(*entry, PADDR_EMPTY, "case {} entry {}", index, lpn);
             }
             assert_eq!(pgftl.alloc_segnum, 0, "case {index}");
             assert_eq!(
@@ -2007,8 +1996,7 @@ mod tests {
         );
 
         // The device never saw a request: the segments are untouched.
-        for segnum in 0..NR_SEGMENTS {
-            let segment = &pgftl.segments[segnum];
+        for segment in &pgftl.segments[..NR_SEGMENTS] {
             assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32);
             assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 0);
         }
