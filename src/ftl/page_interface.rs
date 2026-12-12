@@ -600,8 +600,8 @@ mod tests {
         assert_eq!(last_lpn - first_lpn + 1, 13);
 
         let mut blocks = Vec::new();
-        for lpn in 0..=last_lpn {
-            let paddr = device_address::from(f.pgftl.trans_map[lpn]);
+        for (lpn, entry) in f.pgftl.trans_map[..=last_lpn].iter().enumerate() {
+            let paddr = device_address::from(*entry);
             if lpn < first_lpn {
                 assert_eq!(paddr.lpn, PADDR_EMPTY, "lpn {} stays unmapped", lpn);
                 continue;
