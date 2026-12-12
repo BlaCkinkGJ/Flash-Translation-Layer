@@ -60,12 +60,12 @@ env_logger = "0.11"
 libc = "0.2"
 
 [dev-dependencies]
-# The concurrency model checker. `make loom` builds the crate with
+# The concurrency model checker. `make cargo-loom` builds the crate with
 # `RUSTFLAGS=--cfg loom` and runs the model tests, which drive the completion
 # handshake through Loom's scheduler instead of pthreads.
 loom = "0.7"
 
 [lints.rust]
-# `cfg(kani)` marks verification harnesses, and `cfg(loom)` the model tests.
-# Neither is a feature, so cargo has to be told they are known.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(loom)"] }
+# `cfg(loom)` marks the model tests. It is not a feature, so cargo has to be
+# told it is known.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

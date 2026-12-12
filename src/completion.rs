@@ -1,5 +1,5 @@
 //! The handshake between an I/O completion callback and the thread waiting on
-//! it, written once so three checkers drive the same code: Miri, Loom and Kani.
+//! it, in one place so the Loom model can drive the code that ships.
 //!
 //! A request carries its own mutex, condition variable and finished word,
 //! because C reads them directly (`struct device_request` in
@@ -9,9 +9,7 @@
 //!
 //! Under `cfg(loom)` the model tests at the bottom instantiate the same
 //! [`finish`] and [`wait`] over Loom primitives, so the interleavings Loom
-//! explores are the ones that run in production, not a copy of them. Under
-//! `cfg(kani)` the lock is a no-op, because a harness checks one thread and
-//! the protocol itself is Loom's job.
+//! explores are the ones that run in production, not a copy of them.
 
 /// The lock, the condition variable and the finished word of one request.
 pub trait Completion {
@@ -21,9 +19,14 @@ pub trait Completion {
     where
         Self: 'a;
 
+    /// Take the lock.
     fn lock<'a>(&'a self) -> Self::Guard<'a>;
+    /// Wait on the condition variable, which releases the lock while it waits
+    /// and returns it held.
     fn cond_wait<'a>(&'a self, guard: Self::Guard<'a>) -> Self::Guard<'a>;
+    /// Release the lock.
     fn unlock(&self, guard: Self::Guard<'_>);
+    /// Wake one waiter.
     fn cond_signal(&self);
     /// Read the finished word. Only called while the lock is held.
     fn finished(&self) -> bool;
@@ -32,7 +35,9 @@ pub trait Completion {
 }
 
 /// Signal the waiter, then mark the request finished, under the lock. C's
-/// `page_ftl_read_end_rq` and `page_ftl_write_end_rq` do exactly this.
+/// `page_ftl_read_end_rq` does exactly this (`ftl/page/page-read.c:36-41`).
+/// The write callback only frees its scratch page, and nothing waits on a
+/// write.
 ///
 /// The signal is skipped when the request is already finished, so a second
 /// callback cannot lose a wakeup a waiter still needs.
@@ -61,12 +66,6 @@ pub fn wait<C: Completion>(completion: &C) {
 /// [`device_request`]: crate::device::device_request
 pub struct RawCompletion(pub *mut crate::device::device_request);
 
-// The pointer outlives this value, and the protocol is what makes concurrent
-// use sound.
-unsafe impl Send for RawCompletion {}
-unsafe impl Sync for RawCompletion {}
-
-#[cfg(not(kani))]
 impl Completion for RawCompletion {
     type Guard<'a> = ();
 
@@ -104,27 +103,6 @@ impl Completion for RawCompletion {
             core::sync::atomic::AtomicI32::from_ptr((*self.0).is_finish.get())
                 .store(1, core::sync::atomic::Ordering::SeqCst)
         };
-    }
-}
-
-/// The single threaded form. A Kani harness has one thread, so the lock has
-/// nothing to order, and the finished word still moves because the harness
-/// reads it.
-#[cfg(kani)]
-impl Completion for RawCompletion {
-    type Guard<'a> = ();
-
-    fn lock(&self) {}
-    fn cond_wait(&self, _guard: ()) {}
-    fn unlock(&self, _guard: ()) {}
-    fn cond_signal(&self) {}
-
-    fn finished(&self) -> bool {
-        unsafe { *(*self.0).is_finish.get() != 0 }
-    }
-
-    fn set_finished(&self) {
-        unsafe { *(*self.0).is_finish.get() = 1 };
     }
 }
 
