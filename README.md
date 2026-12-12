@@ -32,7 +32,9 @@ These documents cover the parts this README does not:
 
 [AGENTS.md](AGENTS.md) is the machine-readable guide, and it holds the
 authoritative repository layout. Read it before sending a patch: it names the
-build and test targets and the conventions a change has to follow.
+build and test targets and the conventions a change has to follow. The rules
+for the code beside them live in per-directory `AGENTS.md` files under `src/`,
+`include/` and `tools/`.
 
 The tree, in one table:
 

@@ -59,7 +59,8 @@ recording which C source used to hold the implementation and when it went.
 
 ## The `ffi_` naming rule
 
-Every symbol the archive exports carries the `ffi_` prefix (`AGENTS.md:75`).
+Every symbol the archive exports carries the `ffi_` prefix
+(`include/AGENTS.md:19-20`).
 There are 47 `#[no_mangle]` functions in `src/`, 46 of them prefixed. The
 prefix marks the C ABI surface, so it is greppable as one pattern and cannot
 collide with a Rust-native name in the same module. A header and the module
@@ -77,7 +78,7 @@ pub extern "C" fn crc32(buf: *const c_void, size: usize, initial: u32) -> u32 {
 
 It is declared the same way in `include/crc32.h:29`. Renaming it would break
 every existing consumer for no gain, so the exception is recorded in
-`AGENTS.md:75` rather than quietly patched.
+`include/AGENTS.md:19-20` rather than quietly patched.
 
 Nothing forces the two sets to be equal, and they are not. The counts, all
 from the same tree:
@@ -104,7 +105,7 @@ declaration for those would be a promise to a consumer that does not exist.
 
 A struct both sides read by offset stays `#[repr(C)]` and has its offsets
 asserted on both sides, so a drift fails a build instead of corrupting memory
-at runtime (`AGENTS.md:77-80`). The mirrors are:
+at runtime (`include/AGENTS.md:21-24`). The mirrors are:
 
 | Type | Header | Rust |
 | --- | --- | --- |
@@ -225,7 +226,7 @@ the tree, which is why `gcc` is the only compiler a Linux build needs
 
 The C++ half of the wrapper is not exercised by any target, because no C++
 source lives here and the build deliberately needs no `g++`
-(`AGENTS.md:74`). It is checked by hand: a translation unit including all
-thirteen headers compiles clean under
+(`include/AGENTS.md:18`). It is checked by hand: a translation unit including
+all thirteen headers compiles clean under
 `g++ -std=c++17 -Wall -Wextra -Werror`. `docs/guards.md` records the same
 check.

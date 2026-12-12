@@ -72,53 +72,16 @@ cargo profile. `USE_LOG_SILENT=1` silences the info logs (`silent`) and
 `USE_LEGACY_RANDOM=1` takes the legacy generator (`legacy-random`). The switches
 live in the `Makefile`, which is authoritative.
 
-`ftl.yaml` holds the page FTL's three GC tuning values and one geometry
-section per backend (`ramdisk`, `zone`, `bluedbm`, `raspberry`, `default`).
-`make config` regenerates `src/ftl_config.rs` and `include/ftl-config.h`, both
-committed so `cargo build` needs no Python. `make check-config` fails with a
-diff when either is stale and runs the generator's tests. A `USE_*_DEVICE`
-switch selects a section along with its cargo feature. For a C consumer the
-Makefile passes one `-DFTL_BACKEND_<NAME>`, and an explicit `-DDEVICE_NR_*`
-still wins. `PAGE_FTL_CACHE_SIZE` and `PAGE_FTL_USE_GLOBAL_RWLOCK` are gone
-with the port and are not keys.
+`ftl.yaml` is the source of truth the generator reads. Its rules, and the
+`make config` / `make check-config` contract over the two committed files it
+generates, are in `tools/AGENTS.md`.
 
 ## Code Style
 
-### C headers (`include/*.h`, Linux-kernel style, see `.clang-format`)
-
-- Tabs, width 8, column limit 80. Allman braces for functions, K&R-like for
-  control flow. Pointer alignment right (`int *p`). `make format` runs
-  clang-format against `.clang-format` over `include/*.h`.
-- A header declares only what `libftl_rust.a` exports or what a C consumer
-  needs to read it, and a declaration goes in the same change that deletes its
-  implementation.
-- Every `.h` carries the doxygen `@file @brief @author @version @date` block, a
-  `#ifndef FOO_H` guard, and `extern "C"` around public declarations, so a C++
-  consumer links them. No C++ source lives here, so the build needs no `g++`.
-- Every exported symbol carries the `ffi_` prefix. `crc32` (`src/crc32.rs`,
-  `include/crc32.h`) predates the migration and keeps its plain name.
-- A struct both sides see stays `#[repr(C)]` with its offsets asserted on both
-  sides: `include/device.h`, `include/flash.h`, `include/list.h` and
-  `include/lru.h` against `src/device/mod.rs`, `src/flash.rs`, `src/list.rs` and
-  `src/lru.rs`. Drift breaks a build, not memory at runtime.
-- Logging: one JSON object per line from the Rust side (`src/log.rs`), silenced
-  by `USE_LOG_SILENT=1`. `include/log.h` is what a C consumer uses.
-- Concurrency and warnings: `struct device` and `struct device_request` embed
-  `pthread_mutex_t` / `pthread_cond_t` that Rust locks behind, and a header
-  line has to keep `make consumer-check`'s `-Wall -Wextra -Werror` clean.
-
-### Rust
-
-- `src/lib.rs` is the crate root, built as `staticlib` (what C links) and
-  `rlib` (what `tests/` link). Edition 2021. Dependencies: `log`, `env_logger`
-  (wrapped by `src/log.rs`) and `libc` for the C ABI types. `RUST_LOG` filters.
-- `cargo clippy --all-targets -- -D warnings` is a build blocker and is the
-  `-Werror` policy now that no C source is compiled here.
-- Every C-visible symbol sits in an `extern "C"` function beside the native code
-  it wraps, and documents its safety contract.
-- Rust formatting is rustfmt's, at its default width of 100 columns.
-  `make cargo-fmt` runs `cargo fmt --all -- --check` and is a build blocker, so
-  run `cargo fmt --all` instead of wrapping by hand.
+C headers follow [include/AGENTS.md](include/AGENTS.md), everything under `src/`
+follows [src/AGENTS.md](src/AGENTS.md), and `ftl.yaml` follows
+[tools/AGENTS.md](tools/AGENTS.md). All three are normative, and the nearest
+file wins over this one where the two speak.
 
 ## Testing
 
@@ -138,28 +101,8 @@ in #153.
 
 ## Project Conventions
 
-### Adding a new device backend
-
-Implement it in `src/device/<name>.rs`, add a `USE_<NAME>_DEVICE` switch, a
-geometry section in `ftl.yaml` (then run `make config`), a `DEVICE_LIBS` entry
-(the library the backend binds) and a cargo feature mirroring the existing
-ones, wire the entry into the table in `src/device/mod.rs`, declare its `ffi_`
-pair in a header under `include/`, and add a Rust test beside the backend.
-
-### Adding a new FTL policy
-
-New module under `src/ftl/`, declared in `src/ftl/mod.rs`. Register its C ABI
-entry point in `src/ftl/page_interface.rs` and declare it in `include/page.h`
-when C calls it. Keep allocation, GC ownership and locking in one place, with
-Rust owning the FTL state and the device IO.
-
-### Mixing Rust
-
-New Rust modules go in `src/`, re-exported from `src/lib.rs`. A C caller
-reaches them through `extern "C"` declarations in a header under `include/`,
-which stays the ABI contract: Rust owns the logic and the IO. That header
-follows the rules above, the `ffi_` prefix, the wrapper and the layout
-assertions both sides, and a Rust-only type carries no repr at all.
+The recipes for a new device backend, a new FTL policy and mixing Rust live in
+[src/AGENTS.md](src/AGENTS.md), beside the code they change.
 
 ## Permissions
 
@@ -187,16 +130,18 @@ flawfinder, lizard) is the first line of review.
 
 ## Maintenance
 
-- This file is living documentation. Update it in the same PR that changes a
-  build flag, target, test, or convention.
-- Keep under ~200 lines. If it grows, split it into per-directory `AGENTS.md`
-  files (e.g. `src/device/AGENTS.md` for backend specifics). Test the file: ask
-  an AI assistant to do a common task using only it, and fix what it gets wrong.
+- These files are living documentation. Update the one that owns the rule in
+  the same PR that changes a build flag, target, test, or convention.
+- Keep this file under ~200 lines. A rule that belongs to one directory goes
+  in that directory's `AGENTS.md` (`src/`, `include/`, `tools/` today) rather
+  than here. Test the files: ask an AI assistant to do a common task using only
+  them, and fix what it gets wrong.
 
 ## AI work instructions (orchestrator only)
 
 **These govern the orchestrating agent alone.** A sub agent follows the single
-task brief it is handed, plus the rest of this file. The orchestrator may
+task brief it is handed, plus the rest of this file and the `AGENTS.md` beside
+the code it touches. The orchestrator may
 commit, push, create branches and worktrees and merge pull requests once the
 gates below are met, without asking, as the one exception to `Ask before`.
 
@@ -215,7 +160,8 @@ the lines the pull request adds or changes must reach 90 per cent, measured by
 intersecting `git diff <base>...HEAD` with the per line hits from
 `cargo llvm-cov --all-targets --lcov`. Open the pull request with `Closes #N`
 and a title naming the task, then review it with at least three agents, one
-axis each: standards (`/skill:code-review` against this file), spec (the issue
+axis each: standards (`/skill:code-review` against this file and the
+per-directory `AGENTS.md` files), spec (the issue
 body against the diff) and correctness and lean (`/skill:ponytail-review`).
 Fix what they find, repeat until a round finds nothing meaningful, rejecting a
 finding that contradicts a documented convention by quoting it. Merge once the
@@ -224,14 +170,15 @@ checks are green, the findings are settled and the coverage gate holds.
 **Standing rules.**
 
 - The cutover is done: every implementation is Rust, and the C surface is the
-  exported ABI headers in `include/`. New C ABI symbols carry the `ffi_` prefix,
-  dead C sources and the declarations of deleted symbols are deleted with them.
+  exported ABI headers in `include/`, whose rules are `include/AGENTS.md`. New C
+  ABI symbols carry the `ffi_` prefix, dead C sources and the declarations of
+  deleted symbols are deleted with them.
 - No semicolons and no em dashes in prose, comments, or commit messages.
 - Run the `humanizer` skill over the text you write before posting or
   committing it: commit messages, issue bodies, pull request descriptions,
-  pull request and issue comments, the parts of `docs/**`, `README.md` and
-  `AGENTS.md` you change, and the prose blocks of code comments. It names the
-  patterns that make text read as generated.
+  pull request and issue comments, the parts of `docs/**`, `README.md` and the
+  `AGENTS.md` files you change, and the prose blocks of code comments. It names
+  the patterns that make text read as generated.
 - Do not hard wrap a pull request description or a comment. The only 80 column
   rule here is `clang-format`'s, for `include/*.h`, and GitHub soft wraps
   anyway, so a hard wrap only turns a one sentence edit into a diff of the
