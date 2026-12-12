@@ -19,6 +19,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicI32, Ordering};
 use std::io;
 
+use crate::completion::{self, RawCompletion};
 use crate::device::{
     device_address, device_request, ffi_device_alloc_request, ffi_device_free_request,
     DeviceDirection, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
@@ -98,15 +99,9 @@ unsafe extern "C" fn read_end_rq(read_rq: *mut device_request) {
     ffi_device_free_request(read_rq);
 
     // C signals `request->cond` under `request->mutex` and stores `is_finish`
-    // (`ftl/page/page-read.c:36-41`).
-    let finish = AtomicI32::from_ptr(ptr::addr_of_mut!((*request).is_finish));
-    let mutex = ptr::addr_of_mut!((*request).mutex);
-    libc::pthread_mutex_lock(mutex);
-    if finish.load(Ordering::SeqCst) == 0 {
-        libc::pthread_cond_signal(ptr::addr_of_mut!((*request).cond));
-    }
-    finish.store(1, Ordering::SeqCst);
-    libc::pthread_mutex_unlock(mutex);
+    // (`ftl/page/page-read.c:36-41`). [`completion::finish`] is that handshake,
+    // shared with the Loom model.
+    completion::finish(&RawCompletion(request));
 }
 
 /// Read `request.data_len` bytes at `request.sector`. C calls this
@@ -179,7 +174,7 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
     // and success paths and never sets the flag on its error paths, so it can
     // never observe a stale one.
     unsafe {
-        AtomicI32::from_ptr(ptr::addr_of_mut!(request.is_finish)).store(0, Ordering::SeqCst);
+        AtomicI32::from_ptr(request.is_finish.get()).store(0, Ordering::SeqCst);
     }
 
     let read_rq = unsafe { ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
@@ -212,15 +207,7 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
     }
 
     // C waits on the request's condition variable (`page-read.c:129-133`).
-    unsafe {
-        let finish = AtomicI32::from_ptr(ptr::addr_of_mut!(request.is_finish));
-        let mutex = ptr::addr_of_mut!(request.mutex);
-        libc::pthread_mutex_lock(mutex);
-        while finish.load(Ordering::SeqCst) == 0 {
-            libc::pthread_cond_wait(ptr::addr_of_mut!(request.cond), mutex);
-        }
-        libc::pthread_mutex_unlock(mutex);
-    }
+    completion::wait(&RawCompletion(request));
 
     Ok(data_len)
 }

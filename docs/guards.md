@@ -167,13 +167,14 @@ own counts beside their backends (`src/device/bluedbm.rs:123,127`,
 
 ## CI jobs
 
-Three jobs run on every pull request, and Codacy runs a fourth check.
+Four jobs run on every pull request, and Codacy runs a fifth check.
 
 | Job | Uniquely catches |
 | --- | --- |
 | `build-and-test-x86_64` | header analysis, the C consumer, clippy |
 | `bluedbm-feature` | the BlueDBM counter bound and the erase path |
 | `zone-emulator` | the libzbd build and the zoned paths against a real device |
+| `loom-model` | a lost wakeup in the completion handshake |
 | Codacy | markdownlint over the documentation |
 
 `build-and-test-x86_64` (`.github/workflows/build.yml:10-101`) runs `make
@@ -196,6 +197,13 @@ through `null_blk`, falling back to `zloop`, and runs `make zone-smoke` plus
 catches what the first job cannot: a break in the libzbd binding or in the
 zoned request path, neither of which can run without the library and a zoned
 device.
+
+`loom-model` (`.github/workflows/build.yml:220-230`) runs `make cargo-loom`,
+which builds the crate with `--cfg loom` and puts Loom in place of the thread
+scheduler. The model tests drive `completion::finish` and `completion::wait`,
+the same functions `read_end_rq` and `read_page` call, so the interleavings
+Loom explores are the production ones. A signal outside the lock deadlocks the
+model, which is what makes the job worth its minutes.
 
 Codacy runs markdownlint, which is the gate for any line this document
 touches. Where the other two jobs are declared in the workflow, Codacy is

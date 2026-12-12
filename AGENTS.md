@@ -61,6 +61,7 @@ make documents | make flow | make check   # docs, call graph, static analysis
 make cargo-clippy   # = cargo clippy --all-targets -- -D warnings
 make cargo-fmt      # = cargo fmt --all -- --check
 make cargo-coverage # cargo llvm-cov --lcov (llvm-tools + cargo-llvm-cov)
+make cargo-loom     # model check the completion handshake (--cfg loom)
 ```
 
 Each `USE_*_DEVICE` switch enables the cargo feature of the same name (`zone`,
@@ -126,6 +127,10 @@ cover success and error paths, and mock nothing device specific: use the
 ramdisk backend. `make consumer-check` is the C ABI gate: it installs into a
 staging prefix, compiles a consumer against the installed headers with
 `-Wall -Wextra -Werror`, links the archive and runs it over the ramdisk.
+
+`make cargo-loom` puts Loom in place of the thread scheduler and explores the
+interleavings of `completion::finish` and `completion::wait`, where a lost
+wakeup would hang rather than fail.
 
 ## Project Conventions
 

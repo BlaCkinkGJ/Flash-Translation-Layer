@@ -293,8 +293,8 @@ clean:
 	rm -f $(INTEGRATION_TEST_TARGET) $(BENCHMARK_TARGET)
 	cargo clean
 
-.PHONY: build_rust cargo-test cargo-clippy cargo-fmt cargo-coverage test \
-	consumer-check config check-config FORCE
+.PHONY: build_rust cargo-test cargo-clippy cargo-fmt cargo-coverage cargo-loom \
+	test consumer-check config check-config FORCE
 
 build_rust: $(RUST_LIB)
 
@@ -311,6 +311,12 @@ cargo-clippy:
 # columns. Requires `rustup component add rustfmt`.
 cargo-fmt:
 	cargo fmt --all -- --check
+
+# Model check the completion handshake: signal under the lock, wait on it.
+# Loom takes over the thread scheduler, so a lost wakeup fails instead of
+# hanging. Requires no extra toolchain component.
+cargo-loom:
+	RUSTFLAGS="--cfg loom" cargo test --lib completion::loom_tests
 
 # Emit an LCOV coverage report for the Rust crate.
 # Requires: `rustup component add llvm-tools-preview` and

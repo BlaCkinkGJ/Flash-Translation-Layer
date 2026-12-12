@@ -1,4 +1,5 @@
 pub mod bits;
+pub mod completion;
 pub mod crc32;
 pub mod device;
 pub mod flash;

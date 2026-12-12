@@ -66,6 +66,7 @@
 
 pub mod ramdisk;
 
+use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
@@ -291,7 +292,9 @@ pub struct device_request {
     pub paddr: device_address,
     pub data: *mut c_void,
     pub end_rq: DeviceEndReqFn,
-    pub is_finish: c_int,
+    /// Written by whichever thread finishes the request, so it is a cell. C
+    /// sees a plain `int` at the same offset.
+    pub is_finish: UnsafeCell<c_int>,
     pub mutex: pthread_mutex_t,
     pub cond: pthread_cond_t,
     pub rq_private: *mut c_void,
@@ -309,7 +312,7 @@ impl device_request {
     /// C touches this word with `__atomic_*` and the allocator uses the same
     /// `AtomicI32`, so no plain access can race with it.
     fn finished_flag(&self) -> &AtomicI32 {
-        unsafe { AtomicI32::from_ptr(ptr::addr_of!(self.is_finish) as *mut c_int) }
+        unsafe { AtomicI32::from_ptr(self.is_finish.get()) }
     }
 
     /// Whether the backend finished this request.
@@ -668,7 +671,7 @@ pub unsafe extern "C" fn ffi_device_alloc_request(flags: u64) -> *mut device_req
         return ptr::null_mut();
     }
 
-    AtomicI32::from_ptr(ptr::addr_of_mut!(request.is_finish)).store(0, Ordering::SeqCst);
+    AtomicI32::from_ptr(request.is_finish.get()).store(0, Ordering::SeqCst);
 
     Box::into_raw(request)
 }
@@ -1035,7 +1038,7 @@ mod tests {
         unsafe {
             let request = ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
             assert!(!request.is_null());
-            assert_eq!((*request).is_finish, 0);
+            assert!(!(*request).is_finish());
             assert!((*request).data.is_null());
             assert_eq!((*request).flag, 0);
 
