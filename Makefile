@@ -294,7 +294,7 @@ clean:
 	cargo clean
 
 .PHONY: build_rust cargo-test cargo-clippy cargo-fmt cargo-coverage cargo-loom \
-	test consumer-check config check-config FORCE
+	cargo-miri test consumer-check config check-config FORCE
 
 build_rust: $(RUST_LIB)
 
@@ -317,6 +317,18 @@ cargo-fmt:
 # hanging. Requires no extra toolchain component.
 cargo-loom:
 	RUSTFLAGS="--cfg loom" cargo test --lib completion::loom_tests
+
+# Run the pointer-heavy modules under Miri, with Tree Borrows, the aliasing
+# model the compiler is moving to. The isolation flag is for `src/log.rs`,
+# which asks the clock for a timestamp. Modules left out here still trip the
+# checker and are tracked in #153. Requires `rustup +nightly component add miri`
+# and one `cargo +nightly miri setup`.
+MIRI_FLAGS = -Zmiri-disable-isolation -Zmiri-tree-borrows
+MIRI_MODULES = ftl::page_read ftl::page_write ftl::page_gc
+cargo-miri:
+	for module in $(MIRI_MODULES); do \
+		MIRIFLAGS="$(MIRI_FLAGS)" cargo +nightly miri test --lib $$module || exit 1; \
+	done
 
 # Emit an LCOV coverage report for the Rust crate.
 # Requires: `rustup component add llvm-tools-preview` and
