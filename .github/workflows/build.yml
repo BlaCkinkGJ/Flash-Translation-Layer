@@ -95,10 +95,12 @@ jobs:
 
     # Codacy's markdownlint engine runs MD043 with an empty heading list, which
     # flags the first heading of every file, so `.codacy.yml` excludes `docs/**`
-    # and this step is what keeps those files honest. README.md and AGENTS.md
-    # stay in the Codacy run and are linted here too.
+    # and this step is what keeps those files honest. README.md and the
+    # `AGENTS.md` files stay in the Codacy run and are linted here too.
     - name: lint the markdown
-      run: npx -y markdownlint-cli2 "docs/**/*.md" README.md AGENTS.md
+      run: |
+        npx -y markdownlint-cli2 "docs/**/*.md" README.md AGENTS.md \
+          "{src,include,tools}/**/AGENTS.md"
 
   # The `bluedbm` feature is compiled by the job above but never run by it, and
   # the zone job compiles the module out. This job runs the suite, which a test

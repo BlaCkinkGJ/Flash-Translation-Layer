@@ -2,8 +2,15 @@
 # Codacy's markdownlint engine runs MD043 (Enforce Required Heading Structure)
 # with its default empty heading list, so it reports the first heading of every
 # Markdown file as "Expected: [None]; Actual: # ...". That already shows on
-# README.md and AGENTS.md as baseline noise. The docs tree is excluded here and
-# linted by the "lint the markdown" step in .github/workflows/build.yml
-# instead, which is deterministic and runs on every pull request.
+# README.md and every `AGENTS.md` as baseline noise. The docs tree is excluded
+# here and linted by the "lint the markdown" step in
+# .github/workflows/build.yml instead, which is deterministic and runs on every
+# pull request.
 exclude_paths:
   - "docs/**"
+  # The same empty-heading list flags the first heading of each per-directory
+  # guide. They are linted by the same workflow step, which checks the rules
+  # that matter here.
+  - "src/AGENTS.md"
+  - "include/AGENTS.md"
+  - "tools/AGENTS.md"
