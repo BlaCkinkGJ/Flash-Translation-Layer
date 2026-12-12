@@ -214,7 +214,7 @@ make. The modules Miri still rejects are listed in #153, so the job covers the
 paths that carry caller buffers and not the containers yet.
 
 Codacy runs markdownlint, which is the gate for any line this document
-touches. Where the other two jobs are declared in the workflow, Codacy is
+touches. Where those five jobs are declared in the workflow, Codacy is
 configured outside the tree.
 
 ## `cfg(test)` seams
