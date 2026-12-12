@@ -62,6 +62,7 @@ make cargo-clippy   # = cargo clippy --all-targets -- -D warnings
 make cargo-fmt      # = cargo fmt --all -- --check
 make cargo-coverage # cargo llvm-cov --lcov (llvm-tools + cargo-llvm-cov)
 make cargo-loom     # model check the completion handshake (--cfg loom)
+make cargo-miri     # pointer paths under Miri with Tree Borrows (nightly)
 ```
 
 Each `USE_*_DEVICE` switch enables the cargo feature of the same name (`zone`,
@@ -130,7 +131,10 @@ staging prefix, compiles a consumer against the installed headers with
 
 `make cargo-loom` puts Loom in place of the thread scheduler and explores the
 interleavings of `completion::finish` and `completion::wait`, where a lost
-wakeup would hang rather than fail.
+wakeup would hang rather than fail. `make cargo-miri` runs the read, write and
+GC paths under Miri with Tree Borrows, which is what checks that a buffer tag
+never outlives the borrow it came from. Modules Miri still rejects are listed
+in #153.
 
 ## Project Conventions
 

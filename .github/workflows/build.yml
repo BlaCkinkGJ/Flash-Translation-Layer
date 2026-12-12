@@ -228,3 +228,18 @@ jobs:
         rustup default "$version"
     - name: make cargo-loom
       run: make cargo-loom
+
+  # The read and write paths move caller buffers through raw pointers and a
+  # completion callback. Miri with Tree Borrows catches a tag that outlives the
+  # borrow it came from, which no test can see. The modules it still rejects
+  # are tracked in #153.
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: install miri
+      run: |
+        rustup toolchain install nightly --profile minimal --component miri
+        cargo +nightly miri setup
+    - name: make cargo-miri
+      run: make cargo-miri
