@@ -203,8 +203,8 @@ device.
 which builds the crate with `--cfg loom` and puts Loom in place of the thread
 scheduler. The model tests drive `completion::finish` and `completion::wait`,
 the same functions `read_end_rq` and `read_page` call, so the interleavings
-Loom explores are the production ones. A signal outside the lock deadlocks the
-model, which is what makes the job worth its minutes.
+Loom explores are the production ones. Storing the finished word outside the
+lock deadlocks the model, which is what makes the job worth its minutes.
 
 `miri` (`.github/workflows/build.yml:236-245`) installs nightly with the Miri
 component and runs `make cargo-miri`, which puts the read, write and GC path

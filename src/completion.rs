@@ -61,10 +61,12 @@ pub fn wait<C: Completion>(completion: &C) {
 }
 
 /// The operations of [`Completion`] on a C-visible [`device_request`], whose
-/// mutex and condition variable are pthread types laid out by C.
+/// mutex and condition variable are pthread types laid out by C. The pointer is
+/// crate visible, so safe code outside the crate cannot build one around an
+/// arbitrary address.
 ///
 /// [`device_request`]: crate::device::device_request
-pub struct RawCompletion(pub *mut crate::device::device_request);
+pub struct RawCompletion(pub(crate) *mut crate::device::device_request);
 
 impl Completion for RawCompletion {
     type Guard<'a> = ();
