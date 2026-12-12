@@ -67,6 +67,6 @@ libc = "0.2"
 loom = "0.7"
 
 [lints.rust]
-# `cfg(loom)` marks the model tests. It is not a feature, so cargo has to be
-# told it is known.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+# `cfg(loom)` marks the model tests and `cfg(kani)` the verification harnesses.
+# Neither is a feature, so cargo has to be told they are known.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(kani)"] }

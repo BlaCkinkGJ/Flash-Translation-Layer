@@ -373,8 +373,14 @@ pub mod page_map;
 pub mod page_read;
 pub mod page_write;
 
-#[cfg(test)]
+// The fixture builds a real ramdisk and a page FTL by hand, which a unit test
+// and a Kani harness both need.
+#[cfg(any(test, kani))]
 pub(crate) mod test_support;
+
+// Symbolic checks of the buffer ownership in the read and write paths.
+#[cfg(kani)]
+mod kani_proofs;
 
 /// The page FTL's GC tuning values, generated from `ftl.yaml` by
 /// `tools/gen_config.py`. `make config` regenerates them and

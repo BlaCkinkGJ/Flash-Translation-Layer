@@ -68,6 +68,7 @@ pub fn wait<C: Completion>(completion: &C) {
 /// [`device_request`]: crate::device::device_request
 pub struct RawCompletion(pub(crate) *mut crate::device::device_request);
 
+#[cfg(not(kani))]
 impl Completion for RawCompletion {
     type Guard<'a> = ();
 
@@ -91,6 +92,34 @@ impl Completion for RawCompletion {
     fn cond_signal(&self) {
         unsafe { libc::pthread_cond_signal(core::ptr::addr_of_mut!((*self.0).cond)) };
     }
+
+    fn finished(&self) -> bool {
+        unsafe {
+            core::sync::atomic::AtomicI32::from_ptr((*self.0).is_finish.get())
+                .load(core::sync::atomic::Ordering::SeqCst)
+                != 0
+        }
+    }
+
+    fn set_finished(&self) {
+        unsafe {
+            core::sync::atomic::AtomicI32::from_ptr((*self.0).is_finish.get())
+                .store(1, core::sync::atomic::Ordering::SeqCst)
+        };
+    }
+}
+
+/// The single threaded form, for a Kani harness. One thread has nothing for
+/// the lock to order, and the finished word still moves because the harness
+/// reads it.
+#[cfg(kani)]
+impl Completion for RawCompletion {
+    type Guard<'a> = ();
+
+    fn lock(&self) {}
+    fn cond_wait(&self, _guard: ()) {}
+    fn unlock(&self, _guard: ()) {}
+    fn cond_signal(&self) {}
 
     fn finished(&self) -> bool {
         unsafe {

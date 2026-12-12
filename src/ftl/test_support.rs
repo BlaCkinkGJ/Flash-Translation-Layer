@@ -74,6 +74,31 @@ impl Fixture {
         Fixture { dev, pgftl }
     }
 
+    /// The same FTL state over a device the caller installed, which is how a
+    /// Kani harness avoids the ramdisk's 1 GiB store.
+    ///
+    /// # Safety
+    /// `dev` is a live device whose geometry is `nr_segments` segments of
+    /// `pages_per_segment` pages, and whose operations cover that geometry.
+    #[cfg(kani)]
+    pub unsafe fn over_device(
+        dev: *mut device,
+        nr_segments: usize,
+        pages_per_segment: usize,
+    ) -> Self {
+        let mut pgftl = Box::new(PageFtl::empty());
+        pgftl.dev = dev;
+        pgftl.trans_map = vec![PADDR_EMPTY; nr_segments * pages_per_segment + 1];
+        pgftl.segments = (0..nr_segments)
+            .map(|_| {
+                PageFtlSegment::empty(vec![0u64; WORDS_PER_SEGMENT], pages_per_segment as i32)
+            })
+            .collect();
+        pgftl.gc_seg_bits = vec![0u64; nr_segments.div_ceil(64)];
+
+        Fixture { dev, pgftl }
+    }
+
     /// The raw pointer to segment `segnum`, for identity assertions against
     /// the segment the GC queue names.
     pub fn segment_ptr(&self, segnum: usize) -> *const PageFtlSegment {

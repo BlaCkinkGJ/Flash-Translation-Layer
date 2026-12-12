@@ -655,20 +655,25 @@ pub unsafe extern "C" fn ffi_device_alloc_request(flags: u64) -> *mut device_req
     let mut request: Box<device_request> =
         Box::new(MaybeUninit::<device_request>::zeroed().assume_init());
 
-    let ret = libc::pthread_mutex_init(&mut request.mutex, ptr::null());
-    if ret != 0 {
-        pr_err!("pthread mutex initialize failed");
-        set_errno(ret);
-        return ptr::null_mut();
-    }
+    // A Kani harness has one thread and no pthread shims, so the zeroed fields
+    // stay zeroed there and the protocol's lock calls are no-ops.
+    #[cfg(not(kani))]
+    {
+        let ret = libc::pthread_mutex_init(&mut request.mutex, ptr::null());
+        if ret != 0 {
+            pr_err!("pthread mutex initialize failed");
+            set_errno(ret);
+            return ptr::null_mut();
+        }
 
-    let ret = libc::pthread_cond_init(&mut request.cond, ptr::null());
-    if ret != 0 {
-        pr_err!("pthread conditional variable initialize failed");
-        // C leaks the request and the mutex here.
-        let _ = libc::pthread_mutex_destroy(&mut request.mutex);
-        set_errno(ret);
-        return ptr::null_mut();
+        let ret = libc::pthread_cond_init(&mut request.cond, ptr::null());
+        if ret != 0 {
+            pr_err!("pthread conditional variable initialize failed");
+            // C leaks the request and the mutex here.
+            let _ = libc::pthread_mutex_destroy(&mut request.mutex);
+            set_errno(ret);
+            return ptr::null_mut();
+        }
     }
 
     AtomicI32::from_ptr(request.is_finish.get()).store(0, Ordering::SeqCst);
@@ -688,9 +693,16 @@ pub unsafe extern "C" fn ffi_device_free_request(request: *mut device_request) {
         return;
     }
 
-    let mut request = Box::from_raw(request);
-    let _ = libc::pthread_cond_destroy(&mut request.cond);
-    let _ = libc::pthread_mutex_destroy(&mut request.mutex);
+    #[cfg(not(kani))]
+    {
+        let mut request = Box::from_raw(request);
+        let _ = libc::pthread_cond_destroy(&mut request.cond);
+        let _ = libc::pthread_mutex_destroy(&mut request.mutex);
+    }
+    #[cfg(kani)]
+    {
+        drop(Box::from_raw(request));
+    }
 }
 
 /// RAII owner of a request allocated by [`ffi_device_alloc_request`].
