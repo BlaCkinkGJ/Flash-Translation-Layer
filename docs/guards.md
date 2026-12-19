@@ -206,12 +206,12 @@ the same functions `read_end_rq` and `read_page` call, so the interleavings
 Loom explores are the production ones. Storing the finished word outside the
 lock deadlocks the model, which is what makes the job worth its minutes.
 
-`miri` (`.github/workflows/build.yml:236-245`) installs nightly with the Miri
+`miri` (`.github/workflows/build.yml:238-247`) installs nightly with the Miri
 component and runs `make cargo-miri`, which puts the read, write and GC path
-tests under Miri with Tree Borrows. It catches a raw pointer used outside the
-borrow it came from, which is the shape of every buffer handoff these paths
-make. The modules Miri still rejects are listed in #153, so the job covers the
-paths that carry caller buffers and not the containers yet.
+tests plus the container and bit helpers under Miri with Tree Borrows. It
+catches a raw pointer used outside the borrow it came from, which is the shape
+of every buffer handoff these paths make. The modules Miri still rejects are
+tracked in #160, #161 and #162.
 
 Codacy runs markdownlint, which is the gate for any line this document
 touches. Where those five jobs are declared in the workflow, Codacy is
