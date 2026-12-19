@@ -207,11 +207,11 @@ Loom explores are the production ones. Storing the finished word outside the
 lock deadlocks the model, which is what makes the job worth its minutes.
 
 `miri` (`.github/workflows/build.yml:238-247`) installs nightly with the Miri
-component and runs `make cargo-miri`, which puts the read, write, GC and map
-path tests plus the container, module and bit helpers under Miri with Tree
-Borrows. It catches a raw pointer used outside the borrow it came from, which
-is the shape of every buffer handoff these paths make. The modules Miri still
-rejects are tracked in #162.
+component and runs `make cargo-miri`, which puts the page FTL paths (read,
+write, GC, map, core and interface) and the container, module and bit helpers
+under Miri with Tree Borrows. It catches a raw pointer used outside the borrow
+it came from, which is the shape of every buffer handoff these paths make. The
+`device::` tests are not in the loop.
 
 Codacy runs markdownlint, which is the gate for any line this document
 touches. Where those five jobs are declared in the workflow, Codacy is
@@ -242,6 +242,11 @@ symbols in their `system` constructor and from fakes in `fake_api`
 what lets the raspberry and BlueDBM backends have tests at all on a machine
 without those libraries.
 `Fixture` wraps a real ramdisk backend narrowed to a four-segment geometry.
+
+`page_core::open_without_collector` is the one test-only variant of a
+production entry point. It runs the same setup as `open` and leaves the
+collector unspawned, for the tests that call the internals directly and so
+could not share the FTL with a live thread (`src/ftl/page_core.rs:679`).
 
 These compile only with `cargo test`, and the `#[cfg(test)]` attribute is what
 keeps a fake out of the release archive. Verified by `make test` and, for the

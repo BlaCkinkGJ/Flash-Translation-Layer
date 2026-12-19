@@ -250,12 +250,12 @@ The checkpoint fits at the lifecycle boundary, not in the pass. `close` joins
 the collector and then writes `<device name>.ckpt`: magic, version,
 `alloc_segnum`, the device geometry, the entry count, a CRC32 over header and
 body, the whole L2P table, and one free page count per segment
-(`src/ftl/page_core.rs:330`, `:755`). `open` loads it back before spawning the
+(`src/ftl/page_core.rs:328`, `:801`). `open` loads it back before spawning the
 collector and rebuilds each segment's `use_bits` from the free counts, not
 from the mapping, so an invalidated but still programmed page is not handed
-out twice (`:415`, `:551`). A file that fails any check is ignored and the
+out twice (`:415`, `:550`). A file that fails any check is ignored and the
 mapping starts empty. A collector that panicked makes the join fail, and
-`close` deletes the checkpoint instead of writing one (`:776`).
+`close` deletes the checkpoint instead of writing one (`:830`).
 
 One consequence worth naming: when `do_gc` fails after `pick_gc_target`, the
 segment has already left `gc_list` and its `gc_seg_bits` bit is still set, so
@@ -269,56 +269,63 @@ Every field lives in `PageFtl` or `PageFtlSegment`, both in
 
 | Structure | Line | Holds | Guarded by |
 | --- | --- | --- | --- |
-| `trans_map` | 452 | one `u32` PADDR per LPN | `PageFtlLock` |
-| `alloc_segnum` | 453 | round-robin cursor | `PageFtlLock` |
-| `segments` | 454 | one segment per block | `PageFtlLock` |
-| `mutex` | 458 | the FTL lock itself | n/a |
-| `gc_thread` | 462 | collector handle | n/a |
-| `gc_list` | 464 | queued segments, head first | `PageFtlLock` |
-| `gc_seg_bits` | 465 | segments already queued | `PageFtlLock` |
-| `checkpoint` | 471 | path `close` writes to | open and close only |
-| `nr_free_pages` | 399 | free pages in a segment | `AtomicI32` |
-| `nr_valid_pages` | 400 | live pages in a segment | `AtomicI32` |
-| `use_bits` | 401 | programmed pages | `PageFtlLock` |
-| `lpn_list` | 402 | LPNs, oldest first | `PageFtlLock` |
+| `trans_map` | 462 | one `u32` PADDR per LPN | `PageFtlLock` |
+| `alloc_segnum` | 463 | round-robin cursor | `PageFtlLock` |
+| `segments` | 464 | one segment per block | `PageFtlLock` |
+| `mutex` | 469 | the FTL lock itself | n/a |
+| `gc_thread` | 473 | collector handle | n/a |
+| `gc_list` | 475 | queued segments, head first | `PageFtlLock` |
+| `gc_seg_bits` | 476 | segments already queued | `PageFtlLock` |
+| `checkpoint` | 482 | path `close` writes to | open and close only |
+| `nr_free_pages` | 409 | free pages in a segment | `AtomicI32` |
+| `nr_valid_pages` | 410 | live pages in a segment | `AtomicI32` |
+| `use_bits` | 411 | programmed pages | `PageFtlLock` |
+| `lpn_list` | 412 | LPNs, oldest first | `PageFtlLock` |
 
 `open` builds and restores these before the collector exists, and `close`
-tears them down after the join, so the checkpoint restore and teardown paths
-run without the lock (`src/ftl/mod.rs:570`).
+takes the collector handle under the mutex and tears the rest down after the
+join, so the checkpoint restore and teardown paths run without the lock
+(`src/ftl/mod.rs:573-590`).
 
 Two details that the comments make easy to get wrong:
 
 - `lpn_list`'s **last** element is the list head, the most recently written
-  page, and that is the end the GC walk reads (`src/ftl/mod.rs:389`,
+  page, and that is the end the GC walk reads (`src/ftl/mod.rs:400`,
   `src/ftl/page_gc.rs:215`).
 - `nr_free_pages` is not decremented on invalidation, only on allocation, and
   it is reset by the erase. That is why the checkpoint can rebuild `use_bits`
   from it: programmed pages are the prefix below the free count
-  (`src/ftl/page_core.rs:551`).
+  (`src/ftl/page_core.rs:550`).
 
 ## 7. Concurrency model
 
-There is exactly one FTL lock. `PageFtl::mutex` is a `Mutex<()>`, and
-`PageFtlLock` takes it and returns the exclusive `&mut PageFtl` borrow behind
-it (`src/ftl/mod.rs:458`, `:578`, `:589`). The borrow alone would not exclude
-a second caller, because both callers reach the same structure through a raw
-pointer, so the mutex is what makes the borrow exclusive.
+There is exactly one FTL lock. `PageFtl::mutex` is a `Box<Mutex<()>>` on its
+own allocation, so taking it never writes inside the FTL allocation another
+thread borrows. `PageFtlLock` takes it and returns the exclusive `&mut
+PageFtl` borrow behind it (`src/ftl/mod.rs:469`, `:592`, `:603`). The borrow
+alone would not exclude a second caller, because both callers reach the same
+structure through a raw pointer, so the mutex is what makes the borrow
+exclusive.
 
-Nine sites acquire it, and each holds it for a whole operation:
+Ten sites acquire it. The operation sites hold it for a whole operation and
+`close` takes it only to pull the collector handle:
 
 - the three flash hooks `page_ftl_write_interface`, `page_ftl_read_interface`
-  and `page_ftl_ioctl_interface` (`src/ftl/page_interface.rs:107`, `:211`,
-  `:295`), each for the entire multi-page transfer
-- the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:213`,
-  `src/ftl/page_write.rs:267`, `src/ftl/page_gc.rs:324`, `:349`)
+  and `page_ftl_ioctl_interface` (`src/ftl/page_interface.rs:97`, `:200`,
+  `:297`), each for the entire multi-page transfer
+- the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:226`,
+  `src/ftl/page_write.rs:294`, `src/ftl/page_gc.rs:319`, `:340`)
 - the dispatch entry point `ffi_page_ftl_submit_request`
-  (`src/ftl/page_core.rs:815`)
+  (`src/ftl/page_core.rs:862`)
 - one turn of the collector thread, taken around the whole pass
-  (`src/ftl/page_core.rs:315`)
+  (`src/ftl/page_core.rs:313`)
+- `close`, to take the collector handle out of the field
+  (`src/ftl/page_core.rs:808`)
 
-`page_core::open` and `page_core::close` hold nothing: they establish and end
-the lifecycle the lock belongs to, and `open` runs the segment and checkpoint
-setup before the collector exists (`src/ftl/mod.rs:570`).
+`page_core::open` runs the segment and checkpoint setup before the collector
+exists, then writes the handle and checkpoint path under that lock. `close`
+takes the handle under the lock, releases it, joins the collector, and tears
+the rest down after the join (`src/ftl/mod.rs:573-590`).
 
 A poisoned lock is recovered, not propagated. `lock_recover` logs and takes
 the guarded state back, because a collector panic must not turn into a panic
