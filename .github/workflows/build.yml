@@ -234,7 +234,7 @@ jobs:
   # The read and write paths move caller buffers through raw pointers and a
   # completion callback. Miri with Tree Borrows catches a tag that outlives the
   # borrow it came from, which no test can see. Modules Miri still rejects are
-  # tracked in #160, #161 and #162.
+  # tracked in #161 and #162.
   miri:
     runs-on: ubuntu-latest
     steps:

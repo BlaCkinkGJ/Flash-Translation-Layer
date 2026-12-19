@@ -321,12 +321,12 @@ cargo-loom:
 # Run the pointer-heavy modules under Miri, with Tree Borrows, the aliasing
 # model the compiler is moving to. The isolation flag is for `src/log.rs`,
 # which asks the clock for a timestamp. Modules that still reject the checker
-# are tracked in #160, #161 and #162, while `device::` has not been measured
+# are tracked in #161 and #162, while `device::` has not been measured
 # under Tree Borrows. Requires `rustup +nightly component add miri` and one
 # `cargo +nightly miri setup`.
 MIRI_FLAGS = -Zmiri-disable-isolation -Zmiri-tree-borrows
 MIRI_MODULES = ftl::page_read ftl::page_write ftl::page_gc \
-	list::tests module::tests crc32::tests bits::tests
+	list::tests lru::tests module::tests crc32::tests bits::tests
 cargo-miri:
 	for module in $(MIRI_MODULES); do \
 		MIRIFLAGS="$(MIRI_FLAGS)" cargo +nightly miri test --lib $$module || exit 1; \
