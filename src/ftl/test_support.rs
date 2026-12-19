@@ -342,7 +342,7 @@ impl Drop for CoreFixture {
             // A test that opened and did not close leaves the FTL's state to
             // this teardown, which is also what releases the thread.
             if !self.pgftl.trans_map.is_empty() || !self.pgftl.segments.is_empty() {
-                let _ = crate::ftl::page_core::close(&mut self.pgftl);
+                let _ = crate::ftl::page_core::close(ptr::addr_of_mut!(*self.pgftl));
             }
             (*self.dev).d_op = self.saved_ops;
             assert_eq!(ffi_ramdisk_close(self.dev), 0);

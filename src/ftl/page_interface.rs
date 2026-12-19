@@ -73,7 +73,7 @@ unsafe extern "C" fn page_ftl_open_interface(
     flags: c_int,
 ) -> c_int {
     match page_ftl_of(flash) {
-        Ok(pgftl) => page_core::open(&mut *pgftl, name, flags),
+        Ok(pgftl) => page_core::open(pgftl, name, flags),
         Err(err) => err,
     }
 }
@@ -276,7 +276,7 @@ unsafe extern "C" fn page_ftl_read_interface(
 /// `flash` is a live handle carrying a page FTL.
 unsafe extern "C" fn page_ftl_close_interface(flash: *mut flash_device) -> c_int {
     match page_ftl_of(flash) {
-        Ok(pgftl) => page_core::close(&mut *pgftl),
+        Ok(pgftl) => page_core::close(pgftl),
         Err(err) => err,
     }
 }
@@ -396,7 +396,7 @@ pub unsafe extern "C" fn ffi_page_ftl_module_exit(flash: *mut flash_device) -> c
     }
 
     let dev = (*pgftl).dev;
-    page_core::close(&mut *pgftl);
+    page_core::close(pgftl);
     drop(Box::from_raw(pgftl));
     // C leaves the freed pointer in `f_private`, so a second `module_exit`
     // frees it again. Clearing it makes the repeat a logged no-op.

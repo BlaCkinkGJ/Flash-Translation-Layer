@@ -33,8 +33,10 @@
 //!   one, so a `Vec` of locks nothing takes would imply a per-bus
 //!   serialization that does not exist. The `Mutex<()>` below is the port's
 //!   only lock, and it serializes every entry point.
-//! - C's `pgftl->mutex` becomes the `Mutex<()>` field [`PageFtlLock`] takes.
-//!   C's `pgftl->gc_mutex` is dropped. Both roles become the `&mut PageFtl`
+//! - C's `pgftl->mutex` becomes the `Box<Mutex<()>>` field [`PageFtlLock`]
+//!   takes. The lock sits in its own allocation so taking it never writes
+//!   inside the FTL allocation another thread holds a borrow of. C's
+//!   `pgftl->gc_mutex` is dropped. Both roles become the `&mut PageFtl`
 //!   borrow everywhere inside the native layer, so an entry point has to hold
 //!   the real mutex for that borrow to exclude a second caller. Every entry
 //!   point two C threads can reach takes [`PageFtlLock`] across the whole
@@ -43,11 +45,14 @@
 //!   `page_write::write_page`, `page_gc::do_gc` and `page_gc::gc_from_list`,
 //!   plus the GC thread's iteration. C's regions are narrower, three small ones
 //!   per write (`ftl/page/page-write.c:187-189`, `:201-203`, `:226-228`), so a
-//!   Rust entry serializes the whole operation instead. `page_core::open` and
-//!   `page_core::close` hold nothing: the `Mutex` is built with the structure
-//!   and needs no init or destroy call, where C ran `pthread_mutex_init` in
-//!   `open` and `pthread_mutex_destroy` in `close`. `gc_mutex` guarded the
-//!   dispatch switch (`ftl/page/page-core.c:338`), which the borrow of
+//!   Rust entry serializes the whole operation instead. `page_core::open` runs
+//!   its setup before the collector exists and then writes the handle raw.
+//!   `page_core::close` takes the collector handle under the mutex and tears
+//!   the rest down after the join. Neither holds the lock across the join. The
+//!   `Mutex` is built with the structure and needs no init or destroy call,
+//!   where C ran `pthread_mutex_init` in `open` and `pthread_mutex_destroy` in
+//!   `close`. `gc_mutex` guarded the dispatch switch
+//!   (`ftl/page/page-core.c:338`), which the borrow of
 //!   `page_core::submit_request` covers, so a second lock would guard nothing.
 //! - A poisoned guard is recovered, not propagated. Every lock site goes
 //!   through `lock_recover`, which logs and takes the guarded state back. C has
@@ -459,8 +464,9 @@ pub struct PageFtl {
     pub segments: Vec<PageFtlSegment>,
     pub dev: *mut device,
     /// C's `pgftl->mutex`, the lock every entry point takes through
-    /// [`PageFtlLock`].
-    pub mutex: Mutex<()>,
+    /// [`PageFtlLock`]. The lock lives in its own allocation so locking it
+    /// does not write bytes inside the FTL allocation other threads borrow.
+    pub mutex: Box<Mutex<()>>,
     /// C's `pgftl->gc_thread`, as the handle [`page_core::close`] joins.
     /// `None` outside an open and close pair: `page_core::open` spawns the
     /// collector and `page_core::close` takes the handle back out.
@@ -487,7 +493,7 @@ impl PageFtl {
             alloc_segnum: 0,
             segments: Vec::new(),
             dev: ptr::null_mut(),
-            mutex: Mutex::new(()),
+            mutex: Box::new(Mutex::new(())),
             gc_thread: None,
             o_flags: 0,
             gc_list: Vec::new(),
@@ -574,11 +580,12 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// C's lock in `page_ftl_get_free_page`'s callers prevents
 /// (`ftl/page/page-write.c:187-189`).
 ///
-/// [`page_core::open`] and [`page_core::close`] are the exception: they
-/// establish and end the lifecycle the lock belongs to, so they hold nothing.
-/// Neither can the operations [`page_core::open`] runs before the collector
-/// exists (`page_core::segment_data_init`, `page_core::checkpoint_load`), which
-/// is why they take their borrow directly.
+/// [`page_core::open`] runs its setup before the collector exists and
+/// [`page_core::close`] takes the collector handle under the mutex, then
+/// releases the lock before joining the thread. The operations
+/// [`page_core::open`] runs before the collector exists
+/// (`page_core::segment_data_init`, `page_core::checkpoint_load`) take their
+/// borrow directly.
 ///
 /// The guard is what releases the mutex, so it is held for the lock's whole
 /// life even though nothing reads it.
