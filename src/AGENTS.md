@@ -25,6 +25,10 @@ and snapshot sections describe where this code sits.
   `#[cfg(miri)]`, so `make cargo-miri` stays inside the CI budget. The
   `#[cfg(not(miri))]` branch keeps the full workload and the `#[cfg(miri)]`
   branch the smallest one that still exercises the same path.
+- A test fixture that hands a pointer to code under test takes it from a raw
+  place (`ptr::addr_of_mut!(*f.pgftl)`) or owns the allocation raw
+  (`Box::into_raw` with a `Drop` that frees it), so a later write through the
+  owning `Box` never invalidates a delivered pointer. Only Miri sees it.
 
 ## Adding a new device backend
 
