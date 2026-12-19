@@ -21,6 +21,10 @@ and snapshot sections describe where this code sits.
 - Rust formatting is rustfmt's, at its default width of 100 columns.
   `make cargo-fmt` runs `cargo fmt --all -- --check` and is a build blocker, so
   run `cargo fmt --all` instead of wrapping by hand.
+- A test too slow for the Miri interpreter shrinks its workload under
+  `#[cfg(miri)]`, so `make cargo-miri` stays inside the CI budget. The
+  `#[cfg(not(miri))]` branch keeps the full workload and the `#[cfg(miri)]`
+  branch the smallest one that still exercises the same path.
 
 ## Adding a new device backend
 

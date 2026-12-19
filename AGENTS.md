@@ -95,9 +95,10 @@ staging prefix, compiles a consumer against the installed headers with
 `make cargo-loom` puts Loom in place of the thread scheduler and explores the
 interleavings of `completion::finish` and `completion::wait`, where a lost
 wakeup would hang rather than fail. `make cargo-miri` runs the read, write and
-GC paths plus the container and bit helpers under Miri with Tree Borrows,
-which is what checks that a buffer tag never outlives the borrow it came from.
-Modules Miri still rejects are tracked in #160, #161 and #162.
+GC paths plus the container, module and bit helpers under Miri with Tree
+Borrows, which is what checks that a buffer tag never outlives the borrow it
+came from.
+Modules Miri still rejects are tracked in #161 and #162.
 
 ## Project Conventions
 
