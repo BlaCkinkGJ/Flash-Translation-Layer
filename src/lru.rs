@@ -34,6 +34,10 @@
 //!   takes the tail (oldest) first, so of two nodes sharing a key the newer
 //!   one (the one the index points at, and the one the C scan would return)
 //!   always outlives the older one.
+//! - The cache is only ever read and written through its `*mut lru_cache`. A
+//!   reference to the whole cache conflicts with the node pointers that live
+//!   inside the same allocation, which Tree Borrows rejects. Only Miri sees
+//!   that, so `make cargo-miri` is the gate for it.
 //! - The eviction policy is C's, not a standard evict-one: a `put` into a full
 //!   cache evicts `capacity` entries, i.e. drains it. Pinned by
 //!   `eviction_drains_whole_cache_when_full`. The issue raised this as an open
@@ -114,18 +118,18 @@ unsafe fn unlink(node: *mut lru_node) {
 ///
 /// # Safety
 /// `cache` is live and its list is non-empty (`cache->head->next != head`).
-unsafe fn evict_one(cache: &mut lru_cache) -> c_int {
-    let target = (*cache.head).prev;
+unsafe fn evict_one(cache: *mut lru_cache) -> c_int {
+    let target = (*(*cache).head).prev;
     unlink(target);
 
     let key = (*target).key;
     let value = (*target).value;
-    if cache.index.get(&key) == Some(&target) {
-        cache.index.remove(&key);
+    if (*cache).index.get(&key) == Some(&target) {
+        (*cache).index.remove(&key);
     }
 
     let mut ret = 0;
-    if let Some(deallocate) = cache.deallocate {
+    if let Some(deallocate) = (*cache).deallocate {
         ret = deallocate(key, value);
     }
     drop(Box::from_raw(target));
@@ -137,21 +141,21 @@ unsafe fn evict_one(cache: &mut lru_cache) -> c_int {
 ///
 /// # Safety
 /// `cache` is live.
-unsafe fn evict(cache: &mut lru_cache, nr_evict: usize) -> c_int {
+unsafe fn evict(cache: *mut lru_cache, nr_evict: usize) -> c_int {
     for _ in 0..nr_evict {
-        let head = cache.head;
+        let head = (*cache).head;
         if (*head).next == head {
             // C would target the sentinel here, call the dealloc callback with
             // it and free() it. Stop instead. The accounting stays as C left
             // it (see the module docs).
-            pr_debug!("eviction skipped: list is empty (size: {})", cache.size);
+            pr_debug!("eviction skipped: list is empty (size: {})", (*cache).size);
             break;
         }
         let ret = evict_one(cache);
         if ret != 0 {
             return ret;
         }
-        cache.size -= 1;
+        (*cache).size -= 1;
     }
     0
 }
@@ -168,7 +172,7 @@ pub unsafe extern "C" fn ffi_lru_init(capacity: usize, deallocate: LruDeallocFn)
         return ptr::null_mut();
     }
 
-    let mut cache = Box::new(lru_cache {
+    let cache = Box::into_raw(Box::new(lru_cache {
         capacity,
         size: 0,
         head: ptr::null_mut(),
@@ -180,16 +184,18 @@ pub unsafe extern "C" fn ffi_lru_init(capacity: usize, deallocate: LruDeallocFn)
             prev: ptr::null_mut(),
         },
         index: HashMap::new(),
-    });
+    }));
 
     // The Box allocation keeps `nil`'s address stable, so the sentinel can
-    // point at itself exactly like C's `&cache->nil`.
-    let nil = &mut cache.nil as *mut lru_node;
-    cache.head = nil;
-    cache.nil.next = nil;
-    cache.nil.prev = nil;
+    // point at itself exactly like C's `&cache->nil`. The pointer comes from
+    // the raw allocation, so the writes below do not disable the tag that an
+    // `&mut cache.nil` borrow would have given it.
+    let nil = ptr::addr_of_mut!((*cache).nil);
+    (*cache).head = nil;
+    (*cache).nil.next = nil;
+    (*cache).nil.prev = nil;
 
-    Box::into_raw(cache)
+    cache
 }
 
 /// Insert `key` / `value`, evicting the whole cache first when it is full.
@@ -199,16 +205,14 @@ pub unsafe extern "C" fn ffi_lru_init(capacity: usize, deallocate: LruDeallocFn)
 /// `cache` was returned by `ffi_lru_init` and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn ffi_lru_put(cache: *mut lru_cache, key: u64, value: usize) -> c_int {
-    let cache = &mut *cache;
-
-    if cache.size >= cache.capacity {
+    if (*cache).size >= (*cache).capacity {
         pr_debug!(
             "eviction is called (size: {}, cap: {})",
-            cache.size,
-            cache.capacity
+            (*cache).size,
+            (*cache).capacity
         );
         // C ignores this return value, so mirror that.
-        let _ = evict(cache, cache.capacity);
+        let _ = evict(cache, (*cache).capacity);
     }
 
     let node = Box::into_raw(Box::new(lru_node {
@@ -217,9 +221,9 @@ pub unsafe extern "C" fn ffi_lru_put(cache: *mut lru_cache, key: u64, value: usi
         next: ptr::null_mut(),
         prev: ptr::null_mut(),
     }));
-    insert_after(cache.head, node);
-    cache.size += 1;
-    cache.index.insert(key, node);
+    insert_after((*cache).head, node);
+    (*cache).size += 1;
+    (*cache).index.insert(key, node);
     0
 }
 
@@ -230,15 +234,13 @@ pub unsafe extern "C" fn ffi_lru_put(cache: *mut lru_cache, key: u64, value: usi
 /// `cache` was returned by `ffi_lru_init` and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn ffi_lru_get(cache: *mut lru_cache, key: u64) -> usize {
-    let cache = &mut *cache;
-
-    let node = match cache.index.get(&key) {
+    let node = match (*cache).index.get(&key) {
         Some(&node) => node,
         None => return 0,
     };
 
     unlink(node);
-    insert_after(cache.head, node);
+    insert_after((*cache).head, node);
     (*node).value
 }
 
@@ -254,27 +256,24 @@ pub unsafe extern "C" fn ffi_lru_free(cache: *mut lru_cache) -> c_int {
     }
 
     let mut ret = 0;
-    {
-        let cache_ref = &*cache;
-        let head = cache_ref.head;
-        let mut node = (*head).next;
-        while node != head {
-            let next = (*node).next;
-            if let Some(deallocate) = cache_ref.deallocate {
-                ret = deallocate((*node).key, (*node).value);
-                if ret != 0 {
-                    pr_err!(
-                        "deallocate failed (key: {}, value: {})",
-                        (*node).key,
-                        (*node).value
-                    );
-                    // C returns here, leaking this node and the rest.
-                    break;
-                }
+    let head = (*cache).head;
+    let mut node = (*head).next;
+    while node != head {
+        let next = (*node).next;
+        if let Some(deallocate) = (*cache).deallocate {
+            ret = deallocate((*node).key, (*node).value);
+            if ret != 0 {
+                pr_err!(
+                    "deallocate failed (key: {}, value: {})",
+                    (*node).key,
+                    (*node).value
+                );
+                // C returns here, leaking this node and the rest.
+                break;
             }
-            drop(Box::from_raw(node));
-            node = next;
         }
+        drop(Box::from_raw(node));
+        node = next;
     }
     drop(Box::from_raw(cache));
     ret
@@ -438,7 +437,13 @@ mod tests {
 
     #[test]
     fn big_fill_keeps_only_the_newest_capacity_entries() {
+        // 1024 entries take nine minutes under Miri's interpreter. The
+        // eviction cycle count is what matters, so shrink the cache under
+        // Miri and keep all 99 rounds.
+        #[cfg(not(miri))]
         const CAPACITY: usize = 1024;
+        #[cfg(miri)]
+        const CAPACITY: usize = 32;
         const TOTAL: usize = CAPACITY * 100;
 
         BIGFILL_CALLS.store(0, Ordering::SeqCst);

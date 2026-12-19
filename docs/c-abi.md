@@ -130,7 +130,7 @@ The layout assertions are the `DEVICE_STATIC_ASSERT` block
 (`include/flash.h:78-102`), `LIST_STATIC_ASSERT` (`include/list.h:40-47`) and
 `LRU_STATIC_ASSERT` (`include/lru.h:67-91`). Their Rust halves are the
 `layout_matches_c` tests in `src/device/mod.rs:953`, `src/flash.rs:173` and
-`src/lru.rs:355`, plus `node_layout_matches_c` in `src/list.rs:208`, which
+`src/lru.rs:348`, plus `node_layout_matches_c` in `src/list.rs:208`, which
 assert the same formulas with `offset_of!` and `size_of!`.
 
 Third party types are mirrored the same way where the backend reads their

@@ -77,7 +77,7 @@ corrupting memory. The list file names its test `node_layout_matches_c`.
 | `DEVICE_STATIC_ASSERT` | `include/device.h:224` | `src/device/mod.rs:953` |
 | `FLASH_STATIC_ASSERT` | `include/flash.h:78` | `src/flash.rs:173` |
 | `LIST_STATIC_ASSERT` | `include/list.h:40` | `src/list.rs:208` |
-| `LRU_STATIC_ASSERT` | `include/lru.h:67` | `src/lru.rs:355` |
+| `LRU_STATIC_ASSERT` | `include/lru.h:67` | `src/lru.rs:348` |
 | zbd sizes | `src/device/zone.rs:185` | `cargo test --features zone` |
 
 The zbd sizes are pinned by `const _: () = assert!(...)` rather than by a
@@ -208,10 +208,10 @@ lock deadlocks the model, which is what makes the job worth its minutes.
 
 `miri` (`.github/workflows/build.yml:238-247`) installs nightly with the Miri
 component and runs `make cargo-miri`, which puts the read, write and GC path
-tests plus the container and bit helpers under Miri with Tree Borrows. It
-catches a raw pointer used outside the borrow it came from, which is the shape
-of every buffer handoff these paths make. The modules Miri still rejects are
-tracked in #160, #161 and #162.
+tests plus the container, module and bit helpers under Miri with Tree Borrows.
+It catches a raw pointer used outside the borrow it came from, which is the
+shape of every buffer handoff these paths make. The modules Miri still rejects
+are tracked in #161 and #162.
 
 Codacy runs markdownlint, which is the gate for any line this document
 touches. Where those five jobs are declared in the workflow, Codacy is
