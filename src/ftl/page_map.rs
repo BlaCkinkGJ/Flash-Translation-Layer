@@ -175,14 +175,24 @@ mod tests {
     /// The L2P table, the segment array and its `use_bits` bitmaps belong to
     /// the FTL, so the tests read them through `f.pgftl`.
     struct Fixture {
-        dev: Box<device>,
+        dev: *mut device,
         badseg: Vec<u64>,
         pgftl: PageFtl,
     }
 
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Safety: `dev` came from `Box::into_raw` in `new`, and no other
+            // owner exists. The device goes before `pgftl`, whose `dev` is
+            // then dangling, which is safe while `PageFtl` has no drop glue.
+            unsafe {
+                drop(Box::from_raw(self.dev));
+            }
+        }
+    }
+
     impl Fixture {
         fn new() -> Self {
-            // Boxed so `pgftl.dev` stays valid when the `Fixture` moves.
             let mut dev = Box::new(unsafe { MaybeUninit::<device>::zeroed().assume_init() });
             dev.info.nr_bus = 2;
             dev.info.nr_chips = 2;
@@ -190,18 +200,25 @@ mod tests {
             dev.info.package.block.nr_pages = 4;
             dev.info.package.block.page.size = DEVICE_PAGE_SIZE;
 
+            // The device is a raw allocation from here on: `pgftl.dev` and
+            // the writes below go through `*dev`, and a `Box` owner would
+            // invalidate that pointer, or its own drop, under Tree Borrows.
+            let dev = Box::into_raw(dev);
             let mut badseg = vec![0u64; 1];
-            let total = dev.total_size();
+            // Safety: `dev` is the live allocation from `Box::into_raw`.
+            let total = unsafe { (*dev).total_size() };
+            // Safety: `dev` is the live allocation from `Box::into_raw`.
+            unsafe {
+                (*dev).badseg_bitmap = badseg.as_mut_ptr();
+            }
 
             let mut pgftl = PageFtl::empty();
-            pgftl.dev = &mut *dev;
+            pgftl.dev = dev;
             pgftl.trans_map = vec![u32::MAX; total / DEVICE_PAGE_SIZE + 1];
             // One `u64` per segment: `pages_per_segment` is 16 here.
             pgftl.segments = (0..3)
                 .map(|_| PageFtlSegment::empty(vec![0u64; 1], 16))
                 .collect();
-
-            dev.badseg_bitmap = badseg.as_mut_ptr();
 
             Fixture { dev, badseg, pgftl }
         }
@@ -273,7 +290,10 @@ mod tests {
             f.set_free(segnum, 1);
         }
         set_bit(&mut f.badseg, 0);
-        f.dev.badseg_bitmap = f.badseg.as_mut_ptr();
+        // Safety: `f.dev` is the live fixture allocation.
+        unsafe {
+            (*f.dev).badseg_bitmap = f.badseg.as_mut_ptr();
+        }
 
         let addr = get_free_page(&mut f.pgftl).expect("segment 1 has a free page");
         assert_eq!(addr.block(), 1);
@@ -333,7 +353,10 @@ mod tests {
         let mut f = Fixture::new();
         // A degenerate geometry: no pages in any segment, so every bitmap is
         // zero bits long. C scans nothing, warns, and ends with PADDR_EMPTY.
-        f.dev.info.package.block.nr_pages = 0;
+        // Safety: `f.dev` is the live fixture allocation.
+        unsafe {
+            (*f.dev).info.package.block.nr_pages = 0;
+        }
 
         assert_eq!(get_free_page(&mut f.pgftl), None);
         // C assigns `alloc_segnum` before the scan and `goto retry` walks on,

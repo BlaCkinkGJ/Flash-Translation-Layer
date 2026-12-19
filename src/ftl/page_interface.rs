@@ -504,11 +504,16 @@ mod tests {
 
     /// A flash handle over the fixture's page FTL, the state C's
     /// `page_ftl_module_init` would have built.
+    ///
+    /// The handle points into `f`, so `f` stays in place until the handle is
+    /// done. Tree Borrows re-tags a `Box`'s pointee when the fixture moves.
     fn flash_of(f: &mut Fixture) -> flash_device {
         f.pgftl.o_flags = FLAGS;
         flash_device {
             f_op: &PAGE_FOPS,
-            f_private: f.pgftl.as_mut() as *mut PageFtl as *mut c_void,
+            // Raw place, so a later field write through the Box does not
+            // disable the handle's pointer.
+            f_private: ptr::addr_of_mut!(*f.pgftl) as *mut c_void,
             f_submodule_exit: None,
         }
     }
@@ -695,7 +700,7 @@ mod tests {
         f.pgftl.o_flags = libc::O_CREAT | libc::O_RDONLY;
         let mut flash = flash_device {
             f_op: &PAGE_FOPS,
-            f_private: f.pgftl.as_mut() as *mut PageFtl as *mut c_void,
+            f_private: ptr::addr_of_mut!(*f.pgftl) as *mut c_void,
             f_submodule_exit: None,
         };
         let mut byte = [0u8; 1];
