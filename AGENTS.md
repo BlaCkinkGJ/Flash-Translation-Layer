@@ -94,11 +94,11 @@ staging prefix, compiles a consumer against the installed headers with
 
 `make cargo-loom` puts Loom in place of the thread scheduler and explores the
 interleavings of `completion::finish` and `completion::wait`, where a lost
-wakeup would hang rather than fail. `make cargo-miri` runs the read, write, GC
-and map paths plus the container, module and bit helpers under Miri with Tree
-Borrows, which is what checks that a buffer tag never outlives the borrow it
-came from.
-Modules Miri still rejects are tracked in #162.
+wakeup would hang rather than fail. `make cargo-miri` runs the page FTL paths
+(read, write, GC, map, core and interface) and the container, module and bit
+helpers under Miri with Tree Borrows, which is what checks that a buffer tag
+never outlives the borrow it came from. The `device::` tests are not in the
+loop.
 
 ## Project Conventions
 

@@ -24,11 +24,15 @@ and snapshot sections describe where this code sits.
 - A test too slow for the Miri interpreter shrinks its workload under
   `#[cfg(miri)]`, so `make cargo-miri` stays inside the CI budget. The
   `#[cfg(not(miri))]` branch keeps the full workload and the `#[cfg(miri)]`
-  branch the smallest one that still exercises the same path.
+  branch the smallest one that still exercises the same path. A test that
+  trips a Miri abort on purpose keeps running normally and carries
+  `#[cfg_attr(miri, ignore = "...")]` with the reason.
 - A test fixture that hands a pointer to code under test takes it from a raw
   place (`ptr::addr_of_mut!(*f.pgftl)`) or owns the allocation raw
   (`Box::into_raw` with a `Drop` that frees it), so a later write through the
   owning `Box` never invalidates a delivered pointer. Only Miri sees it.
+- A test-only variant of a production entry point lives beside it under
+  `#[cfg(test)]` and is named in the `docs/guards.md` seams section.
 
 ## Adding a new device backend
 
