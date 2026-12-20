@@ -165,8 +165,10 @@ axis each: standards (`/skill:code-review` against this file and the
 per-directory `AGENTS.md` files), spec (the issue
 body against the diff) and correctness and lean (`/skill:ponytail-review`).
 Fix what they find, repeat until a round finds nothing meaningful, rejecting a
-finding that contradicts a documented convention by quoting it. Merge once the
-checks are green, the findings are settled and the coverage gate holds.
+finding that contradicts a documented convention by quoting it. Squash-merge
+the pull request with `gh pr merge --squash` once the checks are green, the
+findings are settled and the coverage gate holds, so `main` keeps one commit
+per pull request and never carries a merge commit.
 
 **Standing rules.**
 
@@ -187,3 +189,5 @@ checks are green, the findings are settled and the coverage gate holds.
 - Keep a pull request description under 1000 characters. If it needs more, write
   it up in `docs/`, add it to the README list, and link the file.
 - Never force-push `main`, and never merge a pull request whose checks are red.
+- Squash-merge every pull request. Use `gh pr merge --squash` so the branch
+  commits fold into one commit on `main`, and never create a merge commit.
