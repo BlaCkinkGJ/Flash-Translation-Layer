@@ -157,6 +157,8 @@ make test USE_LOG_SILENT=1
 `make cargo-clippy` lints the crate with warnings as errors.
 `make cargo-fmt` checks the tree against rustfmt at its default width, which is
 100 columns, and needs `rustup component add rustfmt`.
+`make cargo-doc` builds the Rust API docs with warnings treated as errors, so a
+broken intra-doc link fails the target.
 `make cargo-coverage` writes an LCOV report once
 `rustup component add llvm-tools-preview` and `cargo install cargo-llvm-cov`
 have run.

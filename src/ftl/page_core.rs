@@ -9,10 +9,10 @@
 //! C's `page_ftl_submit_request`, the dispatch the interface layer and the GC
 //! loop drive.
 //!
-//! The statics mirror the file's statics: [`alloc_bitmap`], [`init_segment`],
-//! [`init_map`], [`gc_thread_main`] with its [`gc_thread_iteration`] turn and
-//! [`gc_pass`] body, and the checkpoint pair [`checkpoint_save`] /
-//! [`checkpoint_load`]. C's `page_ftl_segment_data_init` lives here as
+//! The statics mirror the file's statics: `alloc_bitmap`, `init_segment`,
+//! `init_map`, `gc_thread_main` with its `gc_thread_iteration` turn and
+//! `gc_pass` body, and the checkpoint pair `checkpoint_save` /
+//! `checkpoint_load`. C's `page_ftl_segment_data_init` lives here as
 //! [`segment_data_init`], its C home (`ftl/page/page-core.c:110`), and
 //! [`crate::ftl::page_gc`] calls it. C's `page_ftl_free_segments` has no port:
 //! the buffers it freed are owned here, so [`close`] drops them. C's
@@ -33,15 +33,13 @@ use std::io::Read;
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
 
-use crate::bits::set_bit;
-use crate::crc32::crc32;
+use crate::bits;
+use crate::crc32;
 use crate::device::{device_address, device_request, DeviceDirection, PADDR_EMPTY};
-use crate::ftl::page_gc::{do_gc, gc_from_list};
-use crate::ftl::page_read::read_page;
-use crate::ftl::page_write::write_page;
-use crate::ftl::{
-    lock_recover, PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
-};
+use crate::ftl::page_gc;
+use crate::ftl::page_read;
+use crate::ftl::page_write;
+use crate::ftl::{PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// C's `CRC32_INIT` (`include/crc32.h:9`), the seed of the checkpoint's
@@ -67,7 +65,7 @@ static GC_THREAD_STOP: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 /// updates cannot panic, so the policy's recovery only ever has to deal with a
 /// poison another thread's panic left behind.
 fn gc_thread_stop() -> MutexGuard<'static, Option<HashSet<usize>>> {
-    lock_recover(&GC_THREAD_STOP)
+    crate::ftl::lock_recover(&GC_THREAD_STOP)
 }
 
 /// Ask the collector of the FTL at `key` to stop, C's
@@ -120,6 +118,8 @@ fn checkpoint_path(name: *const c_char) -> Option<Box<str>> {
     if name.is_null() {
         return None;
     }
+    // SAFETY: `open` documents `name` as NULL or a NUL terminated string, and
+    // the null check above handles the first case.
     let name = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
     if name.is_empty() {
         return None;
@@ -182,7 +182,7 @@ fn init_segment(pgftl: &mut PageFtl) -> c_int {
             pr_err!("initialize the use bitmap failed (segnum: {})", segnum);
             return -libc::ENOMEM;
         };
-        segments.push(PageFtlSegment::empty(use_bits, pages_per_segment as i32));
+        segments.push(PageFtlSegment::new(use_bits, pages_per_segment as i32));
         pr_debug!(
             "initialize the segment {} (bits: {}, size: {})",
             segnum,
@@ -223,9 +223,11 @@ fn init_map(pgftl: &mut PageFtl) -> c_int {
 /// error.
 pub fn submit_request(pgftl: &mut PageFtl, request: &mut device_request) -> io::Result<isize> {
     match request.direction() {
-        Some(DeviceDirection::Write) => write_page(pgftl, request).map(|len| len as isize),
-        Some(DeviceDirection::Read) => read_page(pgftl, request).map(|len| len as isize),
-        Some(DeviceDirection::Erase) => do_gc(pgftl).map(|()| 0),
+        Some(DeviceDirection::Write) => {
+            page_write::write_page(pgftl, request).map(|len| len as isize)
+        }
+        Some(DeviceDirection::Read) => page_read::read_page(pgftl, request).map(|len| len as isize),
+        Some(DeviceDirection::Erase) => page_gc::do_gc(pgftl).map(|()| 0),
         None => {
             pr_err!("invalid flag detected: {}", request.flag);
             Err(io::Error::from_raw_os_error(libc::EINVAL))
@@ -248,9 +250,11 @@ fn gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
         return Ok(0);
     }
 
+    // SAFETY: every field of `device_request` accepts an all-zero bit pattern,
+    // and this request only carries the erase flag into `gc_from_list`.
     let mut request = unsafe { core::mem::MaybeUninit::<device_request>::zeroed().assume_init() };
     request.flag = DeviceDirection::Erase.into();
-    gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
+    page_gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
 }
 
 /// One turn of C's GC thread loop after the sleep
@@ -310,6 +314,8 @@ fn gc_thread_main(target: GcThreadTarget) {
         // C's GC thread reaches the FTL through `page_ftl_gc_from_list`, which
         // takes `pgftl->mutex` itself (`ftl/page/page-gc.c:259`, `:283`). The
         // native path below owns the borrow instead, so the mutex is held here.
+        // SAFETY: the target FTL stays live and unmoved until `close` joins
+        // this thread.
         let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
         if !gc_thread_iteration(lock.get()) {
             break;
@@ -381,16 +387,22 @@ fn checkpoint_save(pgftl: &PageFtl, path: &str) -> io::Result<()> {
 /// `crc32`'s incremental form takes the previous result with its final xor
 /// undone (`src/crc32.rs`), which is how the two parts are chained.
 fn checkpoint_crc(before_crc: &[u8], body: &[u8]) -> u32 {
-    let crc = crc32(
-        before_crc.as_ptr() as *const c_void,
-        before_crc.len(),
-        CRC32_INIT,
-    );
-    crc32(
-        body.as_ptr() as *const c_void,
-        body.len(),
-        crc ^ 0xFFFF_FFFF,
-    )
+    // SAFETY: both slices are live for the duration of their calls.
+    let crc = unsafe {
+        crc32::crc32(
+            before_crc.as_ptr() as *const c_void,
+            before_crc.len(),
+            CRC32_INIT,
+        )
+    };
+    // SAFETY: `body` is live for the duration of this call.
+    unsafe {
+        crc32::crc32(
+            body.as_ptr() as *const c_void,
+            body.len(),
+            crc ^ 0xFFFF_FFFF,
+        )
+    }
 }
 
 /// Load the checkpoint at `path` into `pgftl`.
@@ -558,7 +570,7 @@ fn restore_segments(pgftl: &mut PageFtl, free_pages: &[u32]) {
         let segment = &mut pgftl.segments[segnum];
         segment.nr_free_pages.store(*free as i32, Ordering::SeqCst);
         for page in 0..programmed as u64 {
-            set_bit(&mut segment.use_bits, page);
+            bits::set_bit(&mut segment.use_bits, page);
         }
     }
 
@@ -716,7 +728,7 @@ unsafe fn open_impl(
         Ok(handle) => {
             // Under the mutex, so a collector that wakes early cannot be inside
             // a pass while the owner writes these fields.
-            let _guard = lock_recover(&(*pgftl).mutex);
+            let _guard = crate::ftl::lock_recover(&(*pgftl).mutex);
             (*pgftl).gc_thread = Some(handle);
             (*pgftl).checkpoint = checkpoint;
             0
@@ -747,10 +759,14 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
     }
 
     let dev = pgftl.dev;
+    // SAFETY: `dev` is non-null from the check above, and `d_op` is NULL or a
+    // live table installed by the backend.
     let Some(device_open) = (unsafe { (*dev).d_op.as_ref() }).and_then(|ops| ops.open) else {
         pr_err!("device open failed");
         return -libc::EINVAL;
     };
+    // SAFETY: `dev` is live and `name` follows the open contract documented
+    // above.
     if unsafe { device_open(dev, name, flags) } != 0 {
         pr_err!("device open failed");
         return -libc::EINVAL;
@@ -781,6 +797,8 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
 /// C's `open` exception path: release what the call allocated and report
 /// `err`.
 fn open_failed(pgftl: *mut PageFtl, err: c_int) -> c_int {
+    // SAFETY: `open` owns the live, unmoved FTL pointer and no collector exists
+    // when setup fails, which is the contract `close` expects.
     let _ = unsafe { close(pgftl) };
     err
 }
@@ -805,7 +823,7 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     // Take the handle while holding the mutex: the collector may be inside a
     // pass, and `gc_thread` sits in the allocation its `&mut PageFtl` covers.
     let collector = {
-        let _guard = lock_recover(&(*pgftl).mutex);
+        let _guard = crate::ftl::lock_recover(&(*pgftl).mutex);
         (*pgftl).gc_thread.take()
     };
     // C joins whatever `gc_thread` holds, including the zeroed field `open`
@@ -842,9 +860,13 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     pgftl.gc_list = Vec::new();
     pgftl.gc_seg_bits = Vec::new();
 
+    // SAFETY: `dev` is non-null on the left of the condition, and a non-null
+    // `d_op` points at the backend's vtable.
     if !pgftl.dev.is_null() && !unsafe { (*pgftl.dev).d_op }.is_null() {
         let dev = pgftl.dev;
+        // SAFETY: the vtable pointer was just checked non-null.
         return match unsafe { (*(*dev).d_op).close } {
+            // SAFETY: `dev` is the live device the vtable was installed into.
             Some(device_close) => unsafe { device_close(dev) },
             None => -libc::ENODEV,
         };
@@ -867,6 +889,8 @@ pub unsafe extern "C" fn ffi_page_ftl_submit_request(
         pr_err!("null detected");
         return -(libc::EINVAL as isize);
     }
+    // SAFETY: the null checks above keep `pgftl` live and `PageFtlLock` holds
+    // its mutex for this entry point.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     match submit_request(lock.get(), &mut *request) {
         Ok(ret) => ret,
@@ -890,6 +914,8 @@ pub unsafe extern "C" fn ffi_page_ftl_segment_data_init(
         return -libc::EINVAL;
     }
 
+    // SAFETY: the null check above and the FFI contract keep `pgftl` live and
+    // exclusively borrowed for this call.
     let pgftl = unsafe { &mut *pgftl };
     // The caller's contract puts `segment` in `pgftl.segments`, which is what
     // C's `segment_number` arithmetic assumed too. The lookup refuses a
@@ -915,7 +941,7 @@ pub unsafe extern "C" fn ffi_page_ftl_segment_data_init(
 mod tests {
     use super::*;
     use crate::device::{Request, DEVICE_PAGE_SIZE};
-    use crate::ftl::test_support::{failing_open, CoreFixture};
+    use crate::ftl::test_support::{self, CoreFixture};
     use core::sync::atomic::AtomicUsize;
 
     /// Two segments of four pages: small enough that a write and an overwrite
@@ -1165,7 +1191,7 @@ mod tests {
         request_gc_stop(key);
         let f_ptr = core::ptr::addr_of_mut!(*f.pgftl);
         let collector = unsafe {
-            let _guard = lock_recover(&(*f_ptr).mutex);
+            let _guard = crate::ftl::lock_recover(&(*f_ptr).mutex);
             (*f_ptr)
                 .gc_thread
                 .take()
@@ -1420,7 +1446,7 @@ mod tests {
         pgftl.segments[0].lpn_list.push(1);
         pgftl.segments[0].nr_valid_pages.store(1, Ordering::SeqCst);
         pgftl.gc_list.insert(0, 0);
-        set_bit(&mut pgftl.gc_seg_bits, 0);
+        bits::set_bit(&mut pgftl.gc_seg_bits, 0);
         for segment in &pgftl.segments[..SEGMENTS] {
             segment.nr_free_pages.store(0, Ordering::SeqCst);
         }
@@ -1466,7 +1492,7 @@ mod tests {
     fn null_pointers_are_rejected_on_every_abi_entry() {
         let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
         let request = request(DeviceDirection::Write, 0, &mut []);
-        let mut bare = PageFtl::empty();
+        let mut bare = PageFtl::new();
 
         unsafe {
             assert_eq!(
@@ -1513,7 +1539,7 @@ mod tests {
         let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
         let real = unsafe { &*(*f.dev).d_op };
         let failing = crate::device::device_operations {
-            open: Some(failing_open),
+            open: Some(test_support::failing_open),
             write: real.write,
             read: real.read,
             erase: real.erase,
@@ -1933,7 +1959,7 @@ mod tests {
             );
             let pgftl = f.pgftl.as_mut();
             for (lpn, entry) in pgftl.trans_map[..pgftl.map_entries()].iter().enumerate() {
-                assert_eq!(*entry, PADDR_EMPTY, "case {} entry {}", index, lpn);
+                assert_eq!(*entry, PADDR_EMPTY, "case {index} entry {lpn}");
             }
             assert_eq!(pgftl.alloc_segnum, 0, "case {index}");
             assert_eq!(

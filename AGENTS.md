@@ -60,6 +60,7 @@ sudo make install                         # archive + headers under /usr/local
 make documents | make flow | make check   # docs, call graph, static analysis
 make cargo-clippy   # = cargo clippy --all-targets -- -D warnings
 make cargo-fmt      # = cargo fmt --all -- --check
+make cargo-doc      # = cargo doc --no-deps with -D warnings
 make cargo-coverage # cargo llvm-cov --lcov (llvm-tools + cargo-llvm-cov)
 make cargo-loom     # model check the completion handshake (--cfg loom)
 make cargo-miri     # pointer paths under Miri with Tree Borrows (nightly)

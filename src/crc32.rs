@@ -1,5 +1,61 @@
+//! CRC32 checksum over a byte buffer, matching C's `include/crc32.h`.
+//!
+//! [`crc32`] is the one exported symbol in this module and keeps its C name
+//! from before the migration. The safe callers this crate has pass slices that
+//! stay alive for the call.
+
 use std::os::raw::c_void;
 use std::sync::OnceLock;
+
+/// Compute the CRC32 checksum of `buf`.
+///
+/// # Safety
+/// The caller must ensure that `buf` points to at least `size` valid bytes.
+/// A null `buf` returns `initial ^ 0xFFFFFFFF`.
+///
+/// # Incremental Calculation
+/// For incremental CRC32, XOR the previous result with `0xFFFFFFFF` and pass
+/// it as the next `initial`. The function XORs its output with `0xFFFFFFFF`, so
+/// chaining calls means reverting that final XOR on the way in.
+#[no_mangle]
+pub unsafe extern "C" fn crc32(buf: *const c_void, size: usize, initial: u32) -> u32 {
+    if buf.is_null() || size == 0 {
+        return initial ^ 0xFFFFFFFF;
+    }
+
+    let mut crc = initial;
+
+    // SAFETY: the checks above guarantee that `buf` is not null and `size` is
+    // positive. The caller must still ensure `buf` points to at least `size`
+    // valid bytes.
+    let slice = unsafe { std::slice::from_raw_parts(buf as *const u8, size) };
+
+    let tables = crc32_tables();
+
+    // Slice by 8: consume whole 8-byte chunks first.
+    let (chunks, remainder) = slice.as_chunks::<8>();
+    for chunk in chunks {
+        let one = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let two = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+
+        crc = tables[7][(one & 0xFF) as usize]
+            ^ tables[6][((one >> 8) & 0xFF) as usize]
+            ^ tables[5][((one >> 16) & 0xFF) as usize]
+            ^ tables[4][(one >> 24) as usize]
+            ^ tables[3][(two & 0xFF) as usize]
+            ^ tables[2][((two >> 8) & 0xFF) as usize]
+            ^ tables[1][((two >> 16) & 0xFF) as usize]
+            ^ tables[0][(two >> 24) as usize];
+    }
+
+    // The remainder is shorter than 8 bytes, so take it one byte at a time.
+    for &byte in remainder {
+        let index = ((crc ^ (byte as u32)) & 0xFF) as usize;
+        crc = tables[0][index] ^ (crc >> 8);
+    }
+
+    crc ^ 0xFFFFFFFF
+}
 
 static CRC32_TAB: [u32; 256] = [
     0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,
@@ -38,69 +94,19 @@ static CRC32_TAB: [u32; 256] = [
 
 static CRC32_TABLES: OnceLock<[[u32; 256]; 8]> = OnceLock::new();
 
-fn get_crc32_tables() -> &'static [[u32; 256]; 8] {
+fn crc32_tables() -> &'static [[u32; 256]; 8] {
     CRC32_TABLES.get_or_init(|| {
         let mut tables = [[0u32; 256]; 8];
         tables[0] = CRC32_TAB;
-        #[allow(clippy::needless_range_loop)]
-        for i in 1..8 {
-            for j in 0..256 {
-                let prev = tables[i - 1][j];
-                tables[i][j] = (prev >> 8) ^ CRC32_TAB[(prev & 0xFF) as usize];
+        let mut previous = CRC32_TAB;
+        for row in tables.iter_mut().skip(1) {
+            for (slot, &prev) in row.iter_mut().zip(previous.iter()) {
+                *slot = (prev >> 8) ^ CRC32_TAB[(prev & 0xFF) as usize];
             }
+            previous = *row;
         }
         tables
     })
-}
-
-/// Compute the CRC32 checksum of `buf`.
-///
-/// # Safety
-/// The caller must ensure that `buf` points to at least `size` valid bytes.
-/// A null `buf` returns `initial ^ 0xFFFFFFFF`.
-///
-/// # Incremental Calculation
-/// For incremental CRC32, pass the previous result XORed with `0xFFFFFFFF` as
-/// the next `initial`. The function XORs its output with `0xFFFFFFFF`, so
-/// chaining calls means reverting that final XOR on the way in.
-#[no_mangle]
-pub extern "C" fn crc32(buf: *const c_void, size: usize, initial: u32) -> u32 {
-    if buf.is_null() || size == 0 {
-        return initial ^ 0xFFFFFFFF;
-    }
-
-    let mut crc = initial;
-
-    // Safety: the checks above guarantee that `buf` is not null and `size` is
-    // positive. The caller must still ensure `buf` points to at least `size`
-    // valid bytes.
-    let slice = unsafe { std::slice::from_raw_parts(buf as *const u8, size) };
-
-    let tables = get_crc32_tables();
-
-    // Slice by 8: consume whole 8-byte chunks first.
-    let (chunks, remainder) = slice.as_chunks::<8>();
-    for chunk in chunks {
-        let one = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let two = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-
-        crc = tables[7][(one & 0xFF) as usize]
-            ^ tables[6][((one >> 8) & 0xFF) as usize]
-            ^ tables[5][((one >> 16) & 0xFF) as usize]
-            ^ tables[4][(one >> 24) as usize]
-            ^ tables[3][(two & 0xFF) as usize]
-            ^ tables[2][((two >> 8) & 0xFF) as usize]
-            ^ tables[1][((two >> 16) & 0xFF) as usize]
-            ^ tables[0][(two >> 24) as usize];
-    }
-
-    // The remainder is shorter than 8 bytes, so take it one byte at a time.
-    for &byte in remainder {
-        let index = ((crc ^ (byte as u32)) & 0xFF) as usize;
-        crc = tables[0][index] ^ (crc >> 8);
-    }
-
-    crc ^ 0xFFFFFFFF
 }
 
 #[cfg(test)]
@@ -135,8 +141,9 @@ mod tests {
         for input in &inputs {
             let initial = 0xFFFFFFFF;
             let res_bytes = crc32_byte_by_byte(input, initial);
-            let res_slice = crc32(input.as_ptr() as *const c_void, input.len(), initial);
-            assert_eq!(res_bytes, res_slice, "Failed for input: {:?}", input);
+            // SAFETY: `input` is a live slice for the duration of the call.
+            let res_slice = unsafe { crc32(input.as_ptr() as *const c_void, input.len(), initial) };
+            assert_eq!(res_bytes, res_slice, "Failed for input: {input:?}");
         }
     }
 }

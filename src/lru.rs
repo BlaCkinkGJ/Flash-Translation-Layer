@@ -58,9 +58,13 @@ pub type LruDeallocFn = Option<unsafe extern "C" fn(u64, usize) -> c_int>;
 /// See `layout_matches_c`.
 #[repr(C)]
 pub struct lru_node {
+    /// Cache key.
     pub key: u64,
+    /// Value stored with the key.
     pub value: usize,
+    /// Next node towards the most recently used end.
     pub next: *mut lru_node,
+    /// Previous node towards the least recently used end.
     pub prev: *mut lru_node,
 }
 

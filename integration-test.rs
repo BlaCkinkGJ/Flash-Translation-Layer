@@ -61,9 +61,9 @@ use std::time::{Duration, Instant};
 
 use ftl_rust::device::DeviceModule;
 use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page_interface::{ffi_flash_read, ffi_flash_write};
+use ftl_rust::ftl::page_interface;
 use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
-use ftl_rust::module::{ffi_module_exit, ffi_module_init, PAGE_FTL_MODULE};
+use ftl_rust::module::{self, PAGE_FTL_MODULE};
 use libc::{off_t, ssize_t};
 
 /// C's `BLOCK_SIZE`, the transfer size of every request
@@ -197,7 +197,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         // open until every worker has joined, and `buffer` is `BLOCK_SIZE`
         // writable bytes.
         let ret = unsafe {
-            ffi_flash_read(
+            page_interface::ffi_flash_read(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,
@@ -254,7 +254,7 @@ fn write_thread(flash: SharedFlash, seed: u64) {
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
         let ret = unsafe {
-            ffi_flash_write(
+            page_interface::ffi_flash_write(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,
@@ -289,7 +289,7 @@ fn overwrite_thread(flash: SharedFlash) {
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
         let ret = unsafe {
-            ffi_flash_write(
+            page_interface::ffi_flash_write(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,
@@ -332,7 +332,9 @@ fn main() {
 
     // Safety: `flash` is a writable out parameter and `DeviceModule::Ramdisk`
     // is C's `RAMDISK_MODULE` (`integration-test.c:190`).
-    let ret = unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64) };
+    let ret = unsafe {
+        module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64)
+    };
     assert_eq!(ret, 0, "module init failed");
     assert!(!flash.is_null(), "module init left no handle");
 
@@ -360,7 +362,11 @@ fn main() {
     assert_eq!(unsafe { close(flash) }, 0, "close failed");
 
     // Safety: `flash` came from the module init and is now closed.
-    assert_eq!(unsafe { ffi_module_exit(flash) }, 0, "module exit failed");
+    assert_eq!(
+        unsafe { module::ffi_module_exit(flash) },
+        0,
+        "module exit failed"
+    );
 
     if !report_missing_blocks() {
         // C exits `0` here as well, which is the one behaviour of the C program

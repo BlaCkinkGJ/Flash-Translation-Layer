@@ -293,8 +293,8 @@ clean:
 	rm -f $(INTEGRATION_TEST_TARGET) $(BENCHMARK_TARGET)
 	cargo clean
 
-.PHONY: build_rust cargo-test cargo-clippy cargo-fmt cargo-coverage cargo-loom \
-	cargo-miri test consumer-check config check-config FORCE
+.PHONY: build_rust cargo-test cargo-clippy cargo-fmt cargo-doc cargo-coverage \
+	cargo-loom cargo-miri test consumer-check config check-config FORCE
 
 build_rust: $(RUST_LIB)
 
@@ -311,6 +311,11 @@ cargo-clippy:
 # columns. Requires `rustup component add rustfmt`.
 cargo-fmt:
 	cargo fmt --all -- --check
+
+# Build the Rust API docs with warnings treated as errors, so a broken
+# intra-doc link or a malformed code block fails the build.
+cargo-doc:
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps $(RUST_FEATURE_FLAG)
 
 # Model check the completion handshake: signal under the lock, wait on it.
 # Loom takes over the thread scheduler, so a lost wakeup fails instead of

@@ -72,10 +72,12 @@ impl Completion for RawCompletion {
     type Guard<'a> = ();
 
     fn lock(&self) {
+        // SAFETY: `RawCompletion` wraps a live request whose mutex C initialized.
         unsafe { libc::pthread_mutex_lock(core::ptr::addr_of_mut!((*self.0).mutex)) };
     }
 
     fn cond_wait(&self, _guard: ()) {
+        // SAFETY: the mutex is held and the request's condvar is initialized.
         unsafe {
             libc::pthread_cond_wait(
                 core::ptr::addr_of_mut!((*self.0).cond),
@@ -85,14 +87,18 @@ impl Completion for RawCompletion {
     }
 
     fn unlock(&self, _guard: ()) {
+        // SAFETY: this call releases the mutex the guard holds.
         unsafe { libc::pthread_mutex_unlock(core::ptr::addr_of_mut!((*self.0).mutex)) };
     }
 
     fn cond_signal(&self) {
+        // SAFETY: the request's condvar is initialized and the mutex is held.
         unsafe { libc::pthread_cond_signal(core::ptr::addr_of_mut!((*self.0).cond)) };
     }
 
     fn finished(&self) -> bool {
+        // SAFETY: `is_finish` lives inside the live request and C accesses it
+        // atomically.
         unsafe {
             core::sync::atomic::AtomicI32::from_ptr((*self.0).is_finish.get())
                 .load(core::sync::atomic::Ordering::SeqCst)
@@ -101,6 +107,8 @@ impl Completion for RawCompletion {
     }
 
     fn set_finished(&self) {
+        // SAFETY: `is_finish` lives inside the live request and C accesses it
+        // atomically.
         unsafe {
             core::sync::atomic::AtomicI32::from_ptr((*self.0).is_finish.get())
                 .store(1, core::sync::atomic::Ordering::SeqCst)

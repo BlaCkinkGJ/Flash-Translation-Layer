@@ -1,8 +1,8 @@
 //! Performance benchmark over the page FTL, the Rust port of `benchmark.c`.
 //!
-//! The program drives C's ABI in C's order. [`ffi_module_init`] brings the page
+//! The program drives C's ABI in C's order. [`module::ffi_module_init`] brings the page
 //! FTL up over the device module `-d` names, then `flash->f_op->open` opens it.
-//! Every transfer goes through [`ffi_flash_write`] / [`ffi_flash_read`], the
+//! Every transfer goes through [`page_interface::ffi_flash_write`] / [`page_interface::ffi_flash_read`], the
 //! dispatch pair over the same two hooks. Nothing here mirrors a C struct, and
 //! the handle comes from `ftl_rust::flash`.
 //!
@@ -58,11 +58,11 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ftl_rust::crc32::crc32;
+use ftl_rust::crc32;
 use ftl_rust::device::DeviceModule;
 use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page_interface::{ffi_flash_read, ffi_flash_write};
-use ftl_rust::module::{ffi_module_exit, ffi_module_init, PAGE_FTL_MODULE};
+use ftl_rust::ftl::page_interface;
+use ftl_rust::module::{self, PAGE_FTL_MODULE};
 use libc::{off_t, ssize_t};
 
 /// `printf` to a stream, which C calls for its side effect and never checks.
@@ -109,7 +109,7 @@ const INT32_MAX: usize = i32::MAX as usize;
 const MIB: usize = 0x1 << 20;
 
 /// C's `module_str` and `module_list` as one table, in C's order: the `-m` name
-/// and the module number [`ffi_module_init`] takes.
+/// and the module number [`module::ffi_module_init`] takes.
 const MODULES: [(&str, c_int); 1] = [("pgftl", PAGE_FTL_MODULE)];
 
 /// C's `device_str` and `device_list` as one table, in C's order: the `-d` name
@@ -713,7 +713,8 @@ fn sweep(shared: &Shared, workload: Workload, thread_id: usize) -> Vec<u64> {
         // The buffer is filled outside the timed window on both paths, as in C.
         if workload.is_write() {
             fill_buffer_random(&mut buffer, &mut seed);
-            let sum = crc32(buffer.as_ptr().cast(), shared.block_sz, CRC32_INIT);
+            // SAFETY: `buffer` is a live slice for the duration of the call.
+            let sum = unsafe { crc32::crc32(buffer.as_ptr().cast(), shared.block_sz, CRC32_INIT) };
             shared.crc32_list[offset as usize / shared.block_sz].store(sum, Ordering::SeqCst);
         } else {
             buffer.fill(0);
@@ -724,14 +725,14 @@ fn sweep(shared: &Shared, workload: Workload, thread_id: usize) -> Vec<u64> {
         // `block_sz` bytes.
         let ret = unsafe {
             if workload.is_write() {
-                ffi_flash_write(
+                page_interface::ffi_flash_write(
                     shared.flash,
                     buffer.as_mut_ptr().cast(),
                     shared.block_sz,
                     offset,
                 )
             } else {
-                ffi_flash_read(
+                page_interface::ffi_flash_read(
                     shared.flash,
                     buffer.as_mut_ptr().cast(),
                     shared.block_sz,
@@ -750,7 +751,8 @@ fn sweep(shared: &Shared, workload: Workload, thread_id: usize) -> Vec<u64> {
         shared.wp[thread_id].store(index, Ordering::SeqCst);
 
         if workload.is_read() {
-            let sum = crc32(buffer.as_ptr().cast(), shared.block_sz, CRC32_INIT);
+            // SAFETY: `buffer` is a live slice for the duration of the call.
+            let sum = unsafe { crc32::crc32(buffer.as_ptr().cast(), shared.block_sz, CRC32_INIT) };
             let block = offset as usize / shared.block_sz;
             if sum != shared.crc32_list[block].load(Ordering::SeqCst) {
                 shared.crc32_is_match[block].store(false, Ordering::SeqCst);
@@ -877,7 +879,7 @@ fn run(parm: Parameters) {
     let device = DEVICES[parm.device_idx].1;
     // Safety: `flash` is a writable out parameter, the module number is a table
     // index, and the device number is the flag word C passes.
-    let rc = unsafe { ffi_module_init(module, &mut flash, device as u64) };
+    let rc = unsafe { module::ffi_module_init(module, &mut flash, device as u64) };
     check(rc == 0, "module init failed");
     check(!flash.is_null(), "module init left no handle");
 
@@ -989,7 +991,10 @@ fn run(parm: Parameters) {
     let close = unsafe { (*(*flash).f_op).close }.expect("the FTL installs close");
     check(unsafe { close(flash) } == 0, "close failed");
     // Safety: `flash` came from the module init and the device is closed.
-    check(unsafe { ffi_module_exit(flash) } == 0, "module exit failed");
+    check(
+        unsafe { module::ffi_module_exit(flash) } == 0,
+        "module exit failed",
+    );
 
     print_parameters(&parm, &mut out);
 }
@@ -1399,16 +1404,23 @@ mod tests {
         let mut buffer = [0u8; 128];
         let mut seed = 0xabcd_ef01_2345_6789;
         fill_buffer_random(&mut buffer, &mut seed);
-        let sum = crc32(buffer.as_ptr().cast(), buffer.len(), CRC32_INIT);
+        // SAFETY: both buffers are live slices for the duration of the calls.
+        let sum = unsafe { crc32::crc32(buffer.as_ptr().cast(), buffer.len(), CRC32_INIT) };
 
         let mut same = [0u8; 128];
         let mut seed = 0xabcd_ef01_2345_6789;
         fill_buffer_random(&mut same, &mut seed);
-        assert_eq!(crc32(same.as_ptr().cast(), same.len(), CRC32_INIT), sum);
+        assert_eq!(
+            unsafe { crc32::crc32(same.as_ptr().cast(), same.len(), CRC32_INIT) },
+            sum
+        );
 
         // One changed byte is what the match flag has to catch.
         same[0] ^= 0xFF;
-        assert_ne!(crc32(same.as_ptr().cast(), same.len(), CRC32_INIT), sum);
+        assert_ne!(
+            unsafe { crc32::crc32(same.as_ptr().cast(), same.len(), CRC32_INIT) },
+            sum
+        );
     }
 
     #[test]

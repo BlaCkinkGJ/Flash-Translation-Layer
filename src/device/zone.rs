@@ -264,9 +264,12 @@ impl AlignedBuffer {
     /// alignment or the allocation fails, which is `posix_memalign` returning
     /// non-zero.
     fn new(size: usize) -> Option<Self> {
+        // SAFETY: `sysconf` has no preconditions for a valid name constant.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let align = page.max(1) as usize;
         let layout = Layout::from_size_align(size, align).ok()?;
+        // SAFETY: `layout` came from `Layout::from_size_align` with a non-zero
+        // alignment, so it meets the allocator contract.
         let ptr = unsafe { alloc(layout) };
         if ptr.is_null() {
             return None;
@@ -275,6 +278,8 @@ impl AlignedBuffer {
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` came from `alloc(layout)` with `layout.size()`
+        // bytes and is live for the borrow of `self`.
         unsafe { slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
     }
 
@@ -285,6 +290,8 @@ impl AlignedBuffer {
 
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
+        // SAFETY: this is the sole owner of the allocation from `alloc` and
+        // passes back the same layout.
         unsafe { dealloc(self.ptr, self.layout) };
     }
 }
@@ -299,6 +306,7 @@ pub struct ZoneBackend {
 // `DeviceOperations`: a backend is callable from any thread, and the caller
 // must not issue overlapping requests. C's zoned backend makes the same deal.
 // `UnsafeCell` is what would otherwise make this `!Sync`.
+// SAFETY: every mutating method is unsafe and the caller serializes requests.
 unsafe impl Sync for ZoneBackend {}
 
 impl ZoneBackend {
@@ -747,9 +755,7 @@ pub unsafe extern "C" fn ffi_zone_device_exit(dev: *mut device) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{
-        device_address, ffi_device_module_exit, ffi_device_module_init, DeviceModule, Request,
-    };
+    use crate::device::{device_address, DeviceModule, Request};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::ffi::CString;
     use std::path::Path;
@@ -829,7 +835,7 @@ mod tests {
 
             let mut dev: *mut device = ptr::null_mut();
             assert_eq!(
-                ffi_device_module_init(DeviceModule::Zone as u64, &mut dev, 0),
+                crate::device::ffi_device_module_init(DeviceModule::Zone as u64, &mut dev, 0),
                 0
             );
             assert!(!dev.is_null());
@@ -840,7 +846,7 @@ mod tests {
             // The vtable's close runs before the backend is released.
             let ops = &*(*dev).d_op;
             assert_eq!((ops.close.unwrap())(dev), 0);
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
         }
     }
 
@@ -849,7 +855,7 @@ mod tests {
         unsafe {
             let mut dev: *mut device = ptr::null_mut();
             assert_eq!(
-                ffi_device_module_init(DeviceModule::Zone as u64, &mut dev, 0),
+                crate::device::ffi_device_module_init(DeviceModule::Zone as u64, &mut dev, 0),
                 0
             );
             let missing = CString::new("/nonexistent/ftl-zone-device").unwrap();
@@ -865,7 +871,7 @@ mod tests {
             // descriptors and the zone array but not the metadata.
             assert!(!(*dev).d_private.is_null());
             assert_eq!((ops.close.unwrap())(dev), 0);
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
         }
     }
 
@@ -1269,7 +1275,7 @@ mod tests {
 
         let mut dev: *mut device = ptr::null_mut();
         assert_eq!(
-            ffi_device_module_init(DeviceModule::Zone as u64, &mut dev, 0),
+            crate::device::ffi_device_module_init(DeviceModule::Zone as u64, &mut dev, 0),
             0
         );
         let ops = &*(*dev).d_op;
@@ -1400,6 +1406,6 @@ mod tests {
         );
 
         assert_eq!((ops.close.unwrap())(dev), 0);
-        assert_eq!(ffi_device_module_exit(dev), 0);
+        assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
     }
 }

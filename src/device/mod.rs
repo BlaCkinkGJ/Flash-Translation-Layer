@@ -118,9 +118,13 @@ const BLOCK_MASK: u32 = (1u32 << DEVICE_NR_BLOCKS_BITS) - 1;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceModule {
+    /// RAM disk backend, C's `RAMDISK_MODULE`.
     Ramdisk = 0,
+    /// `BlueDBM` backend, C's `BLUEDBM_MODULE`.
     Bluedbm = 1,
+    /// Zoned block device backend, C's `ZONE_MODULE`.
     Zone = 2,
+    /// Raspberry Pi NAND backend, C's `RASPBERRY_MODULE`.
     Raspberry = 3,
 }
 
@@ -130,6 +134,7 @@ pub const DEVICE_MODULE_COUNT: usize = 4;
 impl DeviceModule {
     /// Map the `modnum` the C API passes to a module, or `None` when it is out
     /// of range.
+    #[must_use]
     pub const fn from_modnum(modnum: u64) -> Option<Self> {
         match modnum {
             0 => Some(DeviceModule::Ramdisk),
@@ -146,14 +151,18 @@ impl DeviceModule {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceDirection {
+    /// Program a page, C's `DEVICE_WRITE`.
     Write = 0,
+    /// Read a page, C's `DEVICE_READ`.
     Read = 1,
+    /// Erase a block, C's `DEVICE_ERASE`.
     Erase = 2,
 }
 
 impl DeviceDirection {
     /// Map the `flag` word of a request to a direction, or `None` for a value C
     /// does not define.
+    #[must_use]
     pub const fn from_flag(flag: c_uint) -> Option<Self> {
         match flag {
             0 => Some(DeviceDirection::Write),
@@ -188,11 +197,13 @@ impl From<DeviceDirection> for c_uint {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct device_address {
+    /// Packed bitfield word, C's `lpn` member.
     pub lpn: u32,
 }
 
 impl device_address {
     /// Pack a physical address the way C's `format` view does.
+    #[must_use]
     pub const fn new(bus: u32, chip: u32, block: u32, page: u32) -> Self {
         Self {
             lpn: ((bus & BUS_MASK) << BUS_SHIFT)
@@ -208,6 +219,7 @@ impl device_address {
     /// `page` is a linear index across the low (bus + chip + page) bits, not a
     /// page within a block, so this is not `new(0, 0, segment, page)`. The
     /// segment number is 16 bits because C's cast truncates it to 16.
+    #[must_use]
     pub const fn from_segment_page(segment: u16, page: u32) -> Self {
         Self {
             lpn: ((segment as u32) << BLOCK_SHIFT) | page,
@@ -215,21 +227,25 @@ impl device_address {
     }
 
     /// Bus (channel) of this address.
+    #[must_use]
     pub const fn bus(&self) -> u32 {
         (self.lpn >> BUS_SHIFT) & BUS_MASK
     }
 
     /// Chip (way) of this address.
+    #[must_use]
     pub const fn chip(&self) -> u32 {
         (self.lpn >> CHIP_SHIFT) & CHIP_MASK
     }
 
     /// Page within the block.
+    #[must_use]
     pub const fn page(&self) -> u32 {
         (self.lpn >> PAGE_SHIFT) & PAGE_MASK
     }
 
     /// Block (segment) of this address.
+    #[must_use]
     pub const fn block(&self) -> u32 {
         (self.lpn >> BLOCK_SHIFT) & BLOCK_MASK
     }
@@ -240,6 +256,7 @@ impl device_address {
     /// The low (bus + chip + page) bits are the segment-local page number that
     /// `paddr.lpn |= page` builds in C's `page_ftl_get_free_page` and that a
     /// segment's `use_bits` bitmap indexes.
+    #[must_use]
     pub const fn segment_page(&self) -> u32 {
         self.lpn & ((1 << BLOCK_SHIFT) - 1)
     }
@@ -286,23 +303,33 @@ pub type DeviceEndReqFn = Option<unsafe extern "C" fn(*mut device_request)>;
 /// keeps its C offset (see `layout_matches_c`).
 #[repr(C)]
 pub struct device_request {
+    /// Direction word, see [`device_request::direction`].
     pub flag: c_uint,
+    /// Number of bytes the request covers.
     pub data_len: usize,
+    /// Absolute byte offset of the transfer.
     pub sector: usize,
+    /// Physical address the backend reads or writes.
     pub paddr: device_address,
+    /// Caller's data buffer.
     pub data: *mut c_void,
+    /// Backend completion callback, run once the request finishes.
     pub end_rq: DeviceEndReqFn,
     /// Written by whichever thread finishes the request, so it is a cell. C
     /// sees a plain `int` at the same offset.
     pub is_finish: UnsafeCell<c_int>,
+    /// Guards `is_finish` and the completion condition variable.
     pub mutex: pthread_mutex_t,
+    /// Wakes the thread waiting for completion.
     pub cond: pthread_cond_t,
+    /// Backend-private pointer, carrying the FTL or staging buffer state.
     pub rq_private: *mut c_void,
 }
 
 impl device_request {
     /// Direction of this request, or `None` for a value C does not define.
     /// A zeroed request reads as `Write`, because C's `DEVICE_WRITE` is 0.
+    #[must_use]
     pub fn direction(&self) -> Option<DeviceDirection> {
         DeviceDirection::from_flag(self.flag)
     }
@@ -312,6 +339,8 @@ impl device_request {
     /// C touches this word with `__atomic_*` and the allocator uses the same
     /// `AtomicI32`, so no plain access can race with it.
     fn finished_flag(&self) -> &AtomicI32 {
+        // SAFETY: `is_finish` lives inside the request allocation and C only
+        // touches it with atomic operations.
         unsafe { AtomicI32::from_ptr(self.is_finish.get()) }
     }
 
@@ -319,6 +348,7 @@ impl device_request {
     ///
     /// Uses a sequentially consistent load, the read side of C's `__atomic_*`
     /// in `page_ftl_read_end_rq`, so a waiting thread can poll it.
+    #[must_use]
     pub fn is_finish(&self) -> bool {
         self.finished_flag().load(Ordering::SeqCst) != 0
     }
@@ -349,6 +379,7 @@ impl device_request {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct device_page {
+    /// Page size in bytes.
     pub size: usize,
 }
 
@@ -356,7 +387,9 @@ pub struct device_page {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct device_block {
+    /// Page geometry shared by the blocks.
     pub page: device_page,
+    /// Pages in one block.
     pub nr_pages: usize,
 }
 
@@ -364,7 +397,9 @@ pub struct device_block {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct device_package {
+    /// Block geometry shared by the packages.
     pub block: device_block,
+    /// Blocks in one package.
     pub nr_blocks: usize,
 }
 
@@ -372,8 +407,11 @@ pub struct device_package {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct device_info {
+    /// Package geometry shared by the buses and chips.
     pub package: device_package,
+    /// Number of buses (channels).
     pub nr_bus: usize,
+    /// Number of chips (ways) per bus.
     pub nr_chips: usize,
 }
 
@@ -383,43 +421,56 @@ pub struct device_info {
 /// routine. The geometry lives in `info` and is filled by the backend's `open`.
 #[repr(C)]
 pub struct device {
+    /// Guards device-level state shared with the C caller.
     pub mutex: pthread_mutex_t,
+    /// Backend operations vtable installed by [`device::install_backend`].
     pub d_op: *const device_operations,
+    /// Geometry filled by the backend's `open`.
     pub info: device_info,
+    /// Bitmap of bad segments, owned by the backend.
     pub badseg_bitmap: *mut u64,
+    /// Backend-private pointer, pointing at the installed slot.
     pub d_private: *mut c_void,
+    /// Backend teardown run by `ffi_module_exit`.
     pub d_submodule_exit: Option<unsafe extern "C" fn(*mut device) -> c_int>,
 }
 
 impl device {
     /// Number of segments in the flash board (C's `device_get_nr_segments`).
+    #[must_use]
     pub fn nr_segments(&self) -> usize {
         self.info.package.nr_blocks
     }
 
     /// Number of blocks in a segment (C's `device_get_blocks_per_segment`).
+    #[must_use]
     pub fn blocks_per_segment(&self) -> usize {
         self.info.nr_bus * self.info.nr_chips
     }
 
     /// Number of pages in a segment (C's `device_get_pages_per_segment`).
+    #[must_use]
     pub fn pages_per_segment(&self) -> usize {
         self.blocks_per_segment() * self.info.package.block.nr_pages
     }
 
     /// NAND page size in bytes (C's `device_get_page_size`).
+    #[must_use]
     pub fn page_size(&self) -> usize {
         self.info.package.block.page.size
     }
 
     /// Total size of the flash board in bytes (C's `device_get_total_size`).
+    #[must_use]
     pub fn total_size(&self) -> usize {
         self.nr_segments() * self.pages_per_segment() * self.page_size()
     }
 
     /// Total number of pages in the flash board (C's `device_get_total_pages`).
     ///
-    /// Panics when the page size is zero. C divides by zero there.
+    /// # Panics
+    /// When the page size is zero. C divides by zero there.
+    #[must_use]
     pub fn total_pages(&self) -> usize {
         self.total_size() / self.page_size()
     }
@@ -429,10 +480,15 @@ impl device {
 /// [`device::d_op`]. C calls these five pointers directly.
 #[repr(C)]
 pub struct device_operations {
+    /// Open the backend, C's `device_operations.open`.
     pub open: Option<unsafe extern "C" fn(*mut device, *const c_char, c_int) -> c_int>,
+    /// Write a request, C's `device_operations.write`.
     pub write: Option<unsafe extern "C" fn(*mut device, *mut device_request) -> isize>,
+    /// Read a request, C's `device_operations.read`.
     pub read: Option<unsafe extern "C" fn(*mut device, *mut device_request) -> isize>,
+    /// Erase a request, C's `device_operations.erase`.
     pub erase: Option<unsafe extern "C" fn(*mut device, *mut device_request) -> c_int>,
+    /// Close the backend, C's `device_operations.close`.
     pub close: Option<unsafe extern "C" fn(*mut device) -> c_int>,
 }
 
@@ -706,7 +762,13 @@ pub struct Request {
 impl Request {
     /// Allocate a request, mirroring C's `device_alloc_request` with an
     /// `io::Error` built from `errno` instead of a bare `NULL`.
+    ///
+    /// # Errors
+    /// Returns the OS error from `ffi_device_alloc_request` when the request or
+    /// its synchronization primitives cannot be initialized.
     pub fn new() -> io::Result<Self> {
+        // SAFETY: the allocator follows the request contract and returns an
+        // owned pointer or null.
         let ptr = unsafe { ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
         if ptr.is_null() {
             return Err(io::Error::last_os_error());
@@ -715,6 +777,7 @@ impl Request {
     }
 
     /// The raw request pointer, for handing to C or to a backend.
+    #[must_use]
     pub fn as_ptr(&self) -> *mut device_request {
         self.ptr
     }
@@ -724,18 +787,22 @@ impl Deref for Request {
     type Target = device_request;
 
     fn deref(&self) -> &device_request {
+        // SAFETY: `Request` owns a live pointer from `ffi_device_alloc_request`.
         unsafe { &*self.ptr }
     }
 }
 
 impl DerefMut for Request {
     fn deref_mut(&mut self) -> &mut device_request {
+        // SAFETY: `Request` owns a live pointer from `ffi_device_alloc_request`.
         unsafe { &mut *self.ptr }
     }
 }
 
 impl Drop for Request {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` came from `ffi_device_alloc_request` and this is
+        // the sole owner releasing it.
         unsafe { ffi_device_free_request(self.ptr) }
     }
 }

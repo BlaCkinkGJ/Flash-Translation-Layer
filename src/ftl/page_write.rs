@@ -1,8 +1,8 @@
 //! Page FTL write path, ported from `ftl/page/page-write.c`.
 //!
-//! [`write_page`] mirrors C's `page_ftl_write` and [`write_end_rq`] its static
-//! `page_ftl_write_end_rq` completion callback. [`invalidate`],
-//! [`read_for_overwrite`] and [`update_metadata`] mirror C's file-static
+//! [`write_page`] mirrors C's `page_ftl_write` and `write_end_rq` its static
+//! `page_ftl_write_end_rq` completion callback. `invalidate`,
+//! `read_for_overwrite` and `update_metadata` mirror C's file-static
 //! helpers of the same name. The C-ABI entry point is [`ffi_page_ftl_write`].
 //!
 //! The flow matches C's. Resolve the logical page and the in-page offset.
@@ -22,13 +22,12 @@ use core::mem;
 use core::sync::atomic::Ordering;
 use std::io;
 
-use crate::bits::{get_bit, set_bit};
+use crate::bits;
 use crate::device::{
-    device_address, device_request, ffi_device_alloc_request, ffi_device_free_request,
-    DeviceDirection, Request, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
+    device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
 };
-use crate::ftl::page_map::{get_free_page, update_map};
-use crate::ftl::page_read::read_page;
+use crate::ftl::page_map;
+use crate::ftl::page_read;
 use crate::ftl::{PageFtl, PageFtlLock};
 use crate::{pr_debug, pr_err};
 
@@ -52,7 +51,7 @@ unsafe extern "C" fn write_end_rq(request: *mut device_request) {
             (*request).data_len,
         ));
     }
-    ffi_device_free_request(request);
+    crate::device::ffi_device_free_request(request);
 }
 
 /// C's `page_ftl_invalidate`: drop the mapping of `lpn`, unlink it from its
@@ -78,9 +77,9 @@ fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
 
     pgftl.trans_map[lpn] = PADDR_EMPTY;
 
-    if nr_free_pages == 0 && !get_bit(&pgftl.gc_seg_bits, segnum as u64) {
+    if nr_free_pages == 0 && !bits::get_bit(&pgftl.gc_seg_bits, segnum as u64) {
         pgftl.gc_list.insert(0, segnum);
-        set_bit(&mut pgftl.gc_seg_bits, segnum as u64);
+        bits::set_bit(&mut pgftl.gc_seg_bits, segnum as u64);
     }
 }
 
@@ -112,7 +111,7 @@ fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io:
     read_rq.data = buffer.as_mut_ptr() as *mut c_void;
     read_rq.end_rq = None;
 
-    if read_page(pgftl, &mut read_rq).is_err() {
+    if page_read::read_page(pgftl, &mut read_rq).is_err() {
         pr_err!("previous buffer read failed");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
@@ -134,7 +133,7 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
     // C discards `page_ftl_update_map`'s result here
     // (`ftl/page/page-write.c:133`), so an out of range mapping is not
     // reported and the write still counts as done.
-    let _ = update_map(pgftl, sector, paddr.lpn);
+    let _ = page_map::update_map(pgftl, sector, paddr.lpn);
 
     pr_debug!(
         "new address: {} => {} (seg: {})",
@@ -166,6 +165,10 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
 /// the read for overwrite fails. `ENOMEM` when the page request cannot be
 /// allocated. A failed device write returns the device's negated error code.
 /// The request is borrowed, not consumed.
+///
+/// # Panics
+/// When the FTL has no backing device or the backend exposes no write
+/// operation.
 pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Result<usize> {
     let page_size = pgftl.dev().page_size();
     let write_size = request.data_len;
@@ -193,7 +196,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
 
-    let Some(paddr) = get_free_page(pgftl) else {
+    let Some(paddr) = page_map::get_free_page(pgftl) else {
         pr_err!("cannot allocate the valid page from device");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
@@ -216,6 +219,8 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     // C's `memcpy(&buffer[offset], request->data, write_size)`
     // (`ftl/page/page-write.c:211`). Only the staged path copies: a whole-page
     // write hands `request->data` to the device.
+    // SAFETY: the request contract ties `data` to `data_len` writable bytes for
+    // the duration of this call.
     let src = match unsafe { request.buffer_mut() } {
         Some(src) => src,
         None => {
@@ -223,6 +228,14 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
     };
+
+    // SAFETY: the allocator takes only a flag and returns an owned request or
+    // null.
+    let page_rq = unsafe { crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
+    if page_rq.is_null() {
+        pr_err!("memory allocation failed");
+        return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+    }
 
     let buffer_ptr = if staged {
         buffer[offset..offset + write_size].copy_from_slice(src);
@@ -233,12 +246,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         src.as_mut_ptr()
     };
 
-    let page_rq = unsafe { ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
-    if page_rq.is_null() {
-        pr_err!("memory allocation failed");
-        return Err(io::Error::from_raw_os_error(libc::ENOMEM));
-    }
-
+    // SAFETY: `page_rq` is a non-null request owned by this function.
     unsafe {
         (*page_rq).flag = DeviceDirection::Write.into();
         (*page_rq).data = buffer_ptr as *mut c_void;
@@ -255,6 +263,8 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     }
 
     let dev_ptr = pgftl.dev;
+    // SAFETY: `dev_ptr` is the live backing device and `page_rq` is the owned
+    // request built above.
     let ret = unsafe {
         let ops = (*dev_ptr).d_op;
         let write = (*ops).write.expect("device backend has no write operation");
@@ -264,11 +274,14 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         pr_err!("device write failed (ppn: {})", paddr);
         // A backend that fails does not run the completion callback, so a
         // staging page and the request are still ours.
+        // SAFETY: on this error path `page_rq` has not been handed to a
+        // callback, and `buffer_ptr` is our forgotten staging allocation when
+        // staged is set.
         unsafe {
             if staged {
                 drop(Vec::from_raw_parts(buffer_ptr, page_size, page_size));
             }
-            ffi_device_free_request(page_rq);
+            crate::device::ffi_device_free_request(page_rq);
         }
         let errno = if ret < 0 { -ret as i32 } else { libc::EIO };
         return Err(io::Error::from_raw_os_error(errno));
@@ -300,10 +313,12 @@ pub unsafe extern "C" fn ffi_page_ftl_write(
         return -(libc::EINVAL as isize);
     }
 
+    // SAFETY: the null checks above keep `pgftl` live and the FFI contract
+    // holds its mutex for this call.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     match write_page(lock.get(), &mut *request) {
         Ok(len) => {
-            ffi_device_free_request(request);
+            crate::device::ffi_device_free_request(request);
             len as isize
         }
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
@@ -314,9 +329,7 @@ pub unsafe extern "C" fn ffi_page_ftl_write(
 mod tests {
     use super::*;
     use crate::device::{device, device_operations, DEVICE_PAGE_SIZE};
-    use crate::ftl::test_support::{
-        read_at, read_physical_page, write_at, write_physical_page, Fixture,
-    };
+    use crate::ftl::test_support::{self, Fixture};
     use core::ptr;
 
     /// Two segments of four pages each, over a real ramdisk.
@@ -335,7 +348,10 @@ mod tests {
         let mut f = new_fixture();
 
         let mut first: Vec<u8> = (0..DEVICE_PAGE_SIZE).map(|byte| byte as u8).collect();
-        assert_eq!(write_at(&mut f, 0, &mut first).unwrap(), DEVICE_PAGE_SIZE);
+        assert_eq!(
+            test_support::write_at(&mut f, 0, &mut first).unwrap(),
+            DEVICE_PAGE_SIZE
+        );
 
         // Every device read fails from here, with the real write still in place,
         // so a partial write to this LPN would fail with `EFAULT`. A whole-page
@@ -354,12 +370,18 @@ mod tests {
         // released the caller's buffer.
         let mut second = vec![0xa5u8; DEVICE_PAGE_SIZE];
         second[DEVICE_PAGE_SIZE - 1] = 0x5a;
-        assert_eq!(write_at(&mut f, 0, &mut second).unwrap(), DEVICE_PAGE_SIZE);
+        assert_eq!(
+            test_support::write_at(&mut f, 0, &mut second).unwrap(),
+            DEVICE_PAGE_SIZE
+        );
 
         unsafe { (*f.dev).d_op = saved };
 
         let mut page = vec![0u8; DEVICE_PAGE_SIZE];
-        assert_eq!(read_at(&mut f, 0, &mut page).unwrap(), DEVICE_PAGE_SIZE);
+        assert_eq!(
+            test_support::read_at(&mut f, 0, &mut page).unwrap(),
+            DEVICE_PAGE_SIZE
+        );
         assert_eq!(page, second);
 
         // The old page was invalidated rather than rewritten, so segment 0 still
@@ -373,7 +395,7 @@ mod tests {
         let data: Vec<u8> = (0..16u8).collect();
 
         let mut payload = data.clone();
-        assert_eq!(write_at(&mut f, 0, &mut payload).unwrap(), 16);
+        assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 16);
 
         // The LPN maps to the first page of segment 0, which counted the page
         // valid and put the LPN on its list.
@@ -388,7 +410,10 @@ mod tests {
         // The whole page reached the device: the payload at offset 0 and zeros
         // after it, which is the zeroed scratch buffer of a fresh LPN.
         let mut page = vec![0xffu8; DEVICE_PAGE_SIZE];
-        assert_eq!(read_at(&mut f, 0, &mut page).unwrap(), DEVICE_PAGE_SIZE);
+        assert_eq!(
+            test_support::read_at(&mut f, 0, &mut page).unwrap(),
+            DEVICE_PAGE_SIZE
+        );
         assert_eq!(&page[..16], &data[..]);
         assert!(page[16..].iter().all(|byte| *byte == 0));
     }
@@ -401,14 +426,20 @@ mod tests {
         // read would show up as a mismatched byte.
         let first: Vec<u8> = (0..16u8).map(|i| 0x10 + i).collect();
         let mut payload = first.clone();
-        assert_eq!(write_at(&mut f, 100, &mut payload).unwrap(), 16);
+        assert_eq!(
+            test_support::write_at(&mut f, 100, &mut payload).unwrap(),
+            16
+        );
         assert_eq!(f.pgftl.trans_map[0], 0);
 
         // Overwriting four bytes in the middle of the page must keep the rest
         // of the previous page, so the write path reads it first.
         let second = [0x11u8, 0x22, 0x33, 0x44];
         let mut payload = second;
-        assert_eq!(write_at(&mut f, 102, &mut payload).unwrap(), 4);
+        assert_eq!(
+            test_support::write_at(&mut f, 102, &mut payload).unwrap(),
+            4
+        );
 
         // The LPN moved to a new page, the old one was invalidated, and its
         // segment still has free pages, so nothing is queued for GC.
@@ -423,7 +454,10 @@ mod tests {
         // Out of place update: the bytes around the splice survived at their
         // own offsets, and the page the LPN used to point at is unchanged.
         let mut page = vec![0u8; DEVICE_PAGE_SIZE];
-        assert_eq!(read_at(&mut f, 0, &mut page).unwrap(), DEVICE_PAGE_SIZE);
+        assert_eq!(
+            test_support::read_at(&mut f, 0, &mut page).unwrap(),
+            DEVICE_PAGE_SIZE
+        );
         assert_eq!(&page[100..102], &first[..2]);
         assert_eq!(&page[102..106], &second[..]);
         assert_eq!(&page[106..116], &first[6..]);
@@ -431,7 +465,7 @@ mod tests {
         assert!(page[116..].iter().all(|byte| *byte == 0));
 
         let mut old = vec![0u8; DEVICE_PAGE_SIZE];
-        read_physical_page(&mut f, 0, &mut old);
+        test_support::read_physical_page(&mut f, 0, &mut old);
         assert_eq!(&old[100..116], &first[..]);
         assert!(old[..100].iter().all(|byte| *byte == 0));
         assert!(old[116..].iter().all(|byte| *byte == 0));
@@ -444,7 +478,7 @@ mod tests {
         for lpn in 0..PAGES_PER_SEGMENT {
             let mut payload = vec![lpn as u8; 8];
             assert_eq!(
-                write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
                 8
             );
             assert_eq!(f.pgftl.trans_map[lpn], lpn as u32);
@@ -460,7 +494,7 @@ mod tests {
         // Overwriting a page of the full segment invalidates it, and the
         // invalidation queues the segment once (`page-write.c:48-50`).
         let mut payload = vec![0xeeu8; 8];
-        assert_eq!(write_at(&mut f, 0, &mut payload).unwrap(), 8);
+        assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 8);
 
         assert!(core::ptr::eq(f.gc_list_head(), f.segment_ptr(0)));
         assert_eq!(f.gc_list_len(), 1);
@@ -477,7 +511,10 @@ mod tests {
 
         // A second invalidation in the same segment does not queue it twice.
         let mut payload = vec![0xddu8; 8];
-        assert_eq!(write_at(&mut f, DEVICE_PAGE_SIZE, &mut payload).unwrap(), 8);
+        assert_eq!(
+            test_support::write_at(&mut f, DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+            8
+        );
         assert_eq!(f.gc_list_len(), 1);
         assert_eq!(f.valid(0), PAGES_PER_SEGMENT as i32 - 2);
         assert_eq!(f.free(0), 0);
@@ -490,7 +527,7 @@ mod tests {
         for lpn in 0..TOTAL_PAGES {
             let mut payload = vec![0x5au8; 8];
             assert_eq!(
-                write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
                 8
             );
         }
@@ -499,7 +536,7 @@ mod tests {
 
         // No free page is left, so the write fails before it touches the map.
         let mut payload = vec![0x99u8; 8];
-        let err = write_at(&mut f, 0, &mut payload).unwrap_err();
+        let err = test_support::write_at(&mut f, 0, &mut payload).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
         assert_eq!(f.pgftl.trans_map[0], 0);
         assert_eq!(f.valid(0), PAGES_PER_SEGMENT as i32);
@@ -514,7 +551,7 @@ mod tests {
 
         // A write that runs past the end of its page.
         let mut tail = [0u8; 8];
-        let err = write_at(&mut f, DEVICE_PAGE_SIZE - 4, &mut tail).unwrap_err();
+        let err = test_support::write_at(&mut f, DEVICE_PAGE_SIZE - 4, &mut tail).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
 
         // The last valid slot is `entries - 1`, so `entries` and anything past
@@ -524,7 +561,8 @@ mod tests {
         // prevents.
         let mut data = [0u8; 8];
         for lpn in [entries, entries + 1] {
-            let err = write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut data).unwrap_err();
+            let err =
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut data).unwrap_err();
             assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
         }
 
@@ -541,12 +579,12 @@ mod tests {
         let mut f = new_fixture();
 
         let mut nothing = [0u8; 0];
-        assert_eq!(write_at(&mut f, 0, &mut nothing).unwrap(), 0);
+        assert_eq!(test_support::write_at(&mut f, 0, &mut nothing).unwrap(), 0);
         assert_eq!(f.pgftl.trans_map[0], 0);
         assert_eq!(f.valid(0), 1);
 
         let mut page = vec![0xffu8; 16];
-        assert_eq!(read_at(&mut f, 0, &mut page).unwrap(), 16);
+        assert_eq!(test_support::read_at(&mut f, 0, &mut page).unwrap(), 16);
         assert!(page.iter().all(|byte| *byte == 0));
     }
 
@@ -581,10 +619,10 @@ mod tests {
         // write a page twice, so the FTL's first allocation fails on the
         // device.
         let mut page = vec![0x5au8; DEVICE_PAGE_SIZE];
-        write_physical_page(&mut f, 0, &mut page);
+        test_support::write_physical_page(&mut f, 0, &mut page);
 
         let mut data = [0u8; 8];
-        let err = write_at(&mut f, 0, &mut data).unwrap_err();
+        let err = test_support::write_at(&mut f, 0, &mut data).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
 
         // The mapping is untouched. The page the allocator handed out stays
@@ -603,10 +641,10 @@ mod tests {
         // Program device page 0 behind the FTL's back, so the whole-page write
         // the allocator hands that page fails on the device.
         let mut page = vec![0x5au8; DEVICE_PAGE_SIZE];
-        write_physical_page(&mut f, 0, &mut page);
+        test_support::write_physical_page(&mut f, 0, &mut page);
 
         let mut data = vec![0x11u8; DEVICE_PAGE_SIZE];
-        let err = write_at(&mut f, 0, &mut data).unwrap_err();
+        let err = test_support::write_at(&mut f, 0, &mut data).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
 
         // No staging page existed to free, and the caller's buffer is still the
@@ -647,7 +685,7 @@ mod tests {
         let mut f = new_fixture();
 
         let mut first = vec![0xaau8; 8];
-        assert_eq!(write_at(&mut f, 0, &mut first).unwrap(), 8);
+        assert_eq!(test_support::write_at(&mut f, 0, &mut first).unwrap(), 8);
 
         // An overwrite reads the previous page first. Make that read fail: C
         // collapses it to -EFAULT (`page-write.c:99-103`).
@@ -655,7 +693,7 @@ mod tests {
         unsafe { (*f.dev).d_op = &FAILING_READ_OPS };
 
         let mut second = vec![0x11u8, 0x22, 0x33, 0x44];
-        let err = write_at(&mut f, 0, &mut second).unwrap_err();
+        let err = test_support::write_at(&mut f, 0, &mut second).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
 
         unsafe { (*f.dev).d_op = saved };
@@ -676,7 +714,7 @@ mod tests {
         unsafe { (*f.dev).d_op = &SHORT_WRITE_OPS };
 
         let mut data = [0u8; 8];
-        let err = write_at(&mut f, 0, &mut data).unwrap_err();
+        let err = test_support::write_at(&mut f, 0, &mut data).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
 
         unsafe { (*f.dev).d_op = saved };
@@ -700,7 +738,7 @@ mod tests {
             // A successful write frees the caller's request, like C's
             // `page_ftl_write_end_rq` (`page-write.c:59-63`).
             let mut payload: Vec<u8> = (0..8u8).map(|i| 0x30 + i).collect();
-            let request = ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
+            let request = crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
             assert!(!request.is_null());
             (*request).flag = DeviceDirection::Write.into();
             (*request).sector = 0;
@@ -713,11 +751,14 @@ mod tests {
 
             // The bytes the splice copied are where the caller put them.
             let mut read_back = vec![0u8; payload.len()];
-            assert_eq!(read_at(&mut f, 0, &mut read_back).unwrap(), payload.len());
+            assert_eq!(
+                test_support::read_at(&mut f, 0, &mut read_back).unwrap(),
+                payload.len()
+            );
             assert_eq!(read_back, payload);
 
             // An error path leaves the request to the caller, also like C.
-            let request = ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
+            let request = crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
             (*request).flag = DeviceDirection::Write.into();
             (*request).sector = DEVICE_PAGE_SIZE - 4;
             (*request).data_len = 8;
@@ -726,19 +767,19 @@ mod tests {
                 ffi_page_ftl_write(f.pgftl.as_mut(), request),
                 -(libc::EINVAL as isize)
             );
-            ffi_device_free_request(request);
+            crate::device::ffi_device_free_request(request);
 
             // Free page exhaustion crosses the ABI as `-EFAULT`.
             for lpn in 1..TOTAL_PAGES {
                 let mut chunk = [0u8; 8];
-                let request = ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
+                let request = crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
                 (*request).flag = DeviceDirection::Write.into();
                 (*request).sector = lpn * DEVICE_PAGE_SIZE;
                 (*request).data_len = chunk.len();
                 (*request).data = chunk.as_mut_ptr() as *mut c_void;
                 assert_eq!(ffi_page_ftl_write(f.pgftl.as_mut(), request), 8);
             }
-            let request = ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
+            let request = crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
             (*request).flag = DeviceDirection::Write.into();
             (*request).sector = 0;
             (*request).data_len = 8;
@@ -747,7 +788,7 @@ mod tests {
                 ffi_page_ftl_write(f.pgftl.as_mut(), request),
                 -(libc::EFAULT as isize)
             );
-            ffi_device_free_request(request);
+            crate::device::ffi_device_free_request(request);
         }
     }
 }

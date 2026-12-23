@@ -4,13 +4,13 @@
 //! fewest valid pages, copies those pages into free pages elsewhere, erases the
 //! segment, and reinitializes its metadata. C's `page_ftl_gc_from_list` is
 //! [`gc_from_list`], the loop that runs `do_gc` up to `gc_ratio * nr_segments`
-//! times. The file's static helpers are [`erase_end_rq`], [`pick_gc_target`],
-//! [`segment_erase`], [`read_valid_page`], [`write_valid_page`] and
-//! [`valid_page_copy`]. The C-ABI entry points are [`ffi_page_ftl_do_gc`] and
+//! times. The file's static helpers are `erase_end_rq`, `pick_gc_target`,
+//! `segment_erase`, `read_valid_page`, `write_valid_page` and
+//! `valid_page_copy`. The C-ABI entry points are [`ffi_page_ftl_do_gc`] and
 //! [`ffi_page_ftl_gc_from_list`].
 //!
 //! C's `page_ftl_gc_list_cmp`, which `page_ftl_pick_gc_target` sorted the queue
-//! with, becomes the sort key that [`pick_gc_target`] uses instead.
+//! with, becomes the sort key that `pick_gc_target` uses instead.
 //!
 //! The loop's request dispatch is [`crate::ftl::page_core::submit_request`],
 //! C's `page_ftl_submit_request`, which lives in `page-core.c`. The segment
@@ -30,14 +30,13 @@ use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use std::io;
 
-use crate::bits::reset_bit;
+use crate::bits;
 use crate::device::{
-    device_address, device_request, ffi_device_alloc_request, ffi_device_free_request,
-    DeviceDirection, Request, DEVICE_DEFAULT_REQUEST,
+    self, device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST,
 };
-use crate::ftl::page_core::{segment_data_init, submit_request};
-use crate::ftl::page_read::read_page;
-use crate::ftl::page_write::write_page;
+use crate::ftl::page_core;
+use crate::ftl::page_read;
+use crate::ftl::page_write;
 use crate::ftl::{PageFtl, PageFtlLock};
 use crate::{pr_debug, pr_err};
 
@@ -46,9 +45,9 @@ use crate::{pr_debug, pr_err};
 /// pointer it is handed.
 ///
 /// # Safety
-/// `request` came from [`ffi_device_alloc_request`] and is not used afterwards.
+/// `request` came from [`device::ffi_device_alloc_request`] and is not used afterwards.
 unsafe extern "C" fn erase_end_rq(request: *mut device_request) {
-    ffi_device_free_request(request);
+    device::ffi_device_free_request(request);
 }
 
 /// C's `page_ftl_pick_gc_target`: sort the GC list, take its head and unlink
@@ -93,18 +92,23 @@ fn pick_gc_target(pgftl: &mut PageFtl) -> Option<usize> {
 fn segment_erase(pgftl: &PageFtl, paddr: device_address) -> io::Result<()> {
     let dev = pgftl.dev;
 
-    let request = unsafe { ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
+    // SAFETY: `ffi_device_alloc_request` has no pointer preconditions and
+    // returns an owned request or null.
+    let request = unsafe { device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
     if request.is_null() {
         pr_err!("request allocation failed");
         return Err(io::Error::from_raw_os_error(libc::ENOMEM));
     }
 
+    // SAFETY: `request` is a non-null request owned by this function.
     unsafe {
         (*request).flag = DeviceDirection::Erase.into();
         (*request).paddr = paddr;
         (*request).end_rq = Some(erase_end_rq);
     }
 
+    // SAFETY: `dev` came from the live FTL and `request` is the owned erase
+    // request built above.
     let ret = unsafe {
         let ops = (*dev).d_op;
         let erase = (*ops).erase.expect("device backend has no erase operation");
@@ -112,7 +116,9 @@ fn segment_erase(pgftl: &PageFtl, paddr: device_address) -> io::Result<()> {
     };
     if ret != 0 {
         pr_err!("erase error detected(errno: {})", ret);
-        unsafe { ffi_device_free_request(request) };
+        // SAFETY: the backend did not run the completion callback on failure,
+        // so `request` is still owned here.
+        unsafe { device::ffi_device_free_request(request) };
         let errno = if ret < 0 { -ret } else { libc::EIO };
         return Err(io::Error::from_raw_os_error(errno));
     }
@@ -143,7 +149,7 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     request.data = buffer.as_mut_ptr() as *mut c_void;
     request.end_rq = None;
 
-    let ret = match read_page(pgftl, &mut request) {
+    let ret = match page_read::read_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -183,7 +189,7 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
     request.data = data.as_mut_ptr() as *mut c_void;
     request.end_rq = None;
 
-    let ret = match write_page(pgftl, &mut request) {
+    let ret = match page_write::write_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -263,8 +269,8 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
         return Err(err);
     }
 
-    segment_data_init(pgftl, segnum);
-    reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
+    page_core::segment_data_init(pgftl, segnum);
+    bits::reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
 
     Ok(())
 }
@@ -296,7 +302,7 @@ pub fn gc_from_list(
 
     let mut idx = 0usize;
     while idx < nr_gc_segments {
-        let ret = submit_request(pgftl, request)?;
+        let ret = page_core::submit_request(pgftl, request)?;
         if ret != 0 {
             pr_err!("garbage collection from list failed");
             return Ok(ret);
@@ -322,6 +328,7 @@ pub unsafe extern "C" fn ffi_page_ftl_do_gc(pgftl: *mut PageFtl) -> isize {
         return -(libc::EINVAL as isize);
     }
 
+    // SAFETY: `pgftl` passed the null check and the FFI contract keeps it live.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     match do_gc(lock.get()) {
         Ok(()) => 0,
@@ -347,6 +354,7 @@ pub unsafe extern "C" fn ffi_page_ftl_gc_from_list(
         return -(libc::EINVAL as isize);
     }
 
+    // SAFETY: `pgftl` passed the null check and the FFI contract keeps it live.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     match gc_from_list(lock.get(), &mut *request, gc_ratio) {
         Ok(count) => count,
@@ -357,11 +365,9 @@ pub unsafe extern "C" fn ffi_page_ftl_gc_from_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bits::set_bit;
+    use crate::bits;
     use crate::device::DEVICE_PAGE_SIZE;
-    use crate::ftl::test_support::{
-        read_at, read_physical_page, write_at, write_physical_page, Fixture,
-    };
+    use crate::ftl::test_support::{self, Fixture};
     use core::ptr;
 
     /// Four segments of four pages each: enough for two full victim segments, a
@@ -399,7 +405,10 @@ mod tests {
     /// [`expected_page`]. This is what proves the copy carried the payload.
     fn assert_page_payload(f: &mut Fixture, lpn: usize) {
         let mut buf = vec![0u8; LEN];
-        assert_eq!(read_at(f, lpn * DEVICE_PAGE_SIZE, &mut buf).unwrap(), LEN);
+        assert_eq!(
+            test_support::read_at(f, lpn * DEVICE_PAGE_SIZE, &mut buf).unwrap(),
+            LEN
+        );
         assert_eq!(buf, expected_page(lpn), "payload of lpn {lpn}");
     }
 
@@ -416,7 +425,7 @@ mod tests {
         for lpn in 0..2 * PAGES_PER_SEGMENT {
             let mut payload = untouched_page(lpn);
             assert_eq!(
-                write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
                 LEN
             );
         }
@@ -426,14 +435,14 @@ mod tests {
         for lpn in &OVERWRITTEN[1..] {
             let mut payload = overwrite_bytes(*lpn);
             assert_eq!(
-                write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
                 8
             );
         }
         // One overwrite inside segment 0 queues it after segment 1, so the list
         // head holds the *most* valid pages.
         let mut payload = overwrite_bytes(OVERWRITTEN[0]);
-        assert_eq!(write_at(&mut f, 0, &mut payload).unwrap(), 8);
+        assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 8);
 
         assert_eq!(f.free(0), 0);
         assert_eq!(f.valid(0), 3);
@@ -454,7 +463,7 @@ mod tests {
     /// producer of the list.
     fn queue_segment(f: &mut Fixture, segnum: usize) {
         f.pgftl.gc_list.insert(0, segnum);
-        set_bit(&mut f.pgftl.gc_seg_bits, segnum as u64);
+        bits::set_bit(&mut f.pgftl.gc_seg_bits, segnum as u64);
     }
 
     /// An erase request, the flag C's callers set before
@@ -481,12 +490,12 @@ mod tests {
         for lpn in 0..PAGES_PER_SEGMENT {
             let mut payload = untouched_page(lpn);
             assert_eq!(
-                write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
                 LEN
             );
         }
         let mut payload = overwrite_bytes(0);
-        assert_eq!(write_at(&mut f, 0, &mut payload).unwrap(), 8);
+        assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 8);
 
         assert_eq!(f.free(0), 0);
         assert_eq!(f.valid(0), 3);
@@ -519,7 +528,7 @@ mod tests {
         // The erased pages are gone from the device, which is what the
         // `DEVICE_ERASE` reached.
         let mut erased = vec![0xffu8; DEVICE_PAGE_SIZE];
-        read_physical_page(
+        test_support::read_physical_page(
             &mut f,
             device_address::from_segment_page(0, 0).lpn,
             &mut erased,
@@ -668,7 +677,7 @@ mod tests {
         for lpn in 0..2 {
             let mut payload = untouched_page(lpn);
             assert_eq!(
-                write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
                 LEN
             );
         }
@@ -706,7 +715,7 @@ mod tests {
         // refuses to write a page twice, so the copy's write fails on the
         // device.
         let mut page = vec![0x5au8; DEVICE_PAGE_SIZE];
-        write_physical_page(
+        test_support::write_physical_page(
             &mut f,
             device_address::from_segment_page(3, 0).lpn,
             &mut page,
@@ -741,7 +750,7 @@ mod tests {
 
         // The segment's pages are still programmed, so the erase did not run.
         let mut still_there = vec![0u8; DEVICE_PAGE_SIZE];
-        read_physical_page(
+        test_support::read_physical_page(
             &mut f,
             device_address::from_segment_page(1, 3).lpn,
             &mut still_there,
@@ -781,7 +790,7 @@ mod tests {
         // The device was not erased: segment 1's first page still holds the
         // bytes lpn 4 was written with.
         let mut still_there = vec![0u8; DEVICE_PAGE_SIZE];
-        read_physical_page(
+        test_support::read_physical_page(
             &mut f,
             device_address::from_segment_page(1, 0).lpn,
             &mut still_there,

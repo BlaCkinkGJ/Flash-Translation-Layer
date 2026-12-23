@@ -1,4 +1,4 @@
-//! BlueDBM backend, the Rust port of `device/bluedbm/bluedbm.c`.
+//! `BlueDBM` backend, the Rust port of `device/bluedbm/bluedbm.c`.
 //!
 //! [`Bluedbm`] drives a Flash Board Tester through libmemio, kept one to one
 //! with the C. The geometry, the order of operations, the DMA buffer ownership
@@ -108,7 +108,7 @@ use core::ptr;
 use core::slice;
 use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::bits::{set_bit, BITS_PER_UINT64};
+use crate::bits;
 // The geometry is the shared, generated `ftl.yaml` bluedbm section, not a
 // private copy, so this backend and the rest of the crate pack the same
 // address.
@@ -345,7 +345,7 @@ impl EraseCounters {
     }
 }
 
-/// BlueDBM backend, the Rust form of C's `struct bluedbm`.
+/// `BlueDBM` backend, the Rust form of C's `struct bluedbm`.
 ///
 /// The fields are `Cell`s because [`DeviceOperations`] hands out `&self` and
 /// `open` / `close` mutate the handle in place. There is no lock, matching C.
@@ -369,6 +369,7 @@ pub struct Bluedbm {
 // `load`, `store` and `swap`, so neither can observe a torn value and no
 // non-atomic field is written. The allocation itself is never freed, so the
 // callback cannot outlive it.
+// SAFETY: shared state is limited to the atomic erase counters described above.
 unsafe impl Sync for Bluedbm {}
 
 /// Fill the flash geometry, the first block of C's `bluedbm_open`: the bus and
@@ -443,8 +444,10 @@ impl Bluedbm {
             libc::free((*dev).badseg_bitmap as *mut c_void);
             (*dev).badseg_bitmap = ptr::null_mut();
         }
-        let badseg =
-            libc::calloc(nr_segments.div_ceil(BITS_PER_UINT64), size_of::<u64>()) as *mut u64;
+        let badseg = libc::calloc(
+            nr_segments.div_ceil(bits::BITS_PER_UINT64),
+            size_of::<u64>(),
+        ) as *mut u64;
         if badseg.is_null() {
             pr_err!("memory allocation failed");
             return -libc::ENOMEM;
@@ -555,9 +558,9 @@ impl Bluedbm {
         let mut segnum = segnum;
         while segnum < end_segment {
             if counters.badseg[segnum].load(Ordering::SeqCst) != 0 {
-                let words = (*dev).nr_segments().div_ceil(BITS_PER_UINT64);
+                let words = (*dev).nr_segments().div_ceil(bits::BITS_PER_UINT64);
                 let bitmap = slice::from_raw_parts_mut((*dev).badseg_bitmap, words);
-                set_bit(bitmap, segnum as u64);
+                bits::set_bit(bitmap, segnum as u64);
                 segnum += 1;
                 continue;
             }
@@ -918,7 +921,7 @@ pub unsafe extern "C" fn ffi_bluedbm_close(dev: *mut device) -> c_int {
     }
 }
 
-/// Initialize the BlueDBM backend, mirroring C's `bluedbm_device_init`. C
+/// Initialize the `BlueDBM` backend, mirroring C's `bluedbm_device_init`. C
 /// allocates the `struct bluedbm`, zeroes it, and installs the vtable. The
 /// init ignores `flags` and does not open the board, and neither does this.
 ///
@@ -935,7 +938,7 @@ pub unsafe extern "C" fn ffi_bluedbm_device_init(dev: *mut device, flags: u64) -
     0
 }
 
-/// Deallocate the BlueDBM backend, mirroring C's `bluedbm_device_exit`.
+/// Deallocate the `BlueDBM` backend, mirroring C's `bluedbm_device_exit`.
 ///
 /// # Safety
 /// `dev` is `NULL` or a device whose backend is a [`Bluedbm`] from
@@ -953,11 +956,8 @@ pub unsafe extern "C" fn ffi_bluedbm_device_exit(dev: *mut device) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bits::get_bit;
-    use crate::device::{
-        device_address, ffi_device_module_exit, ffi_device_module_init, DeviceDirection,
-        DeviceModule, Request, PADDR_EMPTY,
-    };
+    use crate::bits;
+    use crate::device::{device_address, DeviceDirection, DeviceModule, Request, PADDR_EMPTY};
     use core::mem::MaybeUninit;
     use core::ptr::NonNull;
 
@@ -1372,14 +1372,16 @@ mod tests {
         let backend = backend_with_counters(nr_segments);
 
         unsafe {
-            dev.badseg_bitmap =
-                libc::calloc(nr_segments.div_ceil(BITS_PER_UINT64), size_of::<u64>()) as *mut u64;
+            dev.badseg_bitmap = libc::calloc(
+                nr_segments.div_ceil(bits::BITS_PER_UINT64),
+                size_of::<u64>(),
+            ) as *mut u64;
 
             // A bad segment sets its bit without polling.
             erase_end_request(2, 1, backend.context());
             backend.wait_erase_finish(&mut dev, 2, 1);
             let bitmap = slice::from_raw_parts(dev.badseg_bitmap, 1);
-            assert!(get_bit(bitmap, 2));
+            assert!(bits::get_bit(bitmap, 2));
 
             // A fully erased segment has its counter cleared.
             let counters = &*backend.counters.get();
@@ -1608,7 +1610,7 @@ mod tests {
 
             let mut dev: *mut device = ptr::null_mut();
             assert_eq!(
-                ffi_device_module_init(DeviceModule::Bluedbm as u64, &mut dev, 0),
+                crate::device::ffi_device_module_init(DeviceModule::Bluedbm as u64, &mut dev, 0),
                 0
             );
             assert!((*dev).d_submodule_exit.is_some());
@@ -1617,7 +1619,7 @@ mod tests {
 
             // No geometry, no handle, nothing to free.
             assert_eq!(ffi_bluedbm_close(dev), 0);
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
 
             // A device with no backend installed has no close to dispatch to.
             let mut bare = zeroed_device();

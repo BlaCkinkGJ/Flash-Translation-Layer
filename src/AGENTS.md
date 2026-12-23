@@ -34,6 +34,34 @@ and snapshot sections describe where this code sits.
 - A test-only variant of a production entry point lives beside it under
   `#[cfg(test)]` and is named in the `docs/guards.md` seams section.
 
+## Rust Style Guide
+
+The crate follows the [Google Rust Style
+Guide](https://google.github.io/styleguide/rustguide.html) and the file layout
+from [Newspaper Code
+Structure](https://kentcdodds.com/blog/newspaper-code-structure).
+
+- Keep the public surface at the top of a file. `//!` module docs name the
+  public entry points, public types and entry points follow, private helpers
+  sit below them, and `mod tests` stays at the bottom. C-flow helpers may stay
+  beside their caller when moving them would break the port's order.
+- Import types and traits unqualified and import their module
+  (`use crate::bits`). Qualify calls to free functions with the module name
+  (`bits::set_bit`, `page_map::get_free_page`, `module::ffi_module_init`). Keep
+  one module per `use` statement. Glob imports are limited to `use super::*` in
+  inline test modules.
+- Document every public item. Add `# Errors`, `# Panics` and `# Safety`
+  sections wherever they apply. Mark pure getters and constructors
+  `#[must_use]`. Constructors use `new` or `try_new`, and a type with a natural
+  empty value implements `Default`.
+- Put `SAFETY:` above every `unsafe` block and `unsafe impl`. A safe function
+  that relies on raw pointer preconditions is `unsafe`, and its `# Safety`
+  section states the contract. The non-test build denies
+  `clippy::undocumented_unsafe_blocks`.
+- The lints in `[lints.rust]` and `[lints.clippy]` in `Cargo.toml` are part of
+  `make cargo-clippy`. Fix the code when a lint fires. An unavoidable
+  `#[allow]` carries a comment naming why.
+
 ## Adding a new device backend
 
 Implement it in `src/device/<name>.rs`, add a `USE_<NAME>_DEVICE` switch, a

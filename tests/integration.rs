@@ -6,10 +6,10 @@
 //! (`integration-test.c:190`), then opens the device (`:192`). It runs two
 //! writers, two readers, one overwriter and one forced erase thread over the
 //! same handle, then closes and tears the module down (`:237-238`). This test
-//! drives the same C ABI in the same order. It uses [`ffi_module_init`] and the
+//! drives the same C ABI in the same order. It uses [`module::ffi_module_init`] and the
 //! `open` / `close` / `ioctl` hooks through `flash->f_op` exactly as C reaches
 //! them (`integration-test.c:162`, `:192`, `:237`). For the data path it uses
-//! [`ffi_flash_write`] / [`ffi_flash_read`], the Rust dispatch pair over the
+//! [`page_interface::ffi_flash_write`] / [`page_interface::ffi_flash_read`], the Rust dispatch pair over the
 //! same two hooks.
 //!
 //! The scenario and its verification are C's:
@@ -58,9 +58,9 @@ use std::time::Duration;
 
 use ftl_rust::device::DeviceModule;
 use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page_interface::{ffi_flash_read, ffi_flash_write};
+use ftl_rust::ftl::page_interface;
 use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
-use ftl_rust::module::{ffi_module_exit, ffi_module_init, PAGE_FTL_MODULE};
+use ftl_rust::module::{self, PAGE_FTL_MODULE};
 use libc::{off_t, ssize_t};
 
 /// C's `BLOCK_SIZE`, the transfer size of every request
@@ -171,7 +171,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         // opened until every thread has joined, and `buffer` is `BLOCK_SIZE`
         // writable bytes.
         let ret = unsafe {
-            ffi_flash_read(
+            page_interface::ffi_flash_read(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,
@@ -186,8 +186,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         if ret < 0 || (offset > 0 && first == 0) {
             assert!(
                 attempt_started.elapsed() < READ_DEADLINE,
-                "no data for offset {offset} after {:?}",
-                READ_DEADLINE
+                "no data for offset {offset} after {READ_DEADLINE:?}"
             );
             continue;
         }
@@ -196,8 +195,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         if first == -1 {
             assert!(
                 attempt_started.elapsed() < READ_DEADLINE,
-                "offset {offset} still reads the erase fill after {:?}",
-                READ_DEADLINE
+                "offset {offset} still reads the erase fill after {READ_DEADLINE:?}"
             );
             continue;
         }
@@ -232,7 +230,7 @@ fn write_thread(flash: SharedFlash, seed: u64) {
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
         let ret = unsafe {
-            ffi_flash_write(
+            page_interface::ffi_flash_write(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,
@@ -266,7 +264,7 @@ fn overwrite_thread(flash: SharedFlash) {
 
         // Safety: same as [`write_thread`].
         let ret = unsafe {
-            ffi_flash_write(
+            page_interface::ffi_flash_write(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,
@@ -314,7 +312,9 @@ fn integration_over_ramdisk() {
     let mut flash: *mut flash_device = core::ptr::null_mut();
     // Safety: `flash` is a writable out parameter and `DeviceModule::Ramdisk`
     // is C's `RAMDISK_MODULE` (`integration-test.c:190`).
-    let ret = unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64) };
+    let ret = unsafe {
+        module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64)
+    };
     assert_eq!(ret, 0, "module init failed");
     assert!(!flash.is_null(), "module init left no handle");
 
@@ -341,7 +341,11 @@ fn integration_over_ramdisk() {
     let close = unsafe { (*(*flash).f_op).close }.expect("the page FTL installs close");
     assert_eq!(unsafe { close(flash) }, 0, "close failed");
     // Safety: `flash` came from the module init and is now closed.
-    assert_eq!(unsafe { ffi_module_exit(flash) }, 0, "module exit failed");
+    assert_eq!(
+        unsafe { module::ffi_module_exit(flash) },
+        0,
+        "module exit failed"
+    );
 
     // C's sweep over `is_check` (`integration-test.c:240-250`).
     for (block, seen) in IS_CHECK.iter().enumerate() {

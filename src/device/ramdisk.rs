@@ -53,7 +53,7 @@ use core::ptr;
 use core::slice;
 use std::cell::UnsafeCell;
 
-use crate::bits::{get_bit, reset_bit, set_bit, BITS_PER_UINT64};
+use crate::bits;
 use crate::device::{
     device, device_address, device_request, DeviceDirection, DeviceOperations, DEVICE_NR_BUS_BITS,
     DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE, PADDR_EMPTY,
@@ -78,6 +78,7 @@ pub struct Ramdisk {
 // `DeviceOperations`: a backend is callable from any thread, and it is the
 // caller's job not to issue overlapping requests, the same deal C's ramdisk
 // makes. `UnsafeCell` is what would otherwise make this `!Sync`.
+// SAFETY: every mutating method is unsafe and the caller serializes requests.
 unsafe impl Sync for Ramdisk {}
 
 impl Ramdisk {
@@ -106,7 +107,7 @@ impl DeviceOperations for Ramdisk {
         let size = (*dev).total_size();
         let total_pages = size / DEVICE_PAGE_SIZE;
         let buffer = vec![0u8; size];
-        let is_used = vec![0u64; total_pages.div_ceil(BITS_PER_UINT64)];
+        let is_used = vec![0u64; total_pages.div_ceil(bits::BITS_PER_UINT64)];
 
         let nr_segments = (*dev).nr_segments();
         // C leaks the previous bitmap when `open` runs twice. Release it here
@@ -115,8 +116,10 @@ impl DeviceOperations for Ramdisk {
             libc::free((*dev).badseg_bitmap as *mut c_void);
             (*dev).badseg_bitmap = ptr::null_mut();
         }
-        let badseg =
-            libc::calloc(nr_segments.div_ceil(BITS_PER_UINT64), size_of::<u64>()) as *mut u64;
+        let badseg = libc::calloc(
+            nr_segments.div_ceil(bits::BITS_PER_UINT64),
+            size_of::<u64>(),
+        ) as *mut u64;
         if badseg.is_null() {
             pr_err!("memory allocation failed");
             return -libc::ENOMEM;
@@ -165,11 +168,11 @@ impl DeviceOperations for Ramdisk {
 
         let lpn = (*request).paddr.lpn as usize;
         let is_used = &mut *self.is_used.get();
-        if get_bit(is_used, lpn as u64) {
+        if bits::get_bit(is_used, lpn as u64) {
             pr_err!("you overwrite the already written page");
             return -(libc::EINVAL as isize);
         }
-        set_bit(is_used, lpn as u64);
+        bits::set_bit(is_used, lpn as u64);
 
         let start = lpn * page_size;
         let data_len = (*request).data_len;
@@ -257,7 +260,7 @@ impl DeviceOperations for Ramdisk {
         for lpn in start_lpn..start_lpn + nr_pages as u32 {
             let start = lpn as usize * page_size;
             buffer[start..start + page_size].fill(0);
-            reset_bit(is_used, lpn as u64);
+            bits::reset_bit(is_used, lpn as u64);
         }
 
         if let Some(end_rq) = (*request).end_rq {
@@ -332,12 +335,14 @@ pub unsafe extern "C" fn ffi_ramdisk_device_exit(dev: *mut device) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{ffi_device_module_exit, ffi_device_module_init, DeviceModule, Request};
+    use crate::device::{DeviceModule, Request};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     fn init_device() -> *mut device {
         let mut dev: *mut device = ptr::null_mut();
-        let ret = unsafe { ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0) };
+        let ret = unsafe {
+            crate::device::ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0)
+        };
         assert_eq!(ret, 0, "ramdisk module init");
         assert!(!dev.is_null());
         dev
@@ -420,7 +425,7 @@ mod tests {
 
             assert_eq!(ffi_ramdisk_close(dev), 0);
             assert!((*dev).badseg_bitmap.is_null());
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
         }
     }
 
@@ -449,7 +454,7 @@ mod tests {
             }
 
             assert_eq!(ffi_ramdisk_close(dev), 0);
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
         }
     }
 
@@ -481,7 +486,7 @@ mod tests {
             );
 
             assert_eq!(ffi_ramdisk_close(dev), 0);
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
         }
     }
 
@@ -535,7 +540,7 @@ mod tests {
             assert_eq!(dev_erase(dev, request.as_ptr()), -libc::EINVAL);
 
             assert_eq!(ffi_ramdisk_close(dev), 0);
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
         }
     }
 
@@ -571,7 +576,7 @@ mod tests {
             assert_eq!(dev_write(dev, request.as_ptr()), -(libc::EINVAL as isize));
 
             assert_eq!(ffi_ramdisk_close(dev), 0);
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
         }
     }
 
@@ -619,7 +624,7 @@ mod tests {
             assert_eq!(END_RQ_CALLS.load(Ordering::SeqCst), 7);
 
             assert_eq!(ffi_ramdisk_close(dev), 0);
-            assert_eq!(ffi_device_module_exit(dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(dev), 0);
         }
     }
 

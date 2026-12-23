@@ -1,6 +1,6 @@
 //! Page FTL read path, ported from `ftl/page/page-read.c`.
 //!
-//! [`read_page`] mirrors C's `page_ftl_read` and [`read_end_rq`] mirrors its
+//! [`read_page`] mirrors C's `page_ftl_read` and `read_end_rq` mirrors its
 //! static `page_ftl_read_end_rq` completion callback. The C-ABI entry point is
 //! [`ffi_page_ftl_read`].
 //!
@@ -21,8 +21,7 @@ use std::io;
 
 use crate::completion::{self, RawCompletion};
 use crate::device::{
-    device_address, device_request, ffi_device_alloc_request, ffi_device_free_request,
-    DeviceDirection, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
+    device_address, device_request, DeviceDirection, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
 };
 use crate::ftl::{PageFtl, PageFtlLock};
 use crate::{pr_err, pr_warn};
@@ -33,13 +32,13 @@ use crate::{pr_err, pr_warn};
 /// C nulls both locals before its cleanup label on a negative `d_op->read`
 /// (`ftl/page/page-read.c:121-127`) and leaks them. Keeping the reclaim here
 /// keeps the `(page_ptr, page_size, page_size)` invariant in one place. A
-/// `NULL` request is a no-op in [`ffi_device_free_request`], so the request
+/// `NULL` request is a no-op in [`crate::device::ffi_device_free_request`], so the request
 /// allocation failure path can use this too.
 ///
 /// # Safety
 /// `page_ptr` came from a `Vec<u8>` of `page_size` bytes that was forgotten
 /// unless `staged` is false, in which case it is the caller's own buffer, and
-/// `read_rq` is either `NULL` or came from [`ffi_device_alloc_request`].
+/// `read_rq` is either `NULL` or came from [`crate::device::ffi_device_alloc_request`].
 unsafe fn reclaim_scratch(
     page_ptr: *mut u8,
     page_size: usize,
@@ -49,7 +48,7 @@ unsafe fn reclaim_scratch(
     if staged {
         drop(Vec::from_raw_parts(page_ptr, page_size, page_size));
     }
-    ffi_device_free_request(read_rq);
+    crate::device::ffi_device_free_request(read_rq);
 }
 
 /// C's `page_ftl_read_end_rq`: copy the requested subrange out of a finished
@@ -96,7 +95,7 @@ unsafe extern "C" fn read_end_rq(read_rq: *mut device_request) {
             page_size,
         ));
     }
-    ffi_device_free_request(read_rq);
+    crate::device::ffi_device_free_request(read_rq);
 
     // C signals `request->cond` under `request->mutex` and stores `is_finish`
     // (`ftl/page/page-read.c:36-41`). [`completion::finish`] is that handshake,
@@ -108,15 +107,21 @@ unsafe extern "C" fn read_end_rq(read_rq: *mut device_request) {
 /// `page_ftl_read`.
 ///
 /// An unmapped logical page is served by zero filling `request.data`, which is
-/// what C does at `ftl/page/page-read.c:80-86`. A read that runs past the end
-/// of its page fails with `EINVAL`. A device failure returns the device's
-/// negated error code.
+/// what C does at `ftl/page/page-read.c:80-86`.
 ///
 /// A request that covers the whole page lets the device fill `request.data`
 /// directly, so no staging page is allocated and nothing is copied afterwards.
 ///
 /// The request is borrowed, not consumed. Its `data` must point at
 /// `data_len` writable bytes that stay valid for the duration of the call.
+///
+/// # Errors
+/// Returns `EINVAL` when the logical page is past the L2P table or the read
+/// runs past the end of its page. `ENOMEM` when the request cannot be
+/// allocated. A failed device read returns the device's negated error code.
+///
+/// # Panics
+/// When the FTL has no backing device or the backend exposes no read operation.
 pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Result<usize> {
     let page_size = pgftl.dev().page_size();
     let lpn = pgftl.lpn(request.sector);
@@ -138,6 +143,8 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
     if paddr.lpn == PADDR_EMPTY {
         pr_warn!("cannot find the mapping information (lpn: {})", lpn);
         let len = request.data_len;
+        // SAFETY: the request contract ties `data` to `data_len` writable
+        // bytes for the duration of this call.
         if let Some(buf) = unsafe { request.buffer_mut() } {
             buf.fill(0);
         }
@@ -173,17 +180,24 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
     // still carry the previous completion. C frees the request on the zero fill
     // and success paths and never sets the flag on its error paths, so it can
     // never observe a stale one.
+    // SAFETY: `is_finish` lives in the live request and C touches it
+    // atomically.
     unsafe {
         AtomicI32::from_ptr(request.is_finish.get()).store(0, Ordering::SeqCst);
     }
 
-    let read_rq = unsafe { ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
+    // SAFETY: the allocator takes only a flag and returns an owned request or
+    // null.
+    let read_rq = unsafe { crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
     if read_rq.is_null() {
         pr_err!("request allocation failed");
+        // SAFETY: `page_ptr` is the staging allocation or caller buffer and
+        // `read_rq` is null, which the reclaim path accepts as a no-op.
         unsafe { reclaim_scratch(page_ptr, page_size, read_rq, staged) };
         return Err(io::Error::from_raw_os_error(libc::ENOMEM));
     }
 
+    // SAFETY: `read_rq` is a non-null request owned by this function.
     unsafe {
         (*read_rq).flag = DeviceDirection::Read.into();
         (*read_rq).data = page_ptr as *mut c_void;
@@ -195,6 +209,8 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
 
     let data_len = request.data_len;
     let dev_ptr = pgftl.dev;
+    // SAFETY: `dev_ptr` is the live backing device and `read_rq` is the owned
+    // request built above.
     let ret = unsafe {
         let ops = (*dev_ptr).d_op;
         let read = (*ops).read.expect("device backend has no read operation");
@@ -202,6 +218,8 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
     };
     if ret < 0 {
         pr_err!("device read failed (ppn: {})", paddr);
+        // SAFETY: the backend did not run the completion callback on failure,
+        // so the staging page and request are still owned here.
         unsafe { reclaim_scratch(page_ptr, page_size, read_rq, staged) };
         return Err(io::Error::from_raw_os_error((-ret) as i32));
     }
@@ -232,10 +250,12 @@ pub unsafe extern "C" fn ffi_page_ftl_read(
         return -(libc::EINVAL as isize);
     }
 
+    // SAFETY: the null checks above keep `pgftl` live and the FFI contract
+    // holds its mutex for this call.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     match read_page(lock.get(), &mut *request) {
         Ok(len) => {
-            ffi_device_free_request(request);
+            crate::device::ffi_device_free_request(request);
             len as isize
         }
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
@@ -245,12 +265,9 @@ pub unsafe extern "C" fn ffi_page_ftl_read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::ramdisk::ffi_ramdisk_close;
-    use crate::device::{
-        device, ffi_device_module_exit, ffi_device_module_init, DeviceModule, DeviceOperations,
-        Request, DEVICE_PAGE_SIZE,
-    };
-    use crate::ftl::page_map::update_map;
+    use crate::device::ramdisk;
+    use crate::device::{device, DeviceModule, DeviceOperations, Request, DEVICE_PAGE_SIZE};
+    use crate::ftl::page_map;
     use core::ffi::{c_char, c_int};
     use core::mem::MaybeUninit;
 
@@ -265,7 +282,11 @@ mod tests {
             let mut dev: *mut device = ptr::null_mut();
             unsafe {
                 assert_eq!(
-                    ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0),
+                    crate::device::ffi_device_module_init(
+                        DeviceModule::Ramdisk as u64,
+                        &mut dev,
+                        0
+                    ),
                     0
                 );
                 let open = (*(*dev).d_op).open.expect("ramdisk vtable has open");
@@ -273,7 +294,7 @@ mod tests {
             }
 
             let entries = unsafe { (*dev).total_pages() + 1 };
-            let mut pgftl = Box::new(PageFtl::empty());
+            let mut pgftl = Box::new(PageFtl::new());
             pgftl.dev = dev;
             pgftl.trans_map = vec![PADDR_EMPTY; entries];
 
@@ -284,8 +305,8 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             unsafe {
-                assert_eq!(ffi_ramdisk_close(self.dev), 0);
-                assert_eq!(ffi_device_module_exit(self.dev), 0);
+                assert_eq!(ramdisk::ffi_ramdisk_close(self.dev), 0);
+                assert_eq!(crate::device::ffi_device_module_exit(self.dev), 0);
             }
         }
     }
@@ -343,7 +364,7 @@ mod tests {
             request.end_rq = None;
             let write = (*(*f.dev).d_op).write.expect("ramdisk vtable has write");
             assert_eq!(write(f.dev, request.as_ptr()), DEVICE_PAGE_SIZE as isize);
-            update_map(&mut f.pgftl, lpn * DEVICE_PAGE_SIZE, ppn).unwrap();
+            page_map::update_map(&mut f.pgftl, lpn * DEVICE_PAGE_SIZE, ppn).unwrap();
         }
     }
 
@@ -466,7 +487,7 @@ mod tests {
 
             // An unmapped LPN zero fills and frees the request, like C.
             let mut buf = vec![0xffu8; 16];
-            let request = ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
+            let request = crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
             assert!(!request.is_null());
             (*request).flag = DeviceDirection::Read.into();
             (*request).sector = 0;
@@ -487,7 +508,7 @@ mod tests {
 
             let sector = 100;
             let mut buf = vec![0u8; 24];
-            let request = ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
+            let request = crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
             assert!(!request.is_null());
             (*request).flag = DeviceDirection::Read.into();
             (*request).sector = sector;
@@ -500,9 +521,9 @@ mod tests {
             assert_pattern(&buf, sector);
             // `request` is not freed a second time, so the process stays
             // consistent.
-            let probe = ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
+            let probe = crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST);
             assert!(!probe.is_null());
-            ffi_device_free_request(probe);
+            crate::device::ffi_device_free_request(probe);
         }
     }
 
@@ -513,7 +534,7 @@ mod tests {
             dev.info.package.block.page.size = DEVICE_PAGE_SIZE;
             dev.install_backend(FailingRead);
 
-            let mut pgftl = Box::new(PageFtl::empty());
+            let mut pgftl = Box::new(PageFtl::new());
             pgftl.dev = &mut *dev;
             pgftl.trans_map = vec![7u32];
 

@@ -19,7 +19,7 @@ use core::ffi::c_int;
 use core::sync::atomic::Ordering;
 use std::io;
 
-use crate::bits::{find_first_zero_bit, get_bit, BITS_NOT_FOUND};
+use crate::bits;
 use crate::device::{device_address, PADDR_EMPTY};
 use crate::ftl::PageFtl;
 use crate::{pr_err, pr_warn};
@@ -55,8 +55,10 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
 
         if !badseg_bitmap.is_null() {
             let bucket = segnum / 64;
+            // SAFETY: the null check above and the segment index bound keep
+            // `bucket + 1` inside the backend's bad segment bitmap.
             let bits = unsafe { core::slice::from_raw_parts(badseg_bitmap, bucket + 1) };
-            if get_bit(bits, segnum as u64) {
+            if bits::get_bit(bits, segnum as u64) {
                 continue;
             }
         }
@@ -67,12 +69,12 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
         }
         pgftl.alloc_segnum = segnum as u64;
 
-        let page = find_first_zero_bit(
+        let page = bits::find_first_zero_bit(
             &pgftl.segments[segnum].use_bits,
             pages_per_segment as u64,
             0,
         );
-        if page == BITS_NOT_FOUND {
+        if page == bits::BITS_NOT_FOUND {
             pr_warn!(
                 "nr_free_pages and use_bits bitmap are not synchronized(nr_free_pages: {}, page: {})",
                 nr_free_pages,
@@ -99,8 +101,9 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
 /// C's `page_ftl_update_map`: store `ppn` for the logical page holding
 /// `sector`.
 ///
-/// Fails with `EINVAL` when the logical page number would run past the L2P
-/// table, exactly like C.
+/// # Errors
+/// Returns `EINVAL` when the logical page number would run past the L2P table,
+/// exactly like C.
 pub fn update_map(pgftl: &mut PageFtl, sector: usize, ppn: u32) -> io::Result<()> {
     let lpn = pgftl.lpn(sector) as u64;
     let map_size = pgftl.map_entries() as u64;
@@ -163,7 +166,7 @@ pub unsafe extern "C" fn ffi_page_ftl_update_map(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bits::set_bit;
+    use crate::bits;
     use crate::device::{
         device, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE,
     };
@@ -212,12 +215,12 @@ mod tests {
                 (*dev).badseg_bitmap = badseg.as_mut_ptr();
             }
 
-            let mut pgftl = PageFtl::empty();
+            let mut pgftl = PageFtl::new();
             pgftl.dev = dev;
             pgftl.trans_map = vec![u32::MAX; total / DEVICE_PAGE_SIZE + 1];
             // One `u64` per segment: `pages_per_segment` is 16 here.
             pgftl.segments = (0..3)
-                .map(|_| PageFtlSegment::empty(vec![0u64; 1], 16))
+                .map(|_| PageFtlSegment::new(vec![0u64; 1], 16))
                 .collect();
 
             Fixture { dev, badseg, pgftl }
@@ -272,8 +275,8 @@ mod tests {
             f.set_free(segnum, 0);
         }
         // Pages 0 and 1 used, page 2 free.
-        set_bit(&mut f.pgftl.segments[0].use_bits, 0);
-        set_bit(&mut f.pgftl.segments[0].use_bits, 1);
+        bits::set_bit(&mut f.pgftl.segments[0].use_bits, 0);
+        bits::set_bit(&mut f.pgftl.segments[0].use_bits, 1);
 
         let addr = get_free_page(&mut f.pgftl).expect("segment 0 has a free page");
         assert_eq!(addr.block(), 0);
@@ -289,7 +292,7 @@ mod tests {
         for segnum in 0..3 {
             f.set_free(segnum, 1);
         }
-        set_bit(&mut f.badseg, 0);
+        bits::set_bit(&mut f.badseg, 0);
         // Safety: `f.dev` is the live fixture allocation.
         unsafe {
             (*f.dev).badseg_bitmap = f.badseg.as_mut_ptr();
@@ -328,7 +331,7 @@ mod tests {
             f.set_free(segnum, 1);
         }
         for bit in 0..16 {
-            set_bit(&mut f.pgftl.segments[0].use_bits, bit);
+            bits::set_bit(&mut f.pgftl.segments[0].use_bits, bit);
         }
 
         let addr = get_free_page(&mut f.pgftl).expect("segment 1 has a free page");

@@ -42,8 +42,11 @@ pub const FLASH_DEFAULT_FLAG: u64 = 0;
 /// state `flash_module_init` leaves behind.
 #[repr(C)]
 pub struct flash_device {
+    /// Installed operations table, C's `f_op`.
     pub f_op: *const flash_operations,
+    /// Submodule private data, C's `f_private`.
     pub f_private: *mut c_void,
+    /// Submodule teardown, C's `f_submodule_exit`.
     pub f_submodule_exit: Option<unsafe extern "C" fn(*mut flash_device) -> c_int>,
 }
 
@@ -64,12 +67,17 @@ pub struct flash_device {
 /// keep reaching it, since only Rust defines the type.
 #[repr(C)]
 pub struct flash_operations {
+    /// Open the submodule, C's `open`.
     pub open: Option<unsafe extern "C" fn(*mut flash_device, *const c_char, c_int) -> c_int>,
+    /// Write bytes at an offset, C's `write`.
     pub write:
         Option<unsafe extern "C" fn(*mut flash_device, *mut c_void, size_t, off_t) -> ssize_t>,
+    /// Read bytes at an offset, C's `read`.
     pub read:
         Option<unsafe extern "C" fn(*mut flash_device, *mut c_void, size_t, off_t) -> ssize_t>,
+    /// Run a submodule command, C's narrowed `ioctl`.
     pub ioctl: Option<unsafe extern "C" fn(*mut flash_device, c_uint) -> c_int>,
+    /// Close the submodule, C's `close`.
     pub close: Option<unsafe extern "C" fn(*mut flash_device) -> c_int>,
 }
 

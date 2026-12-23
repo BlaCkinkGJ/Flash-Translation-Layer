@@ -19,14 +19,14 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 use std::io;
 
-use crate::bits::get_bit;
-use crate::device::ramdisk::ffi_ramdisk_close;
+use crate::bits;
+use crate::device::ramdisk;
 use crate::device::{
-    device, device_address, device_operations, device_request, ffi_device_module_exit,
-    ffi_device_module_init, DeviceDirection, DeviceModule, Request, DEVICE_PAGE_SIZE, PADDR_EMPTY,
+    device, device_address, device_operations, device_request, DeviceDirection, DeviceModule,
+    Request, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
-use crate::ftl::page_read::read_page;
-use crate::ftl::page_write::write_page;
+use crate::ftl::page_read;
+use crate::ftl::page_write;
 use crate::ftl::{PageFtl, PageFtlSegment};
 
 /// `u64` words reserved for one segment's `use_bits` bitmap. C sizes the bitmap
@@ -53,7 +53,7 @@ impl Fixture {
         let mut dev: *mut device = ptr::null_mut();
         unsafe {
             assert_eq!(
-                ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0),
+                crate::device::ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0),
                 0
             );
             assert_eq!(open_device(dev), 0);
@@ -63,11 +63,11 @@ impl Fixture {
             (*dev).info.package.block.nr_pages = pages_per_segment;
         }
 
-        let mut pgftl = Box::new(PageFtl::empty());
+        let mut pgftl = Box::new(PageFtl::new());
         pgftl.dev = dev;
         pgftl.trans_map = vec![PADDR_EMPTY; nr_segments * pages_per_segment + 1];
         pgftl.segments = (0..nr_segments)
-            .map(|_| PageFtlSegment::empty(vec![0u64; WORDS_PER_SEGMENT], pages_per_segment as i32))
+            .map(|_| PageFtlSegment::new(vec![0u64; WORDS_PER_SEGMENT], pages_per_segment as i32))
             .collect();
         pgftl.gc_seg_bits = vec![0u64; nr_segments.div_ceil(64)];
 
@@ -105,7 +105,7 @@ impl Fixture {
     }
 
     pub fn gc_bit(&self, segnum: usize) -> bool {
-        get_bit(&self.pgftl.gc_seg_bits, segnum as u64)
+        bits::get_bit(&self.pgftl.gc_seg_bits, segnum as u64)
     }
 
     /// The first `u64` of a segment's `use_bits` bitmap.
@@ -269,7 +269,7 @@ impl CoreFixture {
         let mut dev: *mut device = ptr::null_mut();
         unsafe {
             assert_eq!(
-                ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0),
+                crate::device::ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0),
                 0
             );
             assert_eq!(open_device(dev), 0);
@@ -279,7 +279,7 @@ impl CoreFixture {
             (*dev).info.package.block.nr_pages = pages_per_segment;
         }
 
-        let mut pgftl = Box::new(PageFtl::empty());
+        let mut pgftl = Box::new(PageFtl::new());
         pgftl.dev = dev;
 
         let saved_ops = unsafe { (*dev).d_op };
@@ -345,8 +345,8 @@ impl Drop for CoreFixture {
                 let _ = crate::ftl::page_core::close(ptr::addr_of_mut!(*self.pgftl));
             }
             (*self.dev).d_op = self.saved_ops;
-            assert_eq!(ffi_ramdisk_close(self.dev), 0);
-            assert_eq!(ffi_device_module_exit(self.dev), 0);
+            assert_eq!(ramdisk::ffi_ramdisk_close(self.dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(self.dev), 0);
             drop(Box::from_raw(self.ops));
         }
     }
@@ -355,14 +355,14 @@ impl Drop for CoreFixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         unsafe {
-            assert_eq!(ffi_ramdisk_close(self.dev), 0);
-            assert_eq!(ffi_device_module_exit(self.dev), 0);
+            assert_eq!(ramdisk::ffi_ramdisk_close(self.dev), 0);
+            assert_eq!(crate::device::ffi_device_module_exit(self.dev), 0);
         }
     }
 }
 
 /// Write `data.len()` bytes at absolute byte `sector` through
-/// [`write_page`].
+/// [`page_write::write_page`].
 pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<usize> {
     let mut request = Request::new().expect("allocate a request");
     request.flag = DeviceDirection::Write.into();
@@ -370,7 +370,7 @@ pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<u
     request.data_len = data.len();
     request.data = data.as_mut_ptr() as *mut core::ffi::c_void;
     request.end_rq = None;
-    write_page(&mut f.pgftl, &mut request)
+    page_write::write_page(&mut f.pgftl, &mut request)
 }
 
 /// Read `buf.len()` bytes at absolute byte `sector` through the read path.
@@ -380,7 +380,7 @@ pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usi
     request.sector = sector;
     request.data_len = buf.len();
     request.data = buf.as_mut_ptr() as *mut core::ffi::c_void;
-    read_page(&mut f.pgftl, &mut request)
+    page_read::read_page(&mut f.pgftl, &mut request)
 }
 
 /// Read physical page `ppn` straight from the device.

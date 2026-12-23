@@ -280,6 +280,8 @@ def render_rust(config):
     lines = [
         RUST_BANNER,
         "",
+        "//! Generated page FTL tuning and device geometry constants from `ftl.yaml`.",
+        "",
         "// Cargo features are additive. Two backend features at once",
         "// would define every geometry constant twice, with different",
         "// values. Name that mistake here instead of a duplicate-item",

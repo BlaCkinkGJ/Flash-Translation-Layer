@@ -178,18 +178,20 @@ Five jobs run on every pull request, and Codacy runs a sixth check.
 | `miri` | a pointer tag that outlives the borrow it came from |
 | Codacy | markdownlint over the documentation |
 
-`build-and-test-x86_64` (`.github/workflows/build.yml:10-101`) runs `make
+`build-and-test-x86_64` (`.github/workflows/build.yml:10-106`) runs `make
 check` (cppcheck, flawfinder and lizard over the headers,
 `Makefile:222-228`), `make flow` (cflow, `Makefile:233-234`), builds the
 archive and the two programs, runs the integration test and the benchmark
 twice, runs `make consumer-check`, runs the Rust suite with the `silent`
-feature, runs clippy as `-D warnings` and builds `--features silent`. It is
-the only job that compiles C and the only one that runs the consumer.
+feature, runs clippy as `-D warnings`, runs `make cargo-fmt` and `make
+cargo-doc`, and builds `--features silent`. It is the only job that compiles C
+and the only one that runs the consumer.
 
-`bluedbm-feature` (`.github/workflows/build.yml:107-131`) runs the suite for the
-BlueDBM backend, which a test build can do without libmemio because it defines
-the seven symbols itself, and measures the coverage of those lines. It catches
-a regression in the erase bound that no other job compiles with the tests on.
+`bluedbm-feature` (`.github/workflows/build.yml:115-145`) runs the suite for the
+`BlueDBM` backend, which a test build can do without libmemio because it defines
+the seven symbols itself, runs clippy with the `bluedbm` feature and measures
+the coverage of those lines. It catches a regression in the erase bound that no
+other job compiles with the tests on.
 
 `zone-emulator` (`.github/workflows/build.yml:138-214`) installs `libzbd-dev`,
 builds and lints with `--features zone`, creates an emulated zoned device
@@ -254,13 +256,16 @@ backend features, the matching job or `cargo test --features <name>`.
 
 ## Compiler gates
 
-Three gates treat warnings as errors. `cargo clippy --all-targets -- -D
+Four gates treat warnings as errors. `cargo clippy --all-targets -- -D
 warnings` is the Rust policy now that no C source is compiled
-(`Makefile:303-304`). `make consumer-check` compiles the consumer with
-`-Wall -Wextra -Werror` (`Makefile:283`), which is what keeps a header line
-clean. `make check` runs cppcheck, flawfinder and lizard over the headers
-(`Makefile:222-228`), and `make flow` runs cflow over the inline helpers
-(`Makefile:233-234`). CI runs all four.
+(`Makefile:303-304`), and the lint set lives in `[lints]` in `Cargo.toml`.
+`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` is `make cargo-doc`; it keeps
+intra-doc links and public docs compiling. `make consumer-check` compiles the
+consumer with `-Wall -Wextra -Werror` (`Makefile:283`), which is what keeps a
+header line clean. `make check` runs cppcheck, flawfinder and lizard over the
+headers (`Makefile:222-228`), and `make flow` runs cflow over the inline
+helpers (`Makefile:233-234`). CI runs all of them, and `bluedbm-feature` also
+runs clippy with the `bluedbm` feature.
 
 ## Backend selection
 

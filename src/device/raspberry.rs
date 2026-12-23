@@ -93,7 +93,7 @@ use core::slice;
 use std::borrow::Cow;
 use std::sync::Mutex;
 
-use crate::bits::{set_bit, BITS_PER_UINT64};
+use crate::bits;
 // The geometry is the shared, generated `ftl.yaml` raspberry section, not a
 // private copy, so this backend and the rest of the crate pack the same
 // address.
@@ -228,8 +228,8 @@ unsafe fn mark_bad_segment(dev: *mut device, segnum: u32) {
     if bitmap.is_null() {
         return;
     }
-    let words = (*dev).nr_segments().div_ceil(BITS_PER_UINT64);
-    set_bit(slice::from_raw_parts_mut(bitmap, words), segnum as u64);
+    let words = (*dev).nr_segments().div_ceil(bits::BITS_PER_UINT64);
+    bits::set_bit(slice::from_raw_parts_mut(bitmap, words), segnum as u64);
 }
 
 /// The raspberry backend, the Rust form of C's `struct raspberry`.
@@ -257,6 +257,8 @@ impl Drop for Raspberry {
     /// then `nand_free`), and it runs once per installed backend instead of
     /// once per exit.
     fn drop(&mut self) {
+        // SAFETY: `self.nand.free` is the valid libnand release callback from
+        // the `NandApi` this backend was built with.
         unsafe { (self.nand.free)() }
     }
 }
@@ -286,7 +288,7 @@ impl DeviceOperations for Raspberry {
         }
 
         let nr_segments = (*dev).nr_segments();
-        let words = nr_segments.div_ceil(BITS_PER_UINT64);
+        let words = nr_segments.div_ceil(bits::BITS_PER_UINT64);
         // C's `malloc(BITS_TO_UINT64_ALIGN(nr_segments))` plus `memset`.
         let bitmap = libc::calloc(words, size_of::<u64>()) as *mut u64;
         if bitmap.is_null() {
@@ -303,7 +305,7 @@ impl DeviceOperations for Raspberry {
                 (self.nand.erase)(block as c_uint)
             };
             if status != 0 {
-                set_bit(bits, block as u64);
+                bits::set_bit(bits, block as u64);
             }
         }
 
@@ -549,7 +551,7 @@ mod tests {
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-    use crate::bits::get_bit;
+    use crate::bits;
     use crate::device::{device_address, Request};
 
     /// Number of `u64` words `open` gives the bitmap, `1024 / 64`.
@@ -716,10 +718,10 @@ mod tests {
         assert_eq!(ERASE_LAST.load(Ordering::SeqCst), 1023);
 
         let bitmap = unsafe { slice::from_raw_parts(dev.badseg_bitmap, WORDS) };
-        assert!(!get_bit(bitmap, 0));
-        assert!(!get_bit(bitmap, 999));
-        assert!(get_bit(bitmap, 1000));
-        assert!(get_bit(bitmap, 1023));
+        assert!(!bits::get_bit(bitmap, 0));
+        assert!(!bits::get_bit(bitmap, 999));
+        assert!(bits::get_bit(bitmap, 1000));
+        assert!(bits::get_bit(bitmap, 1023));
 
         unsafe { assert_eq!(raspberry.close(&mut dev), 0) };
         assert!(dev.badseg_bitmap.is_null());
@@ -803,7 +805,7 @@ mod tests {
         // The first open marks the last 24 blocks bad.
         ERASE_FAILS_FROM.store(1000, Ordering::SeqCst);
         let mut dev = open_device(&raspberry);
-        assert!(get_bit(
+        assert!(bits::get_bit(
             unsafe { slice::from_raw_parts(dev.badseg_bitmap, WORDS) },
             1000
         ));
@@ -816,7 +818,7 @@ mod tests {
             assert_eq!(raspberry.open(&mut dev, ptr::null(), 0), 0);
         }
         assert!(!dev.badseg_bitmap.is_null());
-        assert!(!get_bit(
+        assert!(!bits::get_bit(
             unsafe { slice::from_raw_parts(dev.badseg_bitmap, WORDS) },
             1000
         ));
@@ -976,7 +978,7 @@ mod tests {
         let mut dev = open_device(&raspberry);
 
         // The open pass erased every block successfully.
-        assert!(!get_bit(
+        assert!(!bits::get_bit(
             unsafe { slice::from_raw_parts(dev.badseg_bitmap, WORDS) },
             0
         ));
@@ -987,7 +989,7 @@ mod tests {
             assert_eq!(raspberry.erase(&mut dev, request.as_ptr()), libc::EIO);
         }
         assert_eq!(ERASE_LAST.load(Ordering::SeqCst), 4);
-        assert!(get_bit(
+        assert!(bits::get_bit(
             unsafe { slice::from_raw_parts(dev.badseg_bitmap, WORDS) },
             4
         ));
@@ -1000,7 +1002,7 @@ mod tests {
             assert_eq!(raspberry.erase(&mut dev, request.as_ptr()), libc::EIO);
         }
         assert_eq!(ERASE_LAST.load(Ordering::SeqCst), 0);
-        assert!(get_bit(
+        assert!(bits::get_bit(
             unsafe { slice::from_raw_parts(dev.badseg_bitmap, WORDS) },
             0
         ));
@@ -1026,7 +1028,7 @@ mod tests {
             assert_eq!(raspberry.erase(&mut dev, request.as_ptr()), 0);
         }
         assert_eq!(END_RQ_CALLS.load(Ordering::SeqCst), 1);
-        assert!(get_bit(
+        assert!(bits::get_bit(
             unsafe { slice::from_raw_parts(dev.badseg_bitmap, WORDS) },
             4
         ));

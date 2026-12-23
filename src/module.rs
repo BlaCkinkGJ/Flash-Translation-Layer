@@ -33,7 +33,8 @@
 use core::ffi::c_int;
 use core::ptr;
 
-use crate::flash::{ffi_flash_module_exit, ffi_flash_module_init, flash_device};
+use crate::flash;
+use crate::flash::flash_device;
 use crate::{pr_err, pr_info};
 
 /// C's `PAGE_FTL_MODULE`, the only module number the header defines.
@@ -75,7 +76,7 @@ unsafe fn module_init_with(
         return -libc::EINVAL;
     }
 
-    let ret = ffi_flash_module_init(flash, flags);
+    let ret = flash::ffi_flash_module_init(flash, flags);
     if ret != 0 {
         pr_err!("flash initialize failed");
         return ret;
@@ -102,10 +103,10 @@ unsafe fn module_init_with(
 /// Release the flash handle a failed dispatch built.
 ///
 /// # Safety
-/// `flash` points to a handle from [`ffi_flash_module_init`] with no submodule
+/// `flash` points to a handle from [`flash::ffi_flash_module_init`] with no submodule
 /// state installed.
 unsafe fn destroy_flash(flash: *mut *mut flash_device) {
-    ffi_flash_module_exit(*flash);
+    flash::ffi_flash_module_exit(*flash);
     *flash = ptr::null_mut();
 }
 
@@ -129,7 +130,7 @@ pub unsafe extern "C" fn ffi_module_init(
 ///
 /// The submodule teardown runs first and a failure there stops the sequence, so
 /// the caller keeps a usable flash handle to retry with, exactly as in C. A
-/// `NULL` handle is a logged no-op that returns `0`, as [`ffi_flash_module_exit`]
+/// `NULL` handle is a logged no-op that returns `0`, as [`flash::ffi_flash_module_exit`]
 /// and `ffi_device_module_exit` do. C dereferences it.
 ///
 /// # Safety
@@ -150,7 +151,7 @@ pub unsafe extern "C" fn ffi_module_exit(flash: *mut flash_device) -> c_int {
         pr_info!("submodule deallocates success");
     }
 
-    let ret = ffi_flash_module_exit(flash);
+    let ret = flash::ffi_flash_module_exit(flash);
     if ret != 0 {
         pr_err!("flash resources free failed");
         return ret;

@@ -49,7 +49,7 @@ raspberry = []
 zone = []
 
 [dependencies]
-# Standard logging facade. Backend-agnostic — swap env_logger for
+# Standard logging facade. Backend-agnostic: swap env_logger for
 # tracing-subscriber / Loki exporter when observability story lands.
 log = "0.4"
 env_logger = "0.11"
@@ -70,3 +70,14 @@ loom = "0.7"
 # `cfg(loom)` marks the model tests. It is not a feature, so cargo has to be
 # told it is known.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+# Public items carry docs so `cargo doc` stays useful.
+missing_docs = "warn"
+
+[lints.clippy]
+# A curated set of clippy lints that fit this low-level crate. The full
+# pedantic group is too noisy about integer casts in the ABI code.
+doc_markdown = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+must_use_candidate = "warn"
+uninlined_format_args = "warn"

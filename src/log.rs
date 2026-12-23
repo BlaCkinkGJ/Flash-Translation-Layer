@@ -30,7 +30,7 @@ fn json_format(buf: &mut env_logger::fmt::Formatter, record: &log::Record) -> st
 }
 
 /// ponytail: inline JSON escape. Stdlib has no equivalent without
-/// pulling serde_json. Handles the chars that break JSON parsers:
+/// pulling `serde_json`. Handles the chars that break JSON parsers:
 /// quote, backslash, CR, LF, TAB. Upgrade to a single-pass loop if
 /// log throughput ever matters.
 fn json_escape(s: &str) -> String {
@@ -41,6 +41,7 @@ fn json_escape(s: &str) -> String {
         .replace('\t', "\\t")
 }
 
+/// Log an informational message, initializing the logger on first use.
 #[cfg(not(feature = "silent"))]
 #[macro_export]
 macro_rules! pr_info {
@@ -50,10 +51,12 @@ macro_rules! pr_info {
     }};
 }
 
+/// No-op form of `pr_info` when the `silent` feature is enabled.
 #[cfg(feature = "silent")]
 #[macro_export]
 macro_rules! pr_info { ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }}; }
 
+/// Log a warning, initializing the logger on first use.
 #[cfg(not(feature = "silent"))]
 #[macro_export]
 macro_rules! pr_warn {
@@ -63,10 +66,12 @@ macro_rules! pr_warn {
     }};
 }
 
+/// No-op form of `pr_warn` when the `silent` feature is enabled.
 #[cfg(feature = "silent")]
 #[macro_export]
 macro_rules! pr_warn { ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }}; }
 
+/// Log an error, initializing the logger on first use.
 #[cfg(not(feature = "silent"))]
 #[macro_export]
 macro_rules! pr_err {
@@ -76,6 +81,7 @@ macro_rules! pr_err {
     }};
 }
 
+/// No-op form of `pr_err` when the `silent` feature is enabled.
 #[cfg(feature = "silent")]
 #[macro_export]
 macro_rules! pr_err { ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }}; }

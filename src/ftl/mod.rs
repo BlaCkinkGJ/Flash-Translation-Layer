@@ -406,9 +406,13 @@ pub const PAGE_FTL_IOCTL_TRIM: core::ffi::c_int = 0;
 /// `page-map.c`, `page-write.c`, `page-gc.c`, `page-core.c`).
 #[derive(Debug)]
 pub struct PageFtlSegment {
+    /// Pages not yet programmed in this segment.
     pub nr_free_pages: AtomicI32,
+    /// Pages currently mapped by an LPN.
     pub nr_valid_pages: AtomicI32,
+    /// Bitmap of programmed pages.
     pub use_bits: Vec<u64>,
+    /// LPNs currently mapped into this segment, oldest first.
     pub lpn_list: Vec<usize>,
 }
 
@@ -416,7 +420,8 @@ impl PageFtlSegment {
     /// A segment with `use_bits` as its bitmap, `free_pages` free pages and no
     /// valid page: the state C's `page_ftl_segment_data_init` leaves a segment
     /// in.
-    pub fn empty(use_bits: Vec<u64>, free_pages: i32) -> Self {
+    #[must_use]
+    pub fn new(use_bits: Vec<u64>, free_pages: i32) -> Self {
         PageFtlSegment {
             nr_free_pages: AtomicI32::new(free_pages),
             nr_valid_pages: AtomicI32::new(0),
@@ -431,12 +436,14 @@ impl PageFtlSegment {
     }
 
     /// Return whether `page` is marked used in this segment.
+    #[must_use]
     pub fn use_bit(&self, page: u64) -> bool {
         crate::bits::get_bit(&self.use_bits, page)
     }
 
     /// Atomically read `nr_free_pages`, mirroring C's `__atomic_load_n(...,
     /// __ATOMIC_SEQ_CST)`.
+    #[must_use]
     pub fn free_pages(&self) -> i32 {
         self.nr_free_pages.load(Ordering::SeqCst)
     }
@@ -459,9 +466,13 @@ impl PageFtlSegment {
 /// field for a path, and its layout was pinned anyway, so the path would have
 /// lived in a table keyed by the FTL address.
 pub struct PageFtl {
+    /// One `u32` physical address per logical page, [`crate::device::PADDR_EMPTY`] when free.
     pub trans_map: Vec<u32>,
+    /// Round-robin cursor for the next segment allocation.
     pub alloc_segnum: u64,
+    /// One segment (block) per entry.
     pub segments: Vec<PageFtlSegment>,
+    /// Backing device, owned by the device module.
     pub dev: *mut device,
     /// C's `pgftl->mutex`, the lock every entry point takes through
     /// [`PageFtlLock`]. The lock lives in its own allocation so locking it
@@ -471,13 +482,16 @@ pub struct PageFtl {
     /// `None` outside an open and close pair: `page_core::open` spawns the
     /// collector and `page_core::close` takes the handle back out.
     pub gc_thread: Option<JoinHandle<()>>,
+    /// Flags the device was opened with.
     pub o_flags: core::ffi::c_int,
+    /// Segments queued for collection, most recently queued first.
     pub gc_list: Vec<usize>,
+    /// Bitmap of segments already queued in `gc_list`.
     pub gc_seg_bits: Vec<u64>,
     /// The checkpoint file `close` writes the mapping to, or `None` when `open`
     /// was handed no name. It is a boxed slice and not a `String` because the
     /// path needs no spare capacity, which keeps the field two words smaller.
-    /// [`PageFtl::empty`] sets it to `None` explicitly, so nothing here depends
+    /// [`PageFtl::new`] sets it to `None` explicitly, so nothing here depends
     /// on the layout of a zeroed `Option`.
     pub checkpoint: Option<Box<str>>,
 }
@@ -487,7 +501,8 @@ impl PageFtl {
     /// `struct page_ftl`, with the empty buffers and the lock Rust needs where
     /// C had `NULL` pointers and an uninitialized `pthread_mutex_t`.
     /// [`page_core::open`] and the test fixtures build from here.
-    pub fn empty() -> PageFtl {
+    #[must_use]
+    pub fn new() -> PageFtl {
         PageFtl {
             trans_map: Vec::new(),
             alloc_segnum: 0,
@@ -504,7 +519,10 @@ impl PageFtl {
 
     /// Borrow the backing device. Panics when `dev` is null, which C would
     /// dereference anyway.
+    #[must_use]
     fn dev(&self) -> &device {
+        // SAFETY: open and the fixtures install a live device before any method
+        // that reads it runs. `new` leaves it null and nothing calls this yet.
         unsafe { self.dev.as_ref().expect("page FTL has no backing device") }
     }
 
@@ -513,6 +531,7 @@ impl PageFtl {
     /// One extra `uint32_t` slot, so a full device still has a terminator.
     /// When `page_size` is 0 the division diverges from C: C raises SIGFPE,
     /// Rust panics, and a panic crossing an `extern "C"` boundary aborts.
+    #[must_use]
     pub fn map_size(&self) -> usize {
         let dev = self.dev();
         (dev.total_size() / dev.page_size() + 1) * core::mem::size_of::<u32>()
@@ -521,21 +540,25 @@ impl PageFtl {
     /// Number of `uint32_t` slots in the L2P table, the unit [`page_map`]
     /// indexes with. C divides `page_ftl_get_map_size` by `sizeof(uint32_t)`
     /// at each call site.
+    #[must_use]
     pub fn map_entries(&self) -> usize {
         self.map_size() / core::mem::size_of::<u32>()
     }
 
     /// C's `page_ftl_get_lpn`: logical page number of `sector`.
+    #[must_use]
     pub fn lpn(&self, sector: usize) -> usize {
         sector / self.dev().page_size()
     }
 
     /// C's `page_ftl_get_page_offset`: byte offset of `sector` within its page.
+    #[must_use]
     pub fn page_offset(&self, sector: usize) -> usize {
         sector % self.dev().page_size()
     }
 
     /// C's `page_ftl_get_free_pages`: sum of every segment's free-page count.
+    #[must_use]
     pub fn free_pages(&self) -> usize {
         self.segments
             .iter()
@@ -544,29 +567,9 @@ impl PageFtl {
     }
 }
 
-/// Take `mutex`, recovering a guard a panicking thread poisoned.
-///
-/// This is the crate's lock policy. Every lock site goes through it: the FTL's
-/// own lock in [`PageFtlLock`] and the collector's stop set in `page_core`. C
-/// has no poisoning concept, so a thread that died mid operation left the mutex
-/// free and the next caller carried on. The port keeps that behaviour rather
-/// than turning one panic into a panic in every later caller. A poisoned guard
-/// is logged and recovered, and the mapping a panicked pass may have torn is
-/// dropped with its checkpoint by `page_core::close`, so the next `open` starts
-/// from an empty mapping instead of from state nothing can vouch for.
-///
-/// A panic inside a guarded operation cannot reach the caller anyway when it
-/// unwinds through an `extern "C"` entry point, which aborts. What this covers
-/// is the collector: it is a Rust thread like any other, so a panic there
-/// poisons the lock of a process that keeps running. `page_core::close` logs
-/// that thread's result on the join and discards its checkpoint.
-fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            pr_warn!("a page FTL lock was poisoned by a panicking thread");
-            poisoned.into_inner()
-        }
+impl Default for PageFtl {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -600,6 +603,7 @@ impl<'a> PageFtlLock<'a> {
     /// # Safety
     /// `pgftl` is a live, opened FTL that no other thread holds the mutex of,
     /// and it stays alive and unmoved until the lock is dropped.
+    #[must_use]
     pub unsafe fn acquire(pgftl: *mut PageFtl) -> PageFtlLock<'a> {
         PageFtlLock {
             _guard: lock_recover(&(*pgftl).mutex),
@@ -608,8 +612,35 @@ impl<'a> PageFtlLock<'a> {
     }
 
     /// The FTL behind the lock.
+    #[must_use]
     pub fn get(&mut self) -> &mut PageFtl {
         self.pgftl
+    }
+}
+
+/// Take `mutex`, recovering a guard a panicking thread poisoned.
+///
+/// This is the crate's lock policy. Every lock site goes through it: the FTL's
+/// own lock in [`PageFtlLock`] and the collector's stop set in `page_core`. C
+/// has no poisoning concept, so a thread that died mid operation left the mutex
+/// free and the next caller carried on. The port keeps that behaviour rather
+/// than turning one panic into a panic in every later caller. A poisoned guard
+/// is logged and recovered, and the mapping a panicked pass may have torn is
+/// dropped with its checkpoint by `page_core::close`, so the next `open` starts
+/// from an empty mapping instead of from state nothing can vouch for.
+///
+/// A panic inside a guarded operation cannot reach the caller anyway when it
+/// unwinds through an `extern "C"` entry point, which aborts. What this covers
+/// is the collector: it is a Rust thread like any other, so a panic there
+/// poisons the lock of a process that keeps running. `page_core::close` logs
+/// that thread's result on the join and discards its checkpoint.
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            pr_warn!("a page FTL lock was poisoned by a panicking thread");
+            poisoned.into_inner()
+        }
     }
 }
 
@@ -628,7 +659,7 @@ mod tests {
         dev.info.package.block.nr_pages = 128;
         dev.info.package.block.page.size = DEVICE_PAGE_SIZE;
 
-        let mut pgftl = PageFtl::empty();
+        let mut pgftl = PageFtl::new();
         pgftl.dev = &mut dev;
 
         // 4 segments * (2*2*128) pages * 8192 bytes.
@@ -645,9 +676,9 @@ mod tests {
         let mut dev = unsafe { MaybeUninit::<device>::zeroed().assume_init() };
         dev.info.package.nr_blocks = 1;
 
-        let mut pgftl = PageFtl::empty();
+        let mut pgftl = PageFtl::new();
         pgftl.dev = &mut dev;
-        pgftl.segments = vec![PageFtlSegment::empty(vec![0u64; 1], 3)];
+        pgftl.segments = vec![PageFtlSegment::new(vec![0u64; 1], 3)];
 
         assert_eq!(pgftl.free_pages(), 3);
         pgftl.segments[0].set_use_bit(5);

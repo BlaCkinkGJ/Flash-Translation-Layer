@@ -78,6 +78,8 @@ jobs:
     # own, unlike the zone job's `rustup component add llvm-tools-preview`.
     - name: make cargo-fmt
       run: make cargo-fmt
+    - name: make cargo-doc
+      run: make cargo-doc
     # The bluedbm and raspberry geometry arms in `src/ftl_config.rs` are
     # compiled nowhere else, and a lib build needs the feature but not the
     # hardware library.
@@ -122,6 +124,8 @@ jobs:
         cargo install cargo-llvm-cov --version 0.9.2 --locked
     - name: cargo test --lib --features bluedbm
       run: cargo test --lib --features bluedbm
+    - name: cargo clippy --features bluedbm
+      run: cargo clippy --all-targets --features bluedbm -- -D warnings
     - name: coverage of the bluedbm backend
       run: |
         cargo llvm-cov --no-report --lib --features bluedbm

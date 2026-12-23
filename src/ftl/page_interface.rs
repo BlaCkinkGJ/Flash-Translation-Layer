@@ -4,7 +4,7 @@
 //! reaches its own state through `flash->f_private`. [`PAGE_FOPS`] is that
 //! table, and the five functions above it are C's `page_ftl_*_interface` entry
 //! points. Every one of them casts `f_private` back to [`PageFtl`]
-//! ([`page_ftl_of`]) and then drives the native paths in
+//! (`page_ftl_of`) and then drives the native paths in
 //! [`crate::ftl::page_core`] and [`crate::ftl::page_gc`].
 //!
 //! [`ffi_page_ftl_module_init`] and [`ffi_page_ftl_module_exit`] are C's
@@ -29,12 +29,10 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
 use libc::{off_t, size_t, ssize_t};
 
-use crate::device::{
-    device, ffi_device_module_exit, ffi_device_module_init, DeviceDirection, Request,
-};
+use crate::device::{device, DeviceDirection, Request};
 use crate::flash::{flash_device, flash_operations};
-use crate::ftl::page_core::{self, submit_request};
-use crate::ftl::page_gc::gc_from_list;
+use crate::ftl::page_core;
+use crate::ftl::page_gc;
 use crate::ftl::{PageFtl, PageFtlLock, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
 use crate::{pr_debug, pr_err, pr_info};
 
@@ -106,6 +104,7 @@ unsafe extern "C" fn page_ftl_write_interface(
     };
     // Hold C's `pgftl->mutex` for the whole transfer, the way the native write
     // path expects the exclusive borrow to be held.
+    // SAFETY: `pgftl` came from `page_ftl_of` and the handle owns it while open.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     let pgftl = lock.get();
 
@@ -155,7 +154,7 @@ unsafe extern "C" fn page_ftl_write_interface(
             remain
         );
 
-        let write_size = match submit_request(pgftl, &mut request) {
+        let write_size = match page_core::submit_request(pgftl, &mut request) {
             Ok(write_size) => write_size,
             Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as ssize_t),
         };
@@ -214,6 +213,7 @@ unsafe extern "C" fn page_ftl_read_interface(
         Err(err) => return err as ssize_t,
     };
     // The read path borrows the FTL exclusively too, so it holds the same lock.
+    // SAFETY: `pgftl` came from `page_ftl_of` and the handle owns it while open.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     let pgftl = lock.get();
 
@@ -253,7 +253,7 @@ unsafe extern "C" fn page_ftl_read_interface(
         request.sector = sector;
         request.data = ptr as *mut c_void;
 
-        let read_size = match submit_request(pgftl, &mut request) {
+        let read_size = match page_core::submit_request(pgftl, &mut request) {
             Ok(read_size) => read_size,
             Err(_) => {
                 pr_err!("page FTL submit request failed");
@@ -301,6 +301,7 @@ unsafe extern "C" fn page_ftl_ioctl_interface(flash: *mut flash_device, request:
     };
     // GC walks the segment array and rewrites pages, so it holds the FTL lock
     // C's `page_ftl_gc_from_list` takes itself (`ftl/page/page-gc.c:259`).
+    // SAFETY: `pgftl` came from `page_ftl_of` and the handle owns it while open.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     let pgftl = lock.get();
 
@@ -318,7 +319,7 @@ unsafe extern "C" fn page_ftl_ioctl_interface(flash: *mut flash_device, request:
     }
 
     device_rq.flag = DeviceDirection::Erase.into();
-    match gc_from_list(pgftl, &mut device_rq, PAGE_FTL_GC_ALL) {
+    match page_gc::gc_from_list(pgftl, &mut device_rq, PAGE_FTL_GC_ALL) {
         Ok(ret) => ret as c_int,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO)),
     }
@@ -355,10 +356,10 @@ pub unsafe extern "C" fn ffi_page_ftl_module_init(flash: *mut flash_device, flag
     (*flash).f_op = &PAGE_FOPS;
 
     // C's `malloc(sizeof(struct page_ftl))` plus the `memset(0)`.
-    let mut pgftl = Box::new(PageFtl::empty());
+    let mut pgftl = Box::new(PageFtl::new());
 
     let mut dev: *mut device = ptr::null_mut();
-    let err = ffi_device_module_init(flags, &mut dev, 0);
+    let err = crate::device::ffi_device_module_init(flags, &mut dev, 0);
     if err != 0 {
         pr_err!("initialize the device module failed");
         // C runs `page_ftl_module_exit`, which is a logged no-op while
@@ -407,7 +408,7 @@ pub unsafe extern "C" fn ffi_page_ftl_module_exit(flash: *mut flash_device) -> c
         return 0;
     }
 
-    let ret = ffi_device_module_exit(dev);
+    let ret = crate::device::ffi_device_module_exit(dev);
     if ret != 0 {
         pr_err!("device module exit failed");
         return ret;
@@ -479,10 +480,10 @@ pub unsafe extern "C" fn ffi_flash_read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bits::set_bit;
+    use crate::bits;
     use crate::device::{device_address, DeviceModule, DEVICE_PAGE_SIZE, PADDR_EMPTY};
     use crate::ftl::test_support::Fixture;
-    use crate::module::{ffi_module_exit, ffi_module_init, PAGE_FTL_MODULE};
+    use crate::module::{self, PAGE_FTL_MODULE};
     use core::sync::atomic::Ordering;
 
     /// The flag pair C's callers pass (`integration-test.rs:341`).
@@ -525,7 +526,9 @@ mod tests {
     fn module_write_read_cycle() {
         let mut flash: *mut flash_device = ptr::null_mut();
         assert_eq!(
-            unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64) },
+            unsafe {
+                module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64)
+            },
             0
         );
         assert!(!flash.is_null());
@@ -561,7 +564,7 @@ mod tests {
             let close = PAGE_FOPS.close.expect("the page FTL installs close");
             assert_eq!(close(flash), 0);
 
-            assert_eq!(ffi_module_exit(flash), 0);
+            assert_eq!(module::ffi_module_exit(flash), 0);
         }
     }
 
@@ -608,16 +611,14 @@ mod tests {
         for (lpn, entry) in f.pgftl.trans_map[..=last_lpn].iter().enumerate() {
             let paddr = device_address::from(*entry);
             if lpn < first_lpn {
-                assert_eq!(paddr.lpn, PADDR_EMPTY, "lpn {} stays unmapped", lpn);
+                assert_eq!(paddr.lpn, PADDR_EMPTY, "lpn {lpn} stays unmapped");
                 continue;
             }
-            assert_ne!(paddr.lpn, PADDR_EMPTY, "lpn {} is mapped", lpn);
+            assert_ne!(paddr.lpn, PADDR_EMPTY, "lpn {lpn} is mapped");
             let block = paddr.block() as usize;
             assert!(
                 block < NR_SEGMENTS,
-                "lpn {} maps to block {}, past the device",
-                lpn,
-                block
+                "lpn {lpn} maps to block {block}, past the device"
             );
             if !blocks.contains(&block) {
                 blocks.push(block);
@@ -625,8 +626,7 @@ mod tests {
         }
         assert!(
             blocks.len() >= 3,
-            "the transfer crossed segments (blocks: {:?})",
-            blocks
+            "the transfer crossed segments (blocks: {blocks:?})"
         );
 
         // Read the whole span back, page aligned this time, so the read split
@@ -812,7 +812,7 @@ mod tests {
         // erases it and resets its counters.
         f.pgftl.segments[1].nr_free_pages.store(0, Ordering::SeqCst);
         f.pgftl.gc_list.insert(0, 1);
-        set_bit(&mut f.pgftl.gc_seg_bits, 1);
+        bits::set_bit(&mut f.pgftl.gc_seg_bits, 1);
         assert_eq!(f.gc_list_len(), 1);
 
         // The one segment it erased is the one the count does not report
@@ -864,10 +864,12 @@ mod tests {
         // The full dispatch pairs with the exit it installs, open or not.
         let mut flash: *mut flash_device = ptr::null_mut();
         assert_eq!(
-            unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64) },
+            unsafe {
+                module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64)
+            },
             0
         );
-        assert_eq!(unsafe { ffi_module_exit(flash) }, 0);
+        assert_eq!(unsafe { module::ffi_module_exit(flash) }, 0);
     }
 
     /// Every chunk takes one page, so a transfer of one page more than a
