@@ -114,22 +114,26 @@
 //!   `page_ftl_write_end_rq` frees both that request and the scratch page
 //!   (`ftl/page/page-write.c:59-63`, `:213-218`, `:220`).
 //!   `page_write::write_page` borrows the caller's request instead, so
-//!   `page_write::write_end_rq` frees the scratch page and the internal
-//!   request, and `page_write::ffi_page_ftl_write` frees the caller's request
-//!   on the success path.
+//!   `page_write::write_end_rq` returns the staging page to the worker's slot
+//!   and frees the internal request, while `page_write::ffi_page_ftl_write`
+//!   frees the caller's request on the success path.
 //! - The write path replaces C's three `pthread_mutex_lock(&pgftl->mutex)`
 //!   regions with the `&mut PageFtl` borrow. Those regions cover the free page
 //!   allocation, the `is_exist` probe and the metadata update
 //!   (`ftl/page/page-write.c:187-189`, `:201-203`, `:226-228`).
-//! - The write path's scratch page is a `vec!`, which aborts on out of memory
-//!   like the rest of the port. C's `-ENOMEM` from the page `malloc`
-//!   (`ftl/page/page-write.c:195-199`) therefore has no Rust equivalent. The
-//!   internal request allocation keeps the `-ENOMEM` path.
+//! - The write path leaves C's per-call `malloc` and `free` of the scratch
+//!   page (`ftl/page/page-write.c:195-199`, `:61`). A per-worker slot holds one
+//!   page sized buffer and `page_write::write_end_rq` returns the buffer to
+//!   that slot after the device finishes, so a partial write allocates no page
+//!   buffer after the first call on a worker. The first allocation still uses
+//!   `vec!`, which aborts on out of memory like the rest of the port, so C's
+//!   `-ENOMEM` has no Rust equivalent. The internal request allocation keeps
+//!   the `-ENOMEM` path.
 //! - C leaks the scratch page when the device write fails, and the read request
 //!   when the read for overwrite fails (`ftl/page/page-write.c:100-103`,
 //!   `:220-225`), since the caller only frees its own request
-//!   (`ftl/page/page-interface.c:140-144`). `page_write` reclaims both through
-//!   their owning types.
+//!   (`ftl/page/page-interface.c:140-144`). `page_write` returns the staging
+//!   page to the worker's slot and reclaims the read request.
 //! - `page_write::write_page` keeps C's collapse of every read-for-overwrite
 //!   failure to `-EFAULT` (`ftl/page/page-write.c:99-103`) and C's `-ENOMEM`
 //!   for the request allocation that fails first

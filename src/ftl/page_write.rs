@@ -15,8 +15,16 @@
 //! segment has no free page left. The return value is the caller's byte count,
 //! not the page the device wrote.
 //!
+//! A partial write stages its page in a per-worker buffer instead of allocating
+//! one per call, and the completion callback returns the buffer to that
+//! worker's slot. The device still programs a whole physical page per partial
+//! write, because NAND cannot rewrite part of a page: a 4K write to an 8K page
+//! writes 8K to the device and doubles the physical bytes per logical byte.
+//! That amplification is inherent to the page geometry, not a staging cost.
+//!
 //! Deliberate deviations from C are listed in the [`crate::ftl`] module docs.
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem;
 use core::sync::atomic::Ordering;
@@ -31,25 +39,46 @@ use crate::ftl::page_read;
 use crate::ftl::{PageFtl, PageFtlLock};
 use crate::{pr_debug, pr_err};
 
-/// C's `page_ftl_write_end_rq`: release the staging page, when this write owned
-/// one, and the request that carried it.
+std::thread_local! {
+    /// One page sized staging buffer per worker, reused by partial writes.
+    static STAGING_PAGE: Cell<Option<Vec<u8>>> = const { Cell::new(None) };
+}
+
+/// Take this worker's staging page, or a fresh zeroed one when the slot is
+/// empty or holds a buffer of another page size.
+fn take_staging_page(page_size: usize) -> Vec<u8> {
+    STAGING_PAGE.with(|slot| match slot.take() {
+        Some(buffer) if buffer.len() == page_size => buffer,
+        _ => vec![0u8; page_size],
+    })
+}
+
+/// Return a staging page to this worker's slot for the next partial write.
+fn put_staging_page(buffer: Vec<u8>) {
+    STAGING_PAGE.with(|slot| slot.set(Some(buffer)));
+}
+
+/// C's `page_ftl_write_end_rq`: return the staging page, when this write owned
+/// one, to the worker's slot, and release the request that carried it.
 ///
 /// # Safety
 /// `request` is a live request produced by [`write_page`], and it is not used
-/// afterwards. Its `data` points at a `data_len` byte page buffer, which is a
-/// forgotten `Vec` the callback must free when `rq_private` is not null, and the
-/// caller's own buffer, which it must not free, when `rq_private` is null.
+/// afterwards. Its `data` points at a `data_len` byte staging page, a forgotten
+/// `Vec` the callback returns to the worker's slot when `rq_private` is not
+/// null, and the caller's own buffer, which it must not touch, when
+/// `rq_private` is null.
 unsafe extern "C" fn write_end_rq(request: *mut device_request) {
     // C's `free(request->data)` (`ftl/page/page-write.c:61`). A staging page
-    // came from `vec![0u8; page_size]`, so its length equals its capacity. A
-    // whole-page write left `rq_private` null, and then `data` is the caller's
-    // buffer, which must not be freed here.
+    // came from the worker's slot, so its length equals its capacity and it
+    // goes back there for reuse. A whole-page write left `rq_private` null,
+    // and then `data` is the caller's buffer, which must not be freed here.
     if !(*request).rq_private.is_null() {
-        drop(Vec::from_raw_parts(
+        let buffer = Vec::from_raw_parts(
             (*request).data as *mut u8,
             (*request).data_len,
             (*request).data_len,
-        ));
+        );
+        put_staging_page(buffer);
     }
     crate::device::ffi_device_free_request(request);
 }
@@ -154,7 +183,10 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
 ///
 /// A request that covers the whole page replaces every byte of it, so it skips
 /// both the staging page and the read for overwrite and hands the caller's
-/// bytes to the device.
+/// bytes to the device. A partial request stages through this worker's reusable
+/// page buffer, and the completion callback returns the buffer to the slot
+/// after the device write finishes. The device still programs the whole page,
+/// so a partial write consumes physical page granularity bytes.
 ///
 /// Returns the number of bytes written, which is `request.data_len`, not the
 /// page size.
@@ -208,12 +240,21 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     let staged = !(offset == 0 && write_size == page_size && !request.data.is_null());
 
     let mut buffer = if staged {
-        vec![0u8; page_size]
+        take_staging_page(page_size)
     } else {
         Vec::new()
     };
-    if staged && pgftl.trans_map[lpn] != PADDR_EMPTY {
-        read_for_overwrite(pgftl, lpn, &mut buffer)?;
+    if staged {
+        if pgftl.trans_map[lpn] != PADDR_EMPTY {
+            if let Err(err) = read_for_overwrite(pgftl, lpn, &mut buffer) {
+                put_staging_page(buffer);
+                return Err(err);
+            }
+        } else {
+            // A reused page holds the previous write's bytes, and NAND reads
+            // back zero for bytes a partial write does not cover.
+            buffer.fill(0);
+        }
     }
 
     // C's `memcpy(&buffer[offset], request->data, write_size)`
@@ -224,6 +265,9 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     let src = match unsafe { request.buffer_mut() } {
         Some(src) => src,
         None => {
+            if staged {
+                put_staging_page(buffer);
+            }
             pr_err!("write data pointer is NULL");
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
@@ -233,6 +277,9 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     // null.
     let page_rq = unsafe { crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
     if page_rq.is_null() {
+        if staged {
+            put_staging_page(buffer);
+        }
         pr_err!("memory allocation failed");
         return Err(io::Error::from_raw_os_error(libc::ENOMEM));
     }
@@ -279,7 +326,8 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         // staged is set.
         unsafe {
             if staged {
-                drop(Vec::from_raw_parts(buffer_ptr, page_size, page_size));
+                let buffer = Vec::from_raw_parts(buffer_ptr, page_size, page_size);
+                put_staging_page(buffer);
             }
             crate::device::ffi_device_free_request(page_rq);
         }
@@ -341,6 +389,55 @@ mod tests {
     /// [`crate::ftl::test_support`], shared with the garbage collection tests.
     fn new_fixture() -> Fixture {
         Fixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT)
+    }
+
+    #[test]
+    fn completion_returns_the_staging_page_to_the_worker() {
+        STAGING_PAGE.with(|slot| slot.set(None));
+
+        let mut buffer = vec![0x5au8; DEVICE_PAGE_SIZE];
+        let page_ptr = buffer.as_ptr();
+        let request = unsafe { crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
+        assert!(!request.is_null());
+        // SAFETY: the fresh request is fields the test fills before the
+        // callback consumes it, and `buffer` is its forgotten staging page.
+        unsafe {
+            (*request).data = buffer.as_mut_ptr() as *mut c_void;
+            (*request).data_len = DEVICE_PAGE_SIZE;
+            (*request).rq_private = ptr::dangling_mut::<c_void>();
+            mem::forget(buffer);
+            write_end_rq(request);
+        }
+
+        let returned = take_staging_page(DEVICE_PAGE_SIZE);
+        assert_eq!(returned.as_ptr(), page_ptr);
+        assert_eq!(returned[0], 0x5a);
+    }
+
+    #[test]
+    fn reused_staging_page_is_cleared_for_an_unmapped_lpn() {
+        let mut f = new_fixture();
+
+        // First partial write leaves its byte in the reused worker page.
+        let mut first = [0xaau8; 4];
+        assert_eq!(test_support::write_at(&mut f, 4, &mut first).unwrap(), 4);
+
+        // A second unmapped partial write at another offset must not expose
+        // that stale byte outside its own range.
+        let mut second = [0xbbu8; 4];
+        assert_eq!(
+            test_support::write_at(&mut f, DEVICE_PAGE_SIZE + 8, &mut second).unwrap(),
+            4
+        );
+
+        let mut page = vec![0xffu8; DEVICE_PAGE_SIZE];
+        assert_eq!(
+            test_support::read_at(&mut f, DEVICE_PAGE_SIZE, &mut page).unwrap(),
+            DEVICE_PAGE_SIZE
+        );
+        assert!(page[..8].iter().all(|byte| *byte == 0));
+        assert_eq!(&page[8..12], &second[..]);
+        assert!(page[12..].iter().all(|byte| *byte == 0));
     }
 
     #[test]
