@@ -244,10 +244,7 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
         return Err(err);
     }
 
-    let journaled = pgftl.journal.is_some();
-    if journaled {
-        journal::append_erase_begin(pgftl, segnum)?;
-    }
+    journal::append_erase_begin(pgftl, segnum)?;
 
     // C: `paddr.lpn = 0; paddr.format.block = (uint16_t)segnum;`.
     let paddr = device_address::from_segment_page(segnum as u16, 0);
@@ -255,18 +252,11 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
         pr_err!("do erase failed");
         return Err(err);
     }
-    if journaled {
-        if let Err(err) = journal::flush_device(pgftl) {
-            journal::mark_broken(pgftl);
-            return Err(err);
-        }
-    }
+    journal::flush_journal(pgftl)?;
 
     page_core::segment_data_init(pgftl, segnum);
     bits::reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
-    if journaled {
-        journal::append_erase_done(pgftl, segnum)?;
-    }
+    journal::append_erase_done(pgftl, segnum)?;
 
     Ok(())
 }

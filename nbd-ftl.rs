@@ -726,8 +726,6 @@ mod tests {
             std::env::temp_dir().display(),
             std::process::id()
         );
-        let checkpoint_path = format!("{base}.ckpt");
-        let _ = std::fs::remove_file(&checkpoint_path);
         let name = CString::new(base.as_bytes()).unwrap();
 
         let ftl = Ftl::open(DeviceModule::Ramdisk, Some(&name)).expect("open ramdisk");
@@ -813,7 +811,5 @@ mod tests {
             .join()
             .expect("server thread")
             .expect("server result");
-
-        assert!(!Path::new(&checkpoint_path).exists());
     }
 }

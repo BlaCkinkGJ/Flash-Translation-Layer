@@ -90,7 +90,7 @@ flowchart TD
 - `bits` supplies the bitmap primitives the allocator and the GC queue use
   (`src/ftl/page_map.rs:22`, `src/ftl/page_gc.rs:33`).
 - `crc32` is used only by the on-device journal and checkpoints
-  (`src/ftl/journal.rs:87`).
+  (`src/ftl/journal/codec.rs:216`).
 - `log` backs the `pr_*!` macros every module calls.
 - `list` and `lru` are exported for C consumers and are not called from any
   FTL path. Nothing under `src/ftl/` names either module.
@@ -251,10 +251,10 @@ path (`:214`). The write path's invalidation unlinks the LPN from the victim,
 which is what advances the walk. `segment_erase` then sends one erase request
 to the backend (`:93`), and `segment_data_init` resets the free count, the
 valid count, the bitmap and the list before `gc_seg_bits` is cleared
-(`src/ftl/page_core.rs:151`, `src/ftl/page_gc.rs:265`).
+(`src/ftl/page_core.rs:151`, `src/ftl/page_gc.rs:257`).
 
 Durability lives in the trailing device segments: two alternating checkpoint
-slots and one append-only journal segment (`src/ftl/journal.rs:28`). A slot
+slots and one append-only journal segment (`src/ftl/journal.rs:3`). A slot
 spans as many segments as its mapping body needs, one for ramdisk and file,
 two for bluedbm and three for raspberry. User allocation, GC and the L2P table
 stop at `user_segments`, so the default 64 segment ramdisk gives up 48 MiB of
@@ -267,7 +267,7 @@ begin, erases and flushes, resets the segment, then appends erase done
 
 `open` loads the newest valid checkpoint, replays the complete journal prefix
 after it and discards an incomplete tail before spawning the collector
-(`src/ftl/journal.rs:502`). Recovery rebuilds each segment's `use_bits` from
+(`src/ftl/journal.rs:104`). Recovery rebuilds each segment's `use_bits` from
 the free counts, resolves an interrupted erase, and rejects a corrupt
 checkpoint or mid-journal corruption instead of starting empty. `close` joins
 the collector and compacts the journal into the inactive checkpoint slot
@@ -316,7 +316,7 @@ Two details that the comments make easy to get wrong:
   `src/ftl/page_gc.rs:215`).
 - `nr_free_pages` is not decremented on invalidation, only on allocation, and
   it is reset by the erase. Recovery rebuilds `use_bits` from it: programmed
-  pages are the prefix below the free count (`src/ftl/journal.rs:633`).
+  pages are the prefix below the free count (`src/ftl/journal/recovery.rs:303`).
 
 ## 7. Concurrency model
 

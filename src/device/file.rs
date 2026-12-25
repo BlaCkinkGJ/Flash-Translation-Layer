@@ -24,15 +24,15 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
 use crate::device::{
-    device, device_address, device_request, DeviceDirection, DeviceOperations, DEVICE_NR_BUS_BITS,
-    DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE, PADDR_EMPTY,
+    device, device_address, device_request, DeviceDirection, DeviceOperations,
+    DEVICE_NR_BLOCKS_BITS, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS,
+    DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
 use crate::{pr_err, pr_info};
 
 const FILE_MAGIC: u64 = 0x4649_4c45_4654_4c31;
 const FILE_VERSION: u64 = 1;
 const HEADER_BYTES: usize = 4096;
-const FILE_NR_BLOCKS: usize = 64;
 
 /// Runtime geometry this backend installs into the device.
 #[derive(Clone, Copy)]
@@ -51,7 +51,7 @@ impl Geometry {
     fn current() -> Self {
         let nr_bus = 1usize << DEVICE_NR_BUS_BITS;
         let nr_chips = 1usize << DEVICE_NR_CHIPS_BITS;
-        let nr_blocks = FILE_NR_BLOCKS;
+        let nr_blocks = 1usize << DEVICE_NR_BLOCKS_BITS;
         let pages_per_block = 1usize << DEVICE_NR_PAGES_BITS;
         let page_size = DEVICE_PAGE_SIZE;
         let pages_per_segment = nr_bus * nr_chips * pages_per_block;
@@ -78,10 +78,6 @@ fn align_up(value: usize, align: usize) -> usize {
     value.div_ceil(align) * align
 }
 
-fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
@@ -97,25 +93,60 @@ fn errno(err: &io::Error) -> c_int {
     })
 }
 
-fn header_image(geometry: Geometry) -> [u8; HEADER_BYTES] {
-    let mut header = [0u8; HEADER_BYTES];
-    write_u64(&mut header, 0, FILE_MAGIC);
-    write_u64(&mut header, 8, FILE_VERSION);
-    write_u64(&mut header, 16, geometry.nr_bus as u64);
-    write_u64(&mut header, 24, geometry.nr_chips as u64);
-    write_u64(&mut header, 32, geometry.nr_blocks as u64);
-    write_u64(&mut header, 40, geometry.pages_per_block as u64);
-    write_u64(&mut header, 48, geometry.page_size as u64);
-    header
+fn header_image(geometry: Geometry) -> Vec<u8> {
+    FILE_MAGIC
+        .to_le_bytes()
+        .into_iter()
+        .chain(FILE_VERSION.to_le_bytes())
+        .chain((geometry.nr_bus as u64).to_le_bytes())
+        .chain((geometry.nr_chips as u64).to_le_bytes())
+        .chain((geometry.nr_blocks as u64).to_le_bytes())
+        .chain((geometry.pages_per_block as u64).to_le_bytes())
+        .chain((geometry.page_size as u64).to_le_bytes())
+        .chain(std::iter::repeat_n(0, HEADER_BYTES - 56))
+        .collect()
 }
 
-fn format_file(file: &mut File, geometry: Geometry) -> io::Result<()> {
+fn format_file(mut file: File, geometry: Geometry) -> io::Result<File> {
     file.set_len(0)?;
-    let header = header_image(geometry);
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(&header)?;
+    file.write_all(&header_image(geometry))?;
     file.set_len(geometry.total_bytes())?;
-    file.sync_all()
+    file.sync_all()?;
+    Ok(file)
+}
+
+fn open_file(path: &str, create: bool) -> io::Result<(File, bool)> {
+    let open = || OpenOptions::new().read(true).write(true).open(path);
+    open().map(|file| (file, false)).or_else(|err| {
+        if err.kind() != io::ErrorKind::NotFound || !create {
+            return Err(err);
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(|file| (file, true))
+            .or_else(|create_err| {
+                if create_err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(create_err);
+                }
+                open().map(|file| (file, false))
+            })
+    })
+}
+
+fn open_state(path: &str, flags: c_int) -> io::Result<(FileState, Geometry)> {
+    let geometry = Geometry::current();
+    let (file, created) = open_file(path, flags & libc::O_CREAT != 0)?;
+    let file = if created || flags & libc::O_TRUNC != 0 {
+        format_file(file, geometry)?
+    } else {
+        file
+    };
+    let state = FileState::load(file, geometry)?;
+    Ok((state, geometry))
 }
 
 struct FileState {
@@ -128,7 +159,7 @@ struct FileState {
 
 impl FileState {
     fn load(mut file: File, geometry: Geometry) -> io::Result<Self> {
-        let mut header = [0u8; HEADER_BYTES];
+        let mut header = vec![0u8; HEADER_BYTES];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut header)?;
         if read_u64(&header, 0) != FILE_MAGIC {
@@ -137,20 +168,20 @@ impl FileState {
         if read_u64(&header, 8) != FILE_VERSION {
             return Err(invalid_data("unsupported file flash version"));
         }
-        let stored = (
+        let stored = [
             read_u64(&header, 16),
             read_u64(&header, 24),
             read_u64(&header, 32),
             read_u64(&header, 40),
             read_u64(&header, 48),
-        );
-        let expected = (
+        ];
+        let expected = [
             geometry.nr_bus as u64,
             geometry.nr_chips as u64,
             geometry.nr_blocks as u64,
             geometry.pages_per_block as u64,
             geometry.page_size as u64,
-        );
+        ];
         if stored != expected {
             return Err(invalid_data("file flash geometry mismatch"));
         }
@@ -186,16 +217,17 @@ impl FileState {
             return Ok(());
         }
         let geometry = self.geometry;
-        for (&index, data) in &self.pending {
+        let file = &mut self.file;
+        self.pending.iter().try_for_each(|(&index, data)| {
             let offset = geometry.data_offset + (index * geometry.page_size) as u64;
-            self.file.seek(SeekFrom::Start(offset))?;
-            self.file.write_all(data)?;
-        }
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(data)
+        })?;
         if self.meta_dirty {
-            self.file.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
-            self.file.write_all(&self.programmed)?;
+            file.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
+            file.write_all(&self.programmed)?;
         }
-        self.file.sync_data()?;
+        file.sync_data()?;
         self.pending.clear();
         self.meta_dirty = false;
         Ok(())
@@ -228,56 +260,21 @@ impl DeviceOperations for FileDevice {
         }
         // SAFETY: the open contract gives a NUL terminated string when the
         // pointer is not null.
-        let path = match unsafe { CStr::from_ptr(name) }.to_str() {
-            Ok(path) if !path.is_empty() => path,
-            _ => {
+        let path = match unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .ok()
+            .filter(|path| !path.is_empty())
+        {
+            Some(path) => path,
+            None => {
                 pr_err!("file flash name is not a valid path");
                 return -libc::EINVAL;
             }
         };
-        let geometry = Geometry::current();
-        let create = flags & libc::O_CREAT != 0;
-        let truncate = flags & libc::O_TRUNC != 0;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        let (mut file, created) = match options.open(path) {
-            Ok(file) => (file, false),
-            Err(err) if err.kind() == io::ErrorKind::NotFound && create => {
-                let mut create_options = OpenOptions::new();
-                create_options.read(true).write(true).create_new(true);
-                match create_options.open(path) {
-                    Ok(file) => (file, true),
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                        match options.open(path) {
-                            Ok(file) => (file, false),
-                            Err(err) => {
-                                pr_err!("file flash open failed ({})", err);
-                                return -errno(&err);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        pr_err!("file flash create failed ({})", err);
-                        return -errno(&err);
-                    }
-                }
-            }
+        let (state, geometry) = match open_state(path, flags) {
+            Ok(opened) => opened,
             Err(err) => {
                 pr_err!("file flash open failed ({})", err);
-                return -errno(&err);
-            }
-        };
-        let format = created || truncate;
-        if format {
-            if let Err(err) = format_file(&mut file, geometry) {
-                pr_err!("file flash format failed ({})", err);
-                return -errno(&err);
-            }
-        }
-        let state = match FileState::load(file, geometry) {
-            Ok(state) => state,
-            Err(err) => {
-                pr_err!("file flash metadata is invalid ({})", err);
                 return -errno(&err);
             }
         };
@@ -306,7 +303,7 @@ impl DeviceOperations for FileDevice {
     /// # Safety
     /// `dev` is the device this backend was installed into and `request` is a
     /// live request.
-    unsafe fn write(&self, dev: *mut device, request: *mut device_request) -> isize {
+    unsafe fn write(&self, _dev: *mut device, request: *mut device_request) -> isize {
         // SAFETY: `request` is live for this call.
         let request = unsafe { &mut *request };
         if request.data.is_null() || request.direction() != Some(DeviceDirection::Write) {
@@ -344,7 +341,6 @@ impl DeviceOperations for FileDevice {
             // present, is valid.
             unsafe { end_rq(request) };
         }
-        let _ = dev;
         page_size as isize
     }
 
@@ -353,7 +349,7 @@ impl DeviceOperations for FileDevice {
     /// # Safety
     /// `dev` is the device this backend was installed into and `request` is a
     /// live request.
-    unsafe fn read(&self, dev: *mut device, request: *mut device_request) -> isize {
+    unsafe fn read(&self, _dev: *mut device, request: *mut device_request) -> isize {
         // SAFETY: `request` is live for this call.
         let request = unsafe { &mut *request };
         if request.data.is_null() || request.direction() != Some(DeviceDirection::Read) {
@@ -377,29 +373,38 @@ impl DeviceOperations for FileDevice {
         // SAFETY: the request contract ties `data` to `data_len` writable
         // bytes.
         let destination = unsafe { slice::from_raw_parts_mut(request.data as *mut u8, page_size) };
-        if state.programmed[index] == 0 {
-            destination.fill(0);
-        } else if let Some(data) = state.pending.get(&index) {
-            destination.copy_from_slice(data);
-        } else {
-            let offset = state.geometry.data_offset + (index * page_size) as u64;
-            if let Err(err) = state
-                .file
-                .seek(SeekFrom::Start(offset))
-                .and_then(|_| state.file.read_exact(destination))
-            {
-                pr_err!("file flash read failed ({})", err);
-                return -errno(&err) as isize;
+        let result = match state.pending.get(&index) {
+            Some(data) => {
+                destination.copy_from_slice(data);
+                Ok(())
             }
-        }
+            None if state.programmed[index] == 0 => {
+                destination.fill(0);
+                Ok(())
+            }
+            None => {
+                let offset = state.geometry.data_offset + (index * page_size) as u64;
+                state
+                    .file
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| state.file.read_exact(destination))
+            }
+        };
         drop(guard);
-        if let Some(end_rq) = request.end_rq {
-            // SAFETY: `request` is live and its completion callback, when
-            // present, is valid.
-            unsafe { end_rq(request) };
-        }
-        let _ = dev;
-        page_size as isize
+        result.map_or_else(
+            |err| {
+                pr_err!("file flash read failed ({})", err);
+                -errno(&err) as isize
+            },
+            |()| {
+                if let Some(end_rq) = request.end_rq {
+                    // SAFETY: `request` is live and its completion callback,
+                    // when present, is valid.
+                    unsafe { end_rq(request) };
+                }
+                page_size as isize
+            },
+        )
     }
 
     /// Erase one segment in the in-memory view.
@@ -407,7 +412,7 @@ impl DeviceOperations for FileDevice {
     /// # Safety
     /// `dev` is the device this backend was installed into and `request` is a
     /// live request.
-    unsafe fn erase(&self, dev: *mut device, request: *mut device_request) -> c_int {
+    unsafe fn erase(&self, _dev: *mut device, request: *mut device_request) -> c_int {
         // SAFETY: `request` is live for this call.
         let request = unsafe { &mut *request };
         if request.direction() != Some(DeviceDirection::Erase) {
@@ -425,10 +430,10 @@ impl DeviceOperations for FileDevice {
             return -libc::EINVAL;
         }
         let start = segment * state.geometry.pages_per_segment;
-        for index in start..start + state.geometry.pages_per_segment {
+        (start..start + state.geometry.pages_per_segment).for_each(|index| {
             state.programmed[index] = 0;
             state.pending.remove(&index);
-        }
+        });
         state.meta_dirty = true;
         drop(guard);
         if let Some(end_rq) = request.end_rq {
@@ -436,7 +441,6 @@ impl DeviceOperations for FileDevice {
             // present, is valid.
             unsafe { end_rq(request) };
         }
-        let _ = dev;
         0
     }
 
@@ -449,13 +453,10 @@ impl DeviceOperations for FileDevice {
         let Some(mut state) = guard.take() else {
             return 0;
         };
-        match state.persist() {
-            Ok(()) => 0,
-            Err(err) => {
-                pr_err!("file flash close flush failed ({})", err);
-                -errno(&err)
-            }
-        }
+        state.persist().map(|()| 0).unwrap_or_else(|err| {
+            pr_err!("file flash close flush failed ({})", err);
+            -errno(&err)
+        })
     }
 
     /// Persist the pending view to the file and sync it.
@@ -468,13 +469,10 @@ impl DeviceOperations for FileDevice {
             pr_err!("file flash is not open");
             return -libc::EBADF;
         };
-        match state.persist() {
-            Ok(()) => 0,
-            Err(err) => {
-                pr_err!("file flash flush failed ({})", err);
-                -errno(&err)
-            }
-        }
+        state.persist().map(|()| 0).unwrap_or_else(|err| {
+            pr_err!("file flash flush failed ({})", err);
+            -errno(&err)
+        })
     }
 }
 
@@ -483,8 +481,7 @@ impl DeviceOperations for FileDevice {
 /// # Safety
 /// `dev` is `NULL` or a live device with no backend installed yet.
 #[no_mangle]
-pub unsafe extern "C" fn ffi_file_device_init(dev: *mut device, flags: u64) -> c_int {
-    let _ = flags;
+pub unsafe extern "C" fn ffi_file_device_init(dev: *mut device, _flags: u64) -> c_int {
     if dev.is_null() {
         return -libc::EINVAL;
     }
@@ -621,7 +618,7 @@ mod tests {
         assert_eq!(unsafe { open_device(dev, name.as_ptr(), OPEN_FLAGS) }, 0);
         // SAFETY: `dev` is open and `page` is a full page.
         unsafe {
-            assert_eq!((*dev).nr_segments(), FILE_NR_BLOCKS);
+            assert_eq!((*dev).nr_segments(), 1usize << DEVICE_NR_BLOCKS_BITS);
             assert_eq!(
                 (*dev).pages_per_segment(),
                 (1 << DEVICE_NR_BUS_BITS)

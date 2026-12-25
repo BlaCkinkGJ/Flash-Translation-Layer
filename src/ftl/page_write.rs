@@ -226,12 +226,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
 
-    if pgftl.journal.is_some() {
-        if let Err(err) = journal::append_reserve(pgftl, paddr) {
-            pr_err!("journal reserve failed");
-            return Err(err);
-        }
-    }
+    journal::append_reserve(pgftl, paddr).inspect_err(|_| pr_err!("journal reserve failed"))?;
 
     // A whole-page write replaces every byte, so it needs neither a page buffer
     // nor the read for overwrite: the device takes the caller's bytes and the
@@ -335,17 +330,8 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(errno));
     }
 
-    if pgftl.journal.is_some() {
-        if let Err(err) = journal::flush_device(pgftl) {
-            journal::mark_broken(pgftl);
-            pr_err!("device flush after program failed");
-            return Err(err);
-        }
-        if let Err(err) = journal::append_commit(pgftl, lpn, paddr) {
-            pr_err!("journal commit failed");
-            return Err(err);
-        }
-    }
+    journal::flush_journal(pgftl)?;
+    journal::append_commit(pgftl, lpn, paddr).inspect_err(|_| pr_err!("journal commit failed"))?;
 
     update_metadata(pgftl, paddr, sector);
 

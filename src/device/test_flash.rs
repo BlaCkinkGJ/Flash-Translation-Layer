@@ -5,7 +5,7 @@
 //! state. A fault at mutating operation `crash_at` can either drop the
 //! operation or leave a partially programmed page or interrupted erase.
 
-use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::ffi::{c_char, c_int, c_uint};
 use core::mem::MaybeUninit;
 use core::ptr;
 use core::slice;
@@ -61,8 +61,6 @@ pub struct TestFlashState {
     pub reads: usize,
     /// Fail the one-based read number in this field with `EIO`.
     pub read_fail_at: Option<usize>,
-    /// Segments erased so far.
-    pub erased_segments: usize,
 }
 
 impl TestFlashState {
@@ -83,7 +81,6 @@ impl TestFlashState {
             crashed: false,
             reads: 0,
             read_fail_at: None,
-            erased_segments: 0,
         }
     }
 
@@ -275,25 +272,24 @@ impl DeviceOperations for TestFlash {
             return -libc::EINVAL;
         }
         let page_size = state.page_size;
-        let first_page = 0usize;
+        let pages_per_segment = state.pages_per_segment;
         if let Some(mode) = fault_fires(&mut state) {
             if mode == CrashMode::Partial {
-                for page in first_page..state.pages_per_segment / 2 {
+                (0..pages_per_segment / 2).for_each(|page| {
                     let index = state.index(segment, page);
                     let start = index * page_size;
                     state.pages[start..start + page_size].fill(0);
                     state.programmed[index] = false;
-                }
+                });
             }
             return -libc::EIO;
         }
-        for page in first_page..state.pages_per_segment {
+        (0..pages_per_segment).for_each(|page| {
             let index = state.index(segment, page);
             let start = index * page_size;
             state.pages[start..start + page_size].fill(0);
             state.programmed[index] = false;
-        }
-        state.erased_segments += 1;
+        });
         // SAFETY: `request` is live and its callback, when present, is valid.
         if let Some(end_rq) = request.end_rq {
             unsafe { end_rq(request) };
@@ -327,8 +323,3 @@ pub unsafe fn set_erase(request: *mut device_request, segment: u16) {
         (*request).end_rq = None;
     }
 }
-
-/// Silence an unused import warning when the module is compiled without a
-/// caller touching `c_void`.
-#[allow(dead_code)]
-fn _keeps_c_void(_: *mut c_void) {}

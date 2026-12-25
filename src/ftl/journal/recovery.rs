@@ -1,0 +1,528 @@
+use core::sync::atomic::Ordering;
+use std::collections::HashSet;
+use std::io;
+
+use crate::bits;
+use crate::device::PADDR_EMPTY;
+use crate::ftl::page_core;
+use crate::ftl::PageFtl;
+
+use super::codec::{
+    corrupted, invalid_format, paddr_parts, parse_record, CheckpointBody, CheckpointHeader,
+    ParseRecordError, RecordPayload,
+};
+use super::layout::{layout_for, slot_location, Layout};
+use super::storage::{erase_segment, flush_device, read_page};
+use super::JournalState;
+
+enum SlotCheck {
+    Empty,
+    Invalid(io::Error),
+    Valid(Checkpoint),
+}
+
+struct Checkpoint {
+    slot: usize,
+    generation: u64,
+    end_seq: u64,
+    alloc_segnum: u64,
+    trans_map: Vec<u32>,
+    free_pages: Vec<u32>,
+}
+
+/// Re-read pages after a corrupt tail and reject a valid newer record behind
+/// it. That separates an incomplete tail from corruption in the middle of the
+/// journal.
+fn check_no_record_after(
+    pgftl: &PageFtl,
+    segment: usize,
+    start: usize,
+    base_seq: u64,
+) -> io::Result<()> {
+    let page_size = pgftl.dev().page_size();
+    let pages = pgftl.dev().pages_per_segment();
+    let mut buf = vec![0u8; page_size];
+    (start..pages).try_fold(false, |done, page| {
+        if done {
+            return Ok(true);
+        }
+        read_page(pgftl, segment, page, &mut buf)?;
+        match parse_record(&buf) {
+            Err(ParseRecordError::Blank) => Ok(true),
+            Err(ParseRecordError::UnsupportedVersion) => Err(invalid_format()),
+            Err(ParseRecordError::Invalid) => Ok(false),
+            Ok(record) if record.seq > base_seq => Err(corrupted()),
+            Ok(_) => Ok(false),
+        }
+    })?;
+    Ok(())
+}
+
+fn read_checkpoint_body(
+    pgftl: &PageFtl,
+    slot_start: usize,
+    slot_segments: usize,
+    pages: usize,
+    page_size: usize,
+    body_len: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let body_pages = body_len.div_ceil(page_size);
+    if 1 + body_pages > slot_segments * pages {
+        return Ok(None);
+    }
+    let (body, _) = (0..body_pages).try_fold(
+        (Vec::with_capacity(body_len), vec![0u8; page_size]),
+        |(mut body, mut page), index| -> io::Result<(Vec<u8>, Vec<u8>)> {
+            let Some((segment, page_index)) =
+                slot_location(slot_start, slot_segments, pages, index + 1)
+            else {
+                return Ok((body, page));
+            };
+            read_page(pgftl, segment, page_index, &mut page)?;
+            let take = (body_len - body.len()).min(page_size);
+            body.extend_from_slice(&page[..take]);
+            Ok((body, page))
+        },
+    )?;
+    Ok((body.len() == body_len).then_some(body))
+}
+
+fn read_checkpoint(
+    pgftl: &PageFtl,
+    slot: usize,
+    slot_start: usize,
+    slot_segments: usize,
+) -> io::Result<SlotCheck> {
+    let page_size = pgftl.dev().page_size();
+    let pages = pgftl.dev().pages_per_segment();
+    let mut header_page = vec![0u8; page_size];
+    let Some((header_segment, header_index)) = slot_location(slot_start, slot_segments, pages, 0)
+    else {
+        return Ok(SlotCheck::Invalid(invalid_format()));
+    };
+    read_page(pgftl, header_segment, header_index, &mut header_page)?;
+    let header = match CheckpointHeader::decode(&header_page) {
+        Ok(Some(header)) => header,
+        Ok(None) => return Ok(SlotCheck::Empty),
+        Err(err) => return Ok(SlotCheck::Invalid(err)),
+    };
+
+    let user = pgftl.user_segments();
+    let pages = pgftl.dev().pages_per_segment();
+    let entries = pgftl.map_entries();
+    if header.nr_segments != pgftl.dev().nr_segments() as u64
+        || header.user_segments != user as u64
+        || header.pages_per_segment != pages as u64
+        || header.entry_count != entries as u64
+    {
+        return Ok(SlotCheck::Invalid(invalid_format()));
+    }
+    let expected_body = entries
+        .checked_mul(4)
+        .and_then(|value| value.checked_add(user * 4))
+        .ok_or_else(corrupted)?;
+    if header.body_len != expected_body || header.alloc_segnum >= user as u64 {
+        return Ok(SlotCheck::Invalid(corrupted()));
+    }
+    let body = match read_checkpoint_body(
+        pgftl,
+        slot_start,
+        slot_segments,
+        pages,
+        page_size,
+        header.body_len,
+    )? {
+        Some(body) => body,
+        None => return Ok(SlotCheck::Invalid(corrupted())),
+    };
+    if !header.checksum_matches(&header_page, &body) {
+        return Ok(SlotCheck::Invalid(corrupted()));
+    }
+    let body = match CheckpointBody::decode(&body, entries, user, pages) {
+        Ok(body) => body,
+        Err(err) => return Ok(SlotCheck::Invalid(err)),
+    };
+    if let Err(err) = body.validate(user, pages) {
+        return Ok(SlotCheck::Invalid(err));
+    }
+
+    Ok(SlotCheck::Valid(Checkpoint {
+        slot,
+        generation: header.generation,
+        end_seq: header.end_seq,
+        alloc_segnum: header.alloc_segnum,
+        trans_map: body.trans_map,
+        free_pages: body.free_pages,
+    }))
+}
+
+struct CheckpointLoad {
+    selected: Option<Checkpoint>,
+    invalid: Option<io::Error>,
+}
+
+fn load_checkpoints(pgftl: &PageFtl, layout: &Layout) -> io::Result<CheckpointLoad> {
+    layout.checkpoint_slots.iter().enumerate().try_fold(
+        CheckpointLoad {
+            selected: None,
+            invalid: None,
+        },
+        |result, (slot, &slot_start)| {
+            let check = read_checkpoint(pgftl, slot, slot_start, layout.slot_segments)?;
+            Ok(match check {
+                SlotCheck::Empty => result,
+                SlotCheck::Invalid(err) => CheckpointLoad {
+                    selected: result.selected,
+                    invalid: result.invalid.or(Some(err)),
+                },
+                SlotCheck::Valid(checkpoint) => {
+                    let replace = match &result.selected {
+                        None => true,
+                        Some(current) => {
+                            checkpoint.generation > current.generation
+                                || (checkpoint.generation == current.generation
+                                    && checkpoint.slot > current.slot)
+                        }
+                    };
+                    CheckpointLoad {
+                        selected: replace.then_some(checkpoint).or(result.selected),
+                        invalid: result.invalid,
+                    }
+                }
+            })
+        },
+    )
+}
+
+struct Recovery {
+    trans_map: Vec<u32>,
+    used: Vec<usize>,
+    pending: Vec<bool>,
+    alloc: u64,
+    base_seq: u64,
+    generation: u64,
+    active_slot: Option<usize>,
+    have_checkpoint: bool,
+    pages: usize,
+}
+
+impl Recovery {
+    fn new(checkpoint: Option<Checkpoint>, entries: usize, user: usize, pages: usize) -> Self {
+        match checkpoint {
+            None => Self {
+                trans_map: vec![PADDR_EMPTY; entries],
+                used: vec![0; user],
+                pending: vec![false; user],
+                alloc: 0,
+                base_seq: 0,
+                generation: 0,
+                active_slot: None,
+                have_checkpoint: false,
+                pages,
+            },
+            Some(checkpoint) => Self {
+                used: checkpoint
+                    .free_pages
+                    .iter()
+                    .map(|&free| pages - free as usize)
+                    .collect(),
+                trans_map: checkpoint.trans_map,
+                pending: vec![false; user],
+                alloc: checkpoint.alloc_segnum,
+                base_seq: checkpoint.end_seq,
+                generation: checkpoint.generation,
+                active_slot: Some(checkpoint.slot),
+                have_checkpoint: true,
+                pages,
+            },
+        }
+    }
+
+    fn apply(&mut self, payload: RecordPayload) -> io::Result<()> {
+        let user = self.used.len();
+        match payload {
+            RecordPayload::Reserve { paddr } => {
+                let (segnum, pagenum) = paddr_parts(paddr);
+                if segnum >= user || pagenum >= self.pages {
+                    return Err(corrupted());
+                }
+                if pagenum >= self.used[segnum] {
+                    if pagenum != self.used[segnum] {
+                        return Err(corrupted());
+                    }
+                    self.used[segnum] += 1;
+                }
+                self.alloc = segnum as u64;
+            }
+            RecordPayload::Commit { lpn, paddr } => {
+                if lpn >= self.trans_map.len() {
+                    return Err(corrupted());
+                }
+                let (segnum, pagenum) = paddr_parts(paddr);
+                if segnum >= user || pagenum >= self.used[segnum] {
+                    return Err(corrupted());
+                }
+                self.trans_map[lpn] = paddr;
+            }
+            RecordPayload::EraseBegin { segnum } => {
+                if segnum >= user {
+                    return Err(corrupted());
+                }
+                self.pending[segnum] = true;
+            }
+            RecordPayload::EraseDone { segnum } => {
+                if segnum >= user {
+                    return Err(corrupted());
+                }
+                self.pending[segnum] = false;
+                self.used[segnum] = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_pending(&mut self, pgftl: &mut PageFtl) -> io::Result<()> {
+        let pending: Vec<usize> = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter_map(|(segnum, &is_pending)| is_pending.then_some(segnum))
+            .collect();
+        pending.into_iter().try_for_each(|segnum| {
+            let live = self
+                .trans_map
+                .iter()
+                .any(|&paddr| paddr != PADDR_EMPTY && paddr_parts(paddr).0 == segnum);
+            if live {
+                return Err(corrupted());
+            }
+            erase_segment(pgftl, segnum)?;
+            flush_device(pgftl)?;
+            self.used[segnum] = 0;
+            Ok(())
+        })
+    }
+
+    fn install(&mut self, pgftl: &mut PageFtl) -> io::Result<()> {
+        let user = self.used.len();
+        let pages = self.pages;
+        pgftl.trans_map = core::mem::take(&mut self.trans_map);
+        self.used
+            .iter()
+            .enumerate()
+            .for_each(|(segnum, &used_slots)| {
+                page_core::segment_data_init(pgftl, segnum);
+                let segment = &mut pgftl.segments[segnum];
+                segment
+                    .nr_free_pages
+                    .store((pages - used_slots) as i32, Ordering::SeqCst);
+                (0..used_slots).for_each(|page| {
+                    bits::set_bit(&mut segment.use_bits, page as u64);
+                });
+            });
+        let mapped: Vec<(usize, u32)> = pgftl
+            .trans_map
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, paddr)| paddr != PADDR_EMPTY)
+            .collect();
+        let unique: HashSet<u32> = mapped.iter().map(|&(_, paddr)| paddr).collect();
+        if unique.len() != mapped.len() {
+            return Err(corrupted());
+        }
+        mapped.iter().try_for_each(|&(_, paddr)| {
+            let (segnum, pagenum) = paddr_parts(paddr);
+            if segnum >= user || pagenum >= pages || pagenum >= self.used[segnum] {
+                return Err(corrupted());
+            }
+            Ok(())
+        })?;
+        mapped.into_iter().for_each(|(lpn, paddr)| {
+            let (segnum, _) = paddr_parts(paddr);
+            let segment = &mut pgftl.segments[segnum];
+            segment.nr_valid_pages.fetch_add(1, Ordering::SeqCst);
+            segment.lpn_list.push(lpn);
+        });
+        pgftl.alloc_segnum = self.alloc;
+        pgftl.gc_list.clear();
+        pgftl.gc_seg_bits.fill(0);
+        pgftl.segments[..user]
+            .iter()
+            .enumerate()
+            .filter_map(|(segnum, segment)| {
+                let valid = segment.nr_valid_pages.load(Ordering::SeqCst);
+                (segment.free_pages() == 0 && valid < pages as i32).then_some(segnum)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .for_each(|segnum| {
+                pgftl.gc_list.push(segnum);
+                bits::set_bit(&mut pgftl.gc_seg_bits, segnum as u64);
+            });
+        Ok(())
+    }
+}
+
+struct JournalReplay {
+    expected: u64,
+    last_valid: Option<usize>,
+    had_records: bool,
+    first_tail: Option<usize>,
+    blank_tail: bool,
+    journal_obsolete: bool,
+    done: bool,
+}
+
+impl JournalReplay {
+    fn new(base_seq: u64) -> Self {
+        Self {
+            expected: base_seq + 1,
+            last_valid: None,
+            had_records: false,
+            first_tail: None,
+            blank_tail: false,
+            journal_obsolete: false,
+            done: false,
+        }
+    }
+
+    fn record(self, page: usize) -> Self {
+        Self {
+            expected: self.expected + 1,
+            last_valid: Some(page),
+            had_records: true,
+            ..self
+        }
+    }
+
+    fn tail(self, page: usize) -> Self {
+        Self {
+            first_tail: Some(page),
+            done: true,
+            ..self
+        }
+    }
+
+    fn blank_tail(self, page: usize) -> Self {
+        Self {
+            blank_tail: true,
+            ..self.tail(page)
+        }
+    }
+
+    fn obsolete(self, page: usize) -> Self {
+        Self {
+            journal_obsolete: !self.had_records,
+            ..self.tail(page)
+        }
+    }
+
+    fn next_page(&self, pages: usize) -> usize {
+        let Some(last) = self.last_valid else {
+            return 0;
+        };
+        let tail_is_programmed = match self.first_tail {
+            None => false,
+            Some(tail) => tail == last + 1 && !self.blank_tail,
+        };
+        (last + 1 + usize::from(tail_is_programmed)).min(pages)
+    }
+
+    fn last_seq(&self, base_seq: u64) -> u64 {
+        if self.had_records {
+            self.expected - 1
+        } else {
+            base_seq
+        }
+    }
+
+    fn needs_erase(&self, have_checkpoint: bool) -> bool {
+        !self.had_records
+            && (have_checkpoint
+                || self
+                    .first_tail
+                    .is_some_and(|tail| tail == 0 && !self.blank_tail)
+                || self.journal_obsolete)
+    }
+}
+
+fn replay_journal(
+    pgftl: &mut PageFtl,
+    layout: &Layout,
+    recovery: &mut Recovery,
+) -> io::Result<JournalReplay> {
+    let pages = pgftl.dev().pages_per_segment();
+    let mut buf = vec![0u8; pgftl.dev().page_size()];
+    let replay = (0..pages).try_fold(JournalReplay::new(recovery.base_seq), |replay, page| {
+        if replay.done {
+            return Ok(replay);
+        }
+        read_page(pgftl, layout.journal_segment, page, &mut buf)?;
+        match parse_record(&buf) {
+            Err(ParseRecordError::Blank) => Ok(replay.blank_tail(page)),
+            Err(ParseRecordError::UnsupportedVersion) => Err(invalid_format()),
+            Err(ParseRecordError::Invalid) => Ok(replay.tail(page)),
+            Ok(record) if record.seq <= recovery.base_seq && recovery.have_checkpoint => {
+                Ok(replay.obsolete(page))
+            }
+            Ok(record) if record.seq != replay.expected => {
+                if !recovery.have_checkpoint && !replay.had_records && record.seq != 1 {
+                    return Err(corrupted());
+                }
+                Ok(replay.tail(page))
+            }
+            Ok(record) => {
+                recovery.apply(record.payload()?)?;
+                Ok(replay.record(page))
+            }
+        }
+    })?;
+    replay
+        .first_tail
+        .filter(|_| !replay.blank_tail && !replay.journal_obsolete)
+        .map_or(Ok(()), |tail| {
+            check_no_record_after(pgftl, layout.journal_segment, tail + 1, recovery.base_seq)
+        })?;
+    Ok(replay)
+}
+
+pub(super) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
+    let pages = pgftl.dev().pages_per_segment();
+    let layout = layout_for(pgftl.dev().nr_segments(), pages, pgftl.dev().page_size())
+        .ok_or_else(invalid_format)?;
+    let CheckpointLoad { selected, invalid } = load_checkpoints(pgftl, &layout)?;
+    let mut recovery = Recovery::new(selected, pgftl.map_entries(), layout.user_segments, pages);
+    let replay = replay_journal(pgftl, &layout, &mut recovery)?;
+
+    if !replay.had_records && !recovery.have_checkpoint {
+        if let Some(err) = invalid {
+            return Err(err);
+        }
+    }
+
+    recovery.resolve_pending(pgftl)?;
+    recovery.install(pgftl)?;
+    let next_page = replay.next_page(pages);
+
+    // With no records above the checkpoint, the journal is either stale, a
+    // torn tail or a partially interrupted erase. Erase it so no programmed
+    // page can sit below the next append. A fresh device with no checkpoint
+    // and an erased first page needs no erase.
+    if replay.needs_erase(recovery.have_checkpoint) {
+        erase_segment(pgftl, layout.journal_segment)?;
+        flush_device(pgftl)?;
+    }
+
+    Ok(JournalState {
+        checkpoint_slots: layout.checkpoint_slots,
+        slot_segments: layout.slot_segments,
+        journal_segment: layout.journal_segment,
+        active_slot: recovery.active_slot,
+        generation: recovery.generation,
+        last_seq: replay.last_seq(recovery.base_seq),
+        next_page,
+        dirty: replay.had_records,
+        broken: false,
+    })
+}

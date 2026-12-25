@@ -470,11 +470,7 @@ impl PageFtl {
     /// C's `page_ftl_get_free_pages`: sum of every segment's free-page count.
     #[must_use]
     pub fn free_pages(&self) -> usize {
-        if self.segments.is_empty() {
-            return 0;
-        }
-        let user_segments = self.user_segments().min(self.segments.len());
-        self.segments[..user_segments]
+        self.segments[..self.user_segments()]
             .iter()
             .map(|seg| seg.free_pages() as usize)
             .sum()
