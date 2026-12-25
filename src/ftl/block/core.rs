@@ -47,8 +47,7 @@ pub unsafe fn close(ftl: *mut BlockFtl) -> c_int {
 
     // SAFETY: `ftl` is live from the null check and the caller gives this
     // function exclusive access to it.
-    let mut lock = unsafe { BlockFtlLock::acquire(ftl) };
-    let ftl_ref = lock.get();
+    let (guard, ftl_ref) = unsafe { BlockFtlLock::acquire(ftl) }.into_parts();
     if !ftl_ref.block_map.is_empty() {
         if let Some(path) = ftl_ref.checkpoint.take() {
             match checkpoint::save(ftl_ref, &path) {
@@ -58,7 +57,7 @@ pub unsafe fn close(ftl: *mut BlockFtl) -> c_int {
         }
     }
     clear_state(ftl_ref);
-    drop(lock);
+    drop(guard);
 
     if dev.is_null() {
         return 0;

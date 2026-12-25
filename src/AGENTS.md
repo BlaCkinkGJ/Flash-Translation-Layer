@@ -68,10 +68,7 @@ Structure](https://kentcdodds.com/blog/newspaper-code-structure).
   `#[allow]` carries a comment naming why. `cognitive_complexity` holds each
   production function at clippy's default threshold of 25 and is relaxed
   under `cfg(test)` because assertion macros count as branches.
-- Prefer functional Rust where it stays clear: iterator adapters, chained
-  expressions and pure helpers instead of mutable loops and temporary state.
-  Keep mutation local where a state machine or device side effect needs it.
-  New and refactored FTL paths return `anyhow::Result`. Convert errors to
+- New and refactored FTL paths return `anyhow::Result`. Convert errors to
   errno only at the C ABI boundary.
 
 ## Adding a new device backend

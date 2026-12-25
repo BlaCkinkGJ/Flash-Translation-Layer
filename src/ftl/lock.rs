@@ -6,7 +6,7 @@
 //! carried on. Recovering keeps that behaviour instead of turning one panic
 //! into a panic in every later caller.
 
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use crate::pr_warn;
 
@@ -19,21 +19,21 @@ const SPIN_ATTEMPTS: usize = 1024;
 /// This is the crate's lock policy and every FTL lock site goes through it.
 /// A poisoned guard is logged and recovered.
 pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    for _ in 0..SPIN_ATTEMPTS {
-        match mutex.try_lock() {
-            Ok(guard) => return guard,
-            Err(TryLockError::WouldBlock) => core::hint::spin_loop(),
-            Err(TryLockError::Poisoned(poisoned)) => {
-                pr_warn!("an FTL lock was poisoned by a panicking thread");
-                return poisoned.into_inner();
-            }
+    let attempted = (0..SPIN_ATTEMPTS).find_map(|_| match mutex.try_lock() {
+        Ok(guard) => Some(Ok(guard)),
+        Err(TryLockError::WouldBlock) => {
+            core::hint::spin_loop();
+            None
         }
-    }
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            pr_warn!("an FTL lock was poisoned by a panicking thread");
-            poisoned.into_inner()
-        }
-    }
+        Err(TryLockError::Poisoned(poisoned)) => Some(Err(poisoned)),
+    });
+    attempted.map_or_else(
+        || mutex.lock().unwrap_or_else(recover_poisoned),
+        |result| result.unwrap_or_else(recover_poisoned),
+    )
+}
+
+fn recover_poisoned<'a, T>(poisoned: PoisonError<MutexGuard<'a, T>>) -> MutexGuard<'a, T> {
+    pr_warn!("an FTL lock was poisoned by a panicking thread");
+    poisoned.into_inner()
 }

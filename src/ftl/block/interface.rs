@@ -69,8 +69,7 @@ unsafe extern "C" fn block_ftl_read_interface(
         return -(libc::EINVAL as ssize_t);
     }
     // SAFETY: `ftl` came from `block_ftl_of` and the handle owns it while open.
-    let mut lock = unsafe { BlockFtlLock::acquire(ftl) };
-    let ftl = lock.get();
+    let (_guard, ftl) = unsafe { BlockFtlLock::acquire(ftl) }.into_parts();
     if !matches!(ftl.o_flags & libc::O_ACCMODE, libc::O_RDONLY | libc::O_RDWR) {
         pr_err!("cannot read block FTL with flags 0x{:x}", ftl.o_flags);
         return -(libc::EINVAL as ssize_t);
@@ -86,14 +85,12 @@ unsafe extern "C" fn block_ftl_read_interface(
     if let Err(err) = map::checked_range(ftl, offset_usize, count) {
         return -(errno(&err) as ssize_t);
     }
-    let mut empty = [0u8; 0];
-    let data: &mut [u8] = if count == 0 {
-        &mut empty
-    } else {
-        // SAFETY: the caller supplies `count` writable bytes and the range
-        // check above proved the transfer fits logical capacity.
-        unsafe { slice::from_raw_parts_mut(buffer as *mut u8, count) }
-    };
+    if count == 0 {
+        return 0;
+    }
+    // SAFETY: the caller supplies `count` writable bytes and the range check
+    // above proved the transfer fits logical capacity.
+    let data = unsafe { slice::from_raw_parts_mut(buffer as *mut u8, count) };
     match read::read_range(ftl, offset_usize, data) {
         Ok(len) => len as ssize_t,
         Err(err) => -(errno(&err) as ssize_t),
@@ -122,8 +119,7 @@ unsafe extern "C" fn block_ftl_write_interface(
         return -(libc::EINVAL as ssize_t);
     }
     // SAFETY: `ftl` came from `block_ftl_of` and the handle owns it while open.
-    let mut lock = unsafe { BlockFtlLock::acquire(ftl) };
-    let ftl = lock.get();
+    let (_guard, ftl) = unsafe { BlockFtlLock::acquire(ftl) }.into_parts();
     if !matches!(ftl.o_flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR) {
         pr_err!("cannot write block FTL with flags 0x{:x}", ftl.o_flags);
         return -(libc::EINVAL as ssize_t);
@@ -139,12 +135,11 @@ unsafe extern "C" fn block_ftl_write_interface(
     if let Err(err) = map::checked_range(ftl, offset_usize, count) {
         return -(errno(&err) as ssize_t);
     }
-    let data: &[u8] = if count == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller supplies `count` readable bytes.
-        unsafe { slice::from_raw_parts(buffer as *const u8, count) }
-    };
+    if count == 0 {
+        return 0;
+    }
+    // SAFETY: the caller supplies `count` readable bytes.
+    let data = unsafe { slice::from_raw_parts(buffer as *const u8, count) };
     match write::write_range(ftl, offset_usize, data) {
         Ok(len) => len as ssize_t,
         Err(err) => -(errno(&err) as ssize_t),
@@ -172,8 +167,7 @@ unsafe extern "C" fn block_ftl_ioctl_interface(flash: *mut flash_device, request
         Err(err) => return err,
     };
     // SAFETY: `ftl` came from `block_ftl_of` and the handle owns it while open.
-    let mut lock = unsafe { BlockFtlLock::acquire(ftl) };
-    let ftl = lock.get();
+    let (_guard, ftl) = unsafe { BlockFtlLock::acquire(ftl) }.into_parts();
     if request != BLOCK_FTL_IOCTL_TRIM as c_uint {
         pr_err!("invalid block FTL command (command: {})", request);
         return -libc::EINVAL;
@@ -207,7 +201,6 @@ pub unsafe extern "C" fn ffi_block_ftl_module_init(flash: *mut flash_device, fla
     }
     (*flash).f_op = &BLOCK_FOPS;
 
-    let mut ftl = Box::new(BlockFtl::new());
     let mut dev: *mut device = ptr::null_mut();
     let err = crate::device::ffi_device_module_init(flags, &mut dev, 0);
     if err != 0 {
@@ -215,7 +208,10 @@ pub unsafe extern "C" fn ffi_block_ftl_module_init(flash: *mut flash_device, fla
         return err;
     }
 
-    ftl.dev = dev;
+    let ftl = Box::new(BlockFtl {
+        dev,
+        ..BlockFtl::new()
+    });
     (*flash).f_private = Box::into_raw(ftl) as *mut c_void;
     (*flash).f_submodule_exit = Some(ffi_block_ftl_module_exit);
     0

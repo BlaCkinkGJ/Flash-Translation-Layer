@@ -96,11 +96,11 @@ flowchart TD
   `PAGE_FOPS` and splits caller buffers into page requests
   (`src/ftl/page/interface.rs:320`).
 - `ftl::block` holds the second module. `core` derives the space split and
-  owns open/close (`src/ftl/block/core.rs:37`, `:254`, `:271`), `map`
+  owns open/close (`src/ftl/block/core.rs:130`, `:24`, `:41`), `map`
   allocates segments and resolves pages, `read` and `write` process byte
   ranges, `merge` performs synchronous merges and trim, `checkpoint` saves
   and validates the clean-close snapshot, and `interface` installs
-  `BLOCK_FOPS` (`src/ftl/block/interface.rs:188`).
+  `BLOCK_FOPS` (`src/ftl/block/interface.rs:182`).
 - `device` owns the `#[repr(C)]` mirrors, the backend vtable, the request
   allocation pair and the geometry accessors (`src/device/mod.rs:396`,
   `:442`). The backend table is `SUBMODULE_INIT` there too, with the ramdisk
@@ -110,7 +110,7 @@ flowchart TD
   use (`src/ftl/page/map.rs:22`, `src/ftl/page/gc.rs:33`,
   `src/ftl/block/map.rs:12`).
 - `crc32` is used by both checkpoints (`src/ftl/page/page_core.rs:27`,
-  `src/ftl/block/checkpoint.rs:40`).
+  `src/ftl/block/checkpoint.rs:41`).
 - `log` backs the `pr_*!` macros every module calls.
 - `list` and `lru` are exported for C consumers and are not called from any
   FTL path. Nothing under `src/ftl/page/` or `src/ftl/block/` names either
@@ -121,7 +121,7 @@ The call order for a fresh handle is `ffi_module_init`, then
 installs `PAGE_FOPS` into `flash->f_op`, allocates the `PageFtl`, and brings
 up the device module the flag word names (`src/ftl/page/interface.rs:340`).
 The block init does the same with `BLOCK_FOPS` and `BlockFtl`
-(`src/ftl/block/interface.rs:203`). The first `open` reaches the FTL through
+(`src/ftl/block/interface.rs:197`). The first `open` reaches the FTL through
 the installed table.
 
 ## 3. The read path
@@ -392,7 +392,7 @@ original and nothing replaced them (`src/ftl/page/mod.rs:22`).
 ## 8. Block FTL module
 
 `src/ftl/block/` is the second module (`BLOCK_FTL_MODULE = 1`, `src/module.rs:37`).
-The state is in `BlockFtl` (`src/ftl/block/mod.rs:104`):
+The state is in `BlockFtl` (`src/ftl/block/mod.rs:94`):
 
 | Field | Holds |
 | --- | --- |
@@ -406,7 +406,7 @@ The state is in `BlockFtl` (`src/ftl/block/mod.rs:104`):
 One physical block is one device segment. Let `N` be the number of segments not
 marked in `dev.badseg_bitmap`, `P` the pages per segment and `S = P * page_size`.
 `core::derive_geometry` computes `M = max(1, N / 8)` and `L = N - M - 1`
-(`src/ftl/block/core.rs:37`). Logical capacity is `L * S`. Quarantined
+(`src/ftl/block/core.rs:130`). Logical capacity is `L * S`. Quarantined
 segments still count in `N`, stay out of `free_segments`, and can make a later
 merge return `ENOSPC`. `open` rejects zero page count or page size, fewer than
 `M + 2` usable segments, a segment count past the device block field, and
@@ -415,9 +415,9 @@ arithmetic overflow.
 A logical page number decodes as `lbn = lpn / P` and `offset = lpn % P`.
 `map::lookup` checks the LBN's active log slot's `page_map[offset]` first,
 then the data segment's page at `offset`, and returns `None` for an unmapped
-page (`src/ftl/block/map.rs:97`). A `None` read zero fills its chunk. A mapped
+page (`src/ftl/block/map.rs:99`). A `None` read zero fills its chunk. A mapped
 whole-page read goes straight into the caller's buffer. A partial chunk stages
-one page and copies the subrange (`src/ftl/block/read.rs:35`).
+one page and copies the subrange (`src/ftl/block/read.rs:39`).
 
 ```mermaid
 flowchart TD
@@ -442,18 +442,18 @@ flowchart TD
 The write path never rewrites a page in place. A whole-page write passes the
 caller's page straight to the backend. A partial write takes this worker's
 reusable page buffer, reads the current logical page (zeros when unmapped),
-splices the new bytes, and programs the whole page (`src/ftl/block/write.rs:88`).
+splices the new bytes, and programs the whole page (`src/ftl/block/write.rs:104`).
 `ensure_log_slot` reuses the LBN's active slot while it has room, merges the
 LBN when its slot is full, merges the oldest active slot when all `M` slots
 are active, then allocates one segment and activates a slot with the next
-allocation age (`src/ftl/block/write.rs:27`, `src/ftl/block/map.rs:132`).
+allocation age (`src/ftl/block/write.rs:59`, `src/ftl/block/map.rs:182`).
 `append_page` always advances `next_page` after a program attempt. It updates
 `page_map[offset]` only after a successful program, so a failed program keeps
 the previous mapping and a retry uses the next log page (`:49`).
 
 `merge::merge_lbn` reserves one free segment as the target and copies offsets
 `0..P` in increasing order through `map::lookup`, so stale log pages are never
-copied (`src/ftl/block/merge.rs:33`). A read or program failure erases the
+copied (`src/ftl/block/merge.rs:48`). A read or program failure erases the
 partial target and returns its segment to the free list, or quarantines it if
 that erase also fails. The old data and log mappings remain readable until
 every target page is programmed. The merge then switches `block_map`, marks
@@ -462,20 +462,20 @@ data segment and old log segment. Each successful erase returns the segment to
 `free_segments`. A failed erase quarantines the segment and the merge returns
 that error after the mapping switch. `trim_all` merges every log slot active
 at entry in oldest-first order, continues past a failure, and returns the
-first error (`src/ftl/block/merge.rs:141`).
+first error (`src/ftl/block/merge.rs:19`).
 
 The block module has no background thread. Every read, write and trim holds
 `BlockFtlLock` for the whole call, and the lock goes through the same
 `crate::ftl::lock::lock_recover` spin and poison policy as `PageFtlLock`. `open`
 builds the empty geometry before publishing state. `close` saves the checkpoint
 under the lock, clears the owned buffers and closes the device
-(`src/ftl/block/core.rs:254`, `:271`).
+(`src/ftl/block/core.rs:41`, `:180`).
 
 The checkpoint is the clean-close snapshot at `<name>.bftl.ckpt`. `close`
 writes a header with magic, version, segment count, pages per segment, page
 size, `L`, `M` and CRC32, followed by the quarantine bitmap, `block_map[L]` and
 every log slot's `pbn`, owner, age, `next_page` and `page_map[P]`
-(`src/ftl/block/checkpoint.rs:116`). The file is written to a sibling, synced
+(`src/ftl/block/checkpoint.rs:143`). The file is written to a sibling, synced
 and renamed. `open` checks the file against the device geometry, reads only a
 body sized from the device, verifies CRC32, then rejects out-of-range or
 duplicate PBNs, bad or quarantined segments, invalid log owners or cursors,
@@ -483,12 +483,12 @@ duplicate log owners, page entries at or past `next_page`, and shared log
 pages. A rejected or unreadable file leaves the empty mapping in place and
 never fails `open`. A name that is `NULL`, empty or invalid UTF-8 disables the
 checkpoint, and checkpoint I/O failures log warnings without failing open or
-close (`src/ftl/block/checkpoint.rs:28`, `:184`). This file is not a WAL and
+close (`src/ftl/block/checkpoint.rs:32`, `:215`). This file is not a WAL and
 does not recover an unclean shutdown. Durable journaling for both modules is
 required follow-up work in issue #177.
 
 `BLOCK_FOPS` installs the five flash hooks
-(`src/ftl/block/interface.rs:188`). `BLOCK_FTL_IOCTL_TRIM` runs `trim_all`.
+(`src/ftl/block/interface.rs:182`). `BLOCK_FTL_IOCTL_TRIM` runs `trim_all`.
 Reads and writes split byte ranges at page boundaries under one lock, reject a
 negative or out-of-capacity offset with `EINVAL`, and map request allocation
 to `ENOMEM`, no free merge target to `ENOSPC`, and backend failures to the

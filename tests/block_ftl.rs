@@ -9,13 +9,20 @@ use ftl_rust::ftl::page::interface;
 use ftl_rust::module::{self, BLOCK_FTL_MODULE};
 use libc::off_t;
 
-fn xorshift64(state: &mut u64) -> u64 {
-    let mut value = *state;
-    value ^= value << 13;
-    value ^= value >> 7;
-    value ^= value << 17;
-    *state = value;
-    value
+fn xorshift64(value: u64) -> u64 {
+    let value = value ^ (value << 13);
+    let value = value ^ (value >> 7);
+    value ^ (value << 17)
+}
+
+fn random_bytes(seed: u64, len: usize) -> (u64, Vec<u8>) {
+    let states: Vec<u64> = std::iter::successors(Some(seed), |&state| Some(xorshift64(state)))
+        .skip(1)
+        .take(len)
+        .collect();
+    let next = states.last().copied().unwrap_or(seed);
+    let bytes = states.iter().map(|&state| (state & 0xff) as u8).collect();
+    (next, bytes)
 }
 
 #[test]
@@ -42,20 +49,31 @@ fn block_ftl_sequential_and_random_match_reference_over_module_dispatch() {
     let mut model: Vec<u8> = (0..window)
         .map(|index| ((index.wrapping_mul(31) + 7) % 251) as u8)
         .collect();
-    let mut sequential = model.clone();
+    let sequential = model.clone();
     assert_eq!(
         unsafe {
-            interface::ffi_flash_write(flash, sequential.as_mut_ptr().cast(), sequential.len(), 0)
+            interface::ffi_flash_write(
+                flash,
+                sequential.as_ptr().cast_mut().cast(),
+                sequential.len(),
+                0,
+            )
         },
         window as libc::ssize_t
     );
 
     // A full-page overwrite fills the first log block and forces one merge.
-    let mut overwrite = vec![0x5au8; page_size];
-    overwrite[0] = 0xa5;
+    let overwrite: Vec<u8> = std::iter::once(0xa5)
+        .chain(std::iter::repeat_n(0x5a, page_size - 1))
+        .collect();
     assert_eq!(
         unsafe {
-            interface::ffi_flash_write(flash, overwrite.as_mut_ptr().cast(), overwrite.len(), 0)
+            interface::ffi_flash_write(
+                flash,
+                overwrite.as_ptr().cast_mut().cast(),
+                overwrite.len(),
+                0,
+            )
         },
         page_size as libc::ssize_t
     );
@@ -64,19 +82,17 @@ fn block_ftl_sequential_and_random_match_reference_over_module_dispatch() {
     // Random partial writes hit both page-aligned and mid-page boundaries.
     let chunk = page_size / 2;
     let offset_count = (window - chunk) / chunk + 1;
-    let mut rng = 0x5f37_5678_9abc_def1u64;
-    let mut random = vec![0u8; chunk];
-    for _ in 0..300 {
-        let index = (xorshift64(&mut rng) as usize) % offset_count;
+    let rng = 0x5f37_5678_9abc_def1u64;
+    let _rng = (0..300).fold(rng, |rng, _| {
+        let state = xorshift64(rng);
+        let index = (state as usize) % offset_count;
         let offset = index * chunk;
-        for byte in &mut random {
-            *byte = (xorshift64(&mut rng) & 0xff) as u8;
-        }
+        let (next, random) = random_bytes(state, chunk);
         assert_eq!(
             unsafe {
                 interface::ffi_flash_write(
                     flash,
-                    random.as_mut_ptr().cast(),
+                    random.as_ptr().cast_mut().cast(),
                     random.len(),
                     offset as off_t,
                 )
@@ -84,7 +100,8 @@ fn block_ftl_sequential_and_random_match_reference_over_module_dispatch() {
             chunk as libc::ssize_t
         );
         model[offset..offset + chunk].copy_from_slice(&random);
-    }
+        next
+    });
 
     let mut readback = vec![0u8; window];
     assert_eq!(

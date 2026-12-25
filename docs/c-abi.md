@@ -171,7 +171,7 @@ halves are declared next to each other.
   `ffi_block_ftl_module_init` / `ffi_block_ftl_module_exit` and
   `BLOCK_FTL_IOCTL_TRIM` (`include/block.h:19,33-34`). `BlockFtl` is a plain
   Rust type with no `repr(C)`: a consumer reaches it only through `f_private`
-  and the `BLOCK_FOPS` hooks (`src/ftl/block/interface.rs:188`).
+  and the `BLOCK_FOPS` hooks (`src/ftl/block/interface.rs:182`).
 - A device request is allocated by `ffi_device_alloc_request` and released by
   `ffi_device_free_request` (`include/device.h:335-336`,
   `src/device/mod.rs:663,697`). The read and write paths free the caller's
@@ -190,7 +190,7 @@ The device module pair `ffi_device_module_init` / `ffi_device_module_exit`
 (`include/device.h:338-340`, `src/device/mod.rs:835,848`) is internal to that
 contract. Each FTL module calls it inside its module init and tears it down
 through the flash handle (`src/ftl/page/interface.rs:352,401`,
-`src/ftl/block/interface.rs:203,229`), so a consumer that uses the module pair
+`src/ftl/block/interface.rs:197,225`), so a consumer that uses the module pair
 never touches it.
 
 ## The call boundary

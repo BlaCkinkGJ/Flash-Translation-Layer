@@ -62,10 +62,9 @@ fn open_derives_the_space_split_and_closes_cleanly() {
         .iter()
         .all(|entry| *entry == PADDR_EMPTY));
     assert!(fixture.ftl.log_of.iter().all(|entry| *entry == PADDR_EMPTY));
-    for slot in &fixture.ftl.log_blocks {
-        assert_eq!(slot.page_map.len(), 2);
-        assert!(slot.page_map.iter().all(|entry| *entry == PADDR_EMPTY));
-    }
+    assert!(fixture.ftl.log_blocks.iter().all(|slot| {
+        slot.page_map.len() == 2 && slot.page_map.iter().all(|entry| *entry == PADDR_EMPTY)
+    }));
 
     assert_eq!(fixture.close(), 0);
     assert!(fixture.ftl.block_map.is_empty());

@@ -219,10 +219,9 @@ impl<'a> BlockFtlLock<'a> {
         }
     }
 
-    /// The FTL behind the lock.
-    #[must_use]
-    pub fn get(&mut self) -> &mut BlockFtl {
-        self.ftl
+    /// Split the guard into its mutex guard and exclusive FTL borrow.
+    pub fn into_parts(self) -> (MutexGuard<'a, ()>, &'a mut BlockFtl) {
+        (self._guard, self.ftl)
     }
 }
 
@@ -247,14 +246,25 @@ fn allocation_error() -> anyhow::Error {
     os_error(libc::ENOMEM)
 }
 
-/// Collect an exact-size iterator into a pre-reserved vector.
-pub(crate) fn try_collect<T>(len: usize, iter: impl IntoIterator<Item = T>) -> Result<Vec<T>> {
+fn reserved_vec<T>(len: usize) -> Result<Vec<T>> {
     let mut values = Vec::new();
     values
         .try_reserve_exact(len)
         .map_err(|_| allocation_error())?;
-    values.extend(iter);
     Ok(values)
+}
+
+fn reserved_deque<T>(len: usize) -> Result<VecDeque<T>> {
+    let mut values = VecDeque::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| allocation_error())?;
+    Ok(values)
+}
+
+/// Collect an exact-size iterator into a pre-reserved vector.
+pub(crate) fn try_collect<T>(len: usize, iter: impl IntoIterator<Item = T>) -> Result<Vec<T>> {
+    try_collect_results(len, iter.into_iter().map(Ok))
 }
 
 /// Collect fallible items into a pre-reserved vector.
@@ -262,14 +272,11 @@ pub(crate) fn try_collect_results<T>(
     len: usize,
     iter: impl IntoIterator<Item = Result<T>>,
 ) -> Result<Vec<T>> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(len)
-        .map_err(|_| allocation_error())?;
-    iter.into_iter().try_fold(values, |mut values, value| {
-        values.push(value?);
-        Ok(values)
-    })
+    iter.into_iter()
+        .try_fold(reserved_vec(len)?, |mut values, value| {
+            values.push(value?);
+            Ok(values)
+        })
 }
 
 /// Collect an exact-size iterator into a pre-reserved deque.
@@ -277,14 +284,11 @@ pub(crate) fn try_collect_deque<T>(
     len: usize,
     iter: impl IntoIterator<Item = T>,
 ) -> Result<VecDeque<T>> {
-    let mut values = VecDeque::new();
-    values
-        .try_reserve_exact(len)
-        .map_err(|_| allocation_error())?;
-    iter.into_iter().try_fold(values, |mut values, value| {
-        values.push_back(value);
-        Ok(values)
-    })
+    iter.into_iter()
+        .try_fold(reserved_deque(len)?, |mut values, value| {
+            values.push_back(value);
+            Ok(values)
+        })
 }
 
 /// Clone `value` into a pre-reserved vector of `len` entries.

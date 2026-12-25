@@ -240,10 +240,10 @@ impl BlockFixture {
             fail_erase_in: None,
         }));
         let mut badseg = vec![0u64; config.nr_segments.div_ceil(bits::BITS_PER_UINT64)];
-        for &segment in &config.bad_segments {
+        config.bad_segments.iter().for_each(|&segment| {
             assert!((segment as usize) < config.nr_segments);
             bits::set_bit(&mut badseg, segment as u64);
-        }
+        });
         let backend = TestBackend {
             state: Arc::clone(&state),
             badseg: badseg.into_boxed_slice(),

@@ -17,6 +17,16 @@ use crate::{pr_debug, pr_err};
 /// Returns the first device or capacity error from a merge, including `ENOSPC`
 /// when quarantined segments leave no free target.
 pub fn trim_all(ftl: &mut BlockFtl) -> Result<()> {
+    oldest_first_active_owners(ftl)
+        .into_iter()
+        .fold(None, |first_error, owner| {
+            let error = merge_lbn(ftl, owner).err();
+            first_error.or(error)
+        })
+        .map_or(Ok(()), Err)
+}
+
+fn oldest_first_active_owners(ftl: &BlockFtl) -> Vec<usize> {
     let mut active: Vec<(u64, usize, usize)> = ftl
         .log_blocks
         .iter()
@@ -25,14 +35,7 @@ pub fn trim_all(ftl: &mut BlockFtl) -> Result<()> {
         .map(|(index, slot)| (slot.age, index, slot.owner as usize))
         .collect();
     active.sort_unstable_by_key(|(age, index, _)| (*age, *index));
-
-    active
-        .into_iter()
-        .fold(None, |first_error, (_, _, owner)| {
-            let error = merge_lbn(ftl, owner).err();
-            first_error.or(error)
-        })
-        .map_or(Ok(()), Err)
+    active.into_iter().map(|(_, _, owner)| owner).collect()
 }
 
 /// Merge `lbn`'s active log block and old data block into a fresh data block.
@@ -60,9 +63,10 @@ pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> Result<()> {
     debug_assert_ne!(old_data, target);
     debug_assert_ne!(old_log, target);
 
-    let mut page = vec![0u8; page_size];
     (0..pages)
-        .try_for_each(|offset| copy_merge_page(ftl, lbn, target, offset, &mut page))
+        .try_fold(vec![0u8; page_size], |page, offset| {
+            copy_merge_page(ftl, lbn, target, offset, page)
+        })
         .inspect_err(|_| rollback_target(ftl, target))?;
 
     ftl.block_map[lbn] = target;
@@ -119,11 +123,11 @@ fn copy_merge_page(
     lbn: usize,
     target: u32,
     offset: usize,
-    page: &mut [u8],
-) -> Result<()> {
+    mut page: Vec<u8>,
+) -> Result<Vec<u8>> {
     match map::lookup(ftl, lbn, offset) {
         Some((segment, source_page)) => {
-            device_io::read_page(ftl, segment, source_page, page).inspect_err(|err| {
+            device_io::read_page(ftl, segment, source_page, &mut page).inspect_err(|err| {
                 pr_err!(
                     "merge read failed (lbn: {}, offset: {}, segment: {}, page: {}): {:#}",
                     lbn,
@@ -137,7 +141,7 @@ fn copy_merge_page(
         None => page.fill(0),
     }
 
-    device_io::write_page(ftl, target, offset as u32, page).inspect_err(|err| {
+    device_io::write_page(ftl, target, offset as u32, &page).inspect_err(|err| {
         pr_err!(
             "merge program failed (lbn: {}, target: {}, page: {}): {:#}",
             lbn,
@@ -145,7 +149,8 @@ fn copy_merge_page(
             offset,
             err
         );
-    })
+    })?;
+    Ok(page)
 }
 
 /// Release an erased old segment or quarantine it and return the failure.

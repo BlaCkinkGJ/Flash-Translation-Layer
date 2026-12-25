@@ -57,6 +57,12 @@ fn checkpoint_crc(before_crc: &[u8], body: &[u8]) -> u32 {
     }
 }
 
+fn slot_bytes(pages_per_segment: usize) -> Option<usize> {
+    pages_per_segment
+        .checked_mul(size_of::<u32>())
+        .and_then(|bytes| bytes.checked_add(SLOT_FIXED_BYTES))
+}
+
 fn expected_body_bytes(
     nr_segments: usize,
     logical_blocks: usize,
@@ -65,9 +71,7 @@ fn expected_body_bytes(
 ) -> Option<usize> {
     let quarantine_bytes = nr_segments.div_ceil(64).checked_mul(size_of::<u64>())?;
     let block_map_bytes = logical_blocks.checked_mul(size_of::<u32>())?;
-    let page_map_bytes = pages_per_segment.checked_mul(size_of::<u32>())?;
-    let slot_bytes = page_map_bytes.checked_add(SLOT_FIXED_BYTES)?;
-    let log_bytes = log_slots.checked_mul(slot_bytes)?;
+    let log_bytes = log_slots.checked_mul(slot_bytes(pages_per_segment)?)?;
     quarantine_bytes
         .checked_add(block_map_bytes)?
         .checked_add(log_bytes)
@@ -78,36 +82,61 @@ fn rejected(path: &str, reason: impl std::fmt::Display) -> Result<bool> {
     Ok(false)
 }
 
-struct BodyReader<'a> {
-    rest: &'a [u8],
+fn split_prefix<'a>(
+    bytes: &'a [u8],
+    len: usize,
+    what: &'static str,
+) -> Result<(&'a [u8], &'a [u8])> {
+    let Some(prefix) = bytes.get(..len) else {
+        bail!("truncated {what}");
+    };
+    Ok((prefix, &bytes[len..]))
 }
 
-impl<'a> BodyReader<'a> {
-    fn new(rest: &'a [u8]) -> Self {
-        Self { rest }
-    }
+fn read_u32(bytes: &[u8]) -> Result<u32> {
+    let bytes: [u8; 4] = bytes.try_into().map_err(|_| anyhow!("invalid u32 field"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
 
-    fn take<const N: usize>(&mut self, what: &'static str) -> Result<[u8; N]> {
-        let Some(head) = self.rest.get(..N) else {
-            bail!("truncated {what}");
-        };
-        let bytes = head.try_into().map_err(|_| anyhow!("truncated {what}"))?;
-        self.rest = &self.rest[N..];
-        Ok(bytes)
-    }
+fn read_u64(bytes: &[u8]) -> Result<u64> {
+    let bytes: [u8; 8] = bytes.try_into().map_err(|_| anyhow!("invalid u64 field"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
 
-    fn u32(&mut self, what: &'static str) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take::<4>(what)?))
-    }
-
-    fn u64(&mut self, what: &'static str) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take::<8>(what)?))
-    }
-
-    fn finish(self) -> Result<()> {
-        ensure!(self.rest.is_empty(), "trailing bytes");
-        Ok(())
-    }
+fn encode_header(
+    nr_segments: usize,
+    pages_per_segment: usize,
+    page_size: usize,
+    logical_blocks: usize,
+    log_slots: usize,
+    body: &[u8],
+) -> Result<[u8; CHECKPOINT_HEADER_BYTES]> {
+    let magic = CHECKPOINT_MAGIC.to_le_bytes();
+    let version = CHECKPOINT_VERSION.to_le_bytes();
+    let nr_segments = (nr_segments as u64).to_le_bytes();
+    let pages_per_segment = (pages_per_segment as u64).to_le_bytes();
+    let page_size = (page_size as u64).to_le_bytes();
+    let logical_blocks = (logical_blocks as u64).to_le_bytes();
+    let log_slots = (log_slots as u64).to_le_bytes();
+    let parts: [&[u8]; 7] = [
+        &magic,
+        &version,
+        &nr_segments,
+        &pages_per_segment,
+        &page_size,
+        &logical_blocks,
+        &log_slots,
+    ];
+    let prefix = try_collect(
+        CHECKPOINT_CRC_OFFSET,
+        parts.into_iter().flat_map(|part| part.iter().copied()),
+    )?;
+    let crc = checkpoint_crc(&prefix, body);
+    let header = try_collect(
+        CHECKPOINT_HEADER_BYTES,
+        prefix.into_iter().chain(crc.to_le_bytes()),
+    )?;
+    header.try_into().map_err(|_| os_error(libc::EINVAL))
 }
 
 /// Save the clean-close checkpoint to `path`.
@@ -117,12 +146,12 @@ pub(crate) fn save(ftl: &BlockFtl, path: &str) -> Result<()> {
     let log_slots = ftl.log_slots;
     let pages_per_segment = ftl.pages_per_segment();
     let page_size = ftl.page_size();
-    if ftl.block_map.len() != logical_blocks
-        || ftl.log_blocks.len() != log_slots
-        || ftl.quarantine.len() < nr_segments.div_ceil(64)
-    {
-        bail!(os_error(libc::EINVAL));
-    }
+    ensure!(
+        ftl.block_map.len() == logical_blocks
+            && ftl.log_blocks.len() == log_slots
+            && ftl.quarantine.len() >= nr_segments.div_ceil(64),
+        os_error(libc::EINVAL)
+    );
     ensure!(
         ftl.log_blocks
             .iter()
@@ -149,30 +178,33 @@ pub(crate) fn save(ftl: &BlockFtl, path: &str) -> Result<()> {
             .chain(log_bytes),
     )?;
     debug_assert_eq!(body.len(), body_len);
-
-    let mut header = [0u8; CHECKPOINT_HEADER_BYTES];
-    header[0..4].copy_from_slice(&CHECKPOINT_MAGIC.to_le_bytes());
-    header[4..8].copy_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
-    header[8..16].copy_from_slice(&(nr_segments as u64).to_le_bytes());
-    header[16..24].copy_from_slice(&(pages_per_segment as u64).to_le_bytes());
-    header[24..32].copy_from_slice(&(page_size as u64).to_le_bytes());
-    header[32..40].copy_from_slice(&(logical_blocks as u64).to_le_bytes());
-    header[40..48].copy_from_slice(&(log_slots as u64).to_le_bytes());
-    let crc = checkpoint_crc(&header[..CHECKPOINT_CRC_OFFSET], &body);
-    header[CHECKPOINT_CRC_OFFSET..CHECKPOINT_HEADER_BYTES].copy_from_slice(&crc.to_le_bytes());
+    let header = encode_header(
+        nr_segments,
+        pages_per_segment,
+        page_size,
+        logical_blocks,
+        log_slots,
+        &body,
+    )?;
 
     let temporary = format!("{path}.tmp");
-    (|| -> Result<()> {
-        let mut file = File::create(&temporary)?;
-        file.write_all(&header)?;
-        file.write_all(&body)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)?;
-        Ok(())
-    })()
-    .inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
+    write_checkpoint_file(&temporary, &header, &body)
+        .and_then(|()| std::fs::rename(&temporary, path).map_err(anyhow::Error::from))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
+}
+
+fn write_checkpoint_file(
+    path: &str,
+    header: &[u8; CHECKPOINT_HEADER_BYTES],
+    body: &[u8],
+) -> Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(header)?;
+    file.write_all(body)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Load the checkpoint at `path` into `ftl`.
@@ -186,16 +218,13 @@ pub(crate) fn load(ftl: &mut BlockFtl, path: &str) -> Result<bool> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     };
-
-    let mut header = [0u8; CHECKPOINT_HEADER_BYTES];
-    match file.read_exact(&mut header) {
-        Ok(()) => {}
+    let header = match read_header(&mut file) {
+        Ok(header) => header,
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
             return rejected(path, "shorter than its header");
         }
         Err(err) => return Err(err.into()),
-    }
-
+    };
     let (stored_crc, body_len) = match parse_header(ftl, &header) {
         Ok(header) => header,
         Err(err) => return rejected(path, format!("{err:#}")),
@@ -209,11 +238,11 @@ pub(crate) fn load(ftl: &mut BlockFtl, path: &str) -> Result<bool> {
     if file.metadata()?.len() != expected_file_len {
         return rejected(path, "wrong file size");
     }
-
-    let mut body = try_vec(body_len, 0u8)?;
-    if let Err(err) = file.read_exact(&mut body) {
-        return rejected(path, format!("unreadable body: {err}"));
-    }
+    let body = match read_body(&mut file, body_len) {
+        Ok(body) => body,
+        Err(err) if optional_errno(&err) == Some(libc::ENOMEM) => return Err(err),
+        Err(err) => return rejected(path, format!("unreadable body: {err}")),
+    };
 
     match decode_body(ftl, &header, &body, stored_crc) {
         Ok(loaded) => {
@@ -224,6 +253,17 @@ pub(crate) fn load(ftl: &mut BlockFtl, path: &str) -> Result<bool> {
         Err(err) if optional_errno(&err) == Some(libc::ENOMEM) => Err(err),
         Err(err) => rejected(path, format!("{err:#}")),
     }
+}
+
+fn read_header(file: &mut File) -> io::Result<[u8; CHECKPOINT_HEADER_BYTES]> {
+    let mut header = [0u8; CHECKPOINT_HEADER_BYTES];
+    file.read_exact(&mut header).map(|()| header)
+}
+
+fn read_body(file: &mut File, body_len: usize) -> Result<Vec<u8>> {
+    let mut body = try_vec(body_len, 0u8)?;
+    file.read_exact(&mut body)?;
+    Ok(body)
 }
 
 struct LoadedCheckpoint {
@@ -237,16 +277,24 @@ struct LoadedCheckpoint {
 }
 
 fn parse_header(ftl: &BlockFtl, header: &[u8; CHECKPOINT_HEADER_BYTES]) -> Result<(u32, usize)> {
-    let mut reader = BodyReader::new(header);
-    let magic = reader.u32("checkpoint header")?;
-    let version = reader.u32("checkpoint header")?;
-    let file_nr_segments = reader.u64("checkpoint header")?;
-    let file_pages_per_segment = reader.u64("checkpoint header")?;
-    let file_page_size = reader.u64("checkpoint header")?;
-    let file_logical_blocks = reader.u64("checkpoint header")?;
-    let file_log_slots = reader.u64("checkpoint header")?;
-    let stored_crc = reader.u32("checkpoint header")?;
-    reader.finish()?;
+    let (magic_bytes, rest) = split_prefix(header, 4, "checkpoint header")?;
+    let (version_bytes, rest) = split_prefix(rest, 4, "checkpoint header")?;
+    let (file_nr_segments_bytes, rest) = split_prefix(rest, 8, "checkpoint header")?;
+    let (file_pages_per_segment_bytes, rest) = split_prefix(rest, 8, "checkpoint header")?;
+    let (file_page_size_bytes, rest) = split_prefix(rest, 8, "checkpoint header")?;
+    let (file_logical_blocks_bytes, rest) = split_prefix(rest, 8, "checkpoint header")?;
+    let (file_log_slots_bytes, rest) = split_prefix(rest, 8, "checkpoint header")?;
+    let (stored_crc_bytes, rest) = split_prefix(rest, 4, "checkpoint header")?;
+    ensure!(rest.is_empty(), "trailing checkpoint header bytes");
+
+    let magic = read_u32(magic_bytes)?;
+    let version = read_u32(version_bytes)?;
+    let file_nr_segments = read_u64(file_nr_segments_bytes)?;
+    let file_pages_per_segment = read_u64(file_pages_per_segment_bytes)?;
+    let file_page_size = read_u64(file_page_size_bytes)?;
+    let file_logical_blocks = read_u64(file_logical_blocks_bytes)?;
+    let file_log_slots = read_u64(file_log_slots_bytes)?;
+    let stored_crc = read_u32(stored_crc_bytes)?;
 
     ensure!(magic == CHECKPOINT_MAGIC, "foreign magic");
     ensure!(version == CHECKPOINT_VERSION, "unsupported version");
@@ -268,6 +316,48 @@ fn parse_header(ftl: &BlockFtl, header: &[u8; CHECKPOINT_HEADER_BYTES]) -> Resul
     Ok((stored_crc, body_len))
 }
 
+fn parse_log_slot(chunk: &[u8], pages_per_segment: usize) -> Result<LogSlot> {
+    let (pbn_bytes, rest) = split_prefix(chunk, 4, "log slot")?;
+    let (owner_bytes, rest) = split_prefix(rest, 4, "log slot")?;
+    let (age_bytes, rest) = split_prefix(rest, 8, "log slot")?;
+    let (next_page_bytes, rest) = split_prefix(rest, 4, "log slot")?;
+    let page_map_len = pages_per_segment
+        .checked_mul(size_of::<u32>())
+        .ok_or_else(|| anyhow!("log page map size overflows"))?;
+    let (page_map_bytes, rest) = split_prefix(rest, page_map_len, "log page map")?;
+    ensure!(rest.is_empty(), "trailing log slot bytes");
+
+    let pbn = read_u32(pbn_bytes)?;
+    let owner = read_u32(owner_bytes)?;
+    let age = read_u64(age_bytes)?;
+    let next_page = read_u32(next_page_bytes)?;
+    ensure!(
+        (next_page as usize) <= pages_per_segment,
+        "log slot next page is outside the segment"
+    );
+    let (page_map_chunks, remainder) = page_map_bytes.as_chunks::<4>();
+    debug_assert!(remainder.is_empty());
+    let page_map = try_collect_results(
+        pages_per_segment,
+        page_map_chunks
+            .iter()
+            .map(|chunk| Ok(u32::from_le_bytes(*chunk))),
+    )?;
+    let active = owner != PADDR_EMPTY;
+    validate_page_map(active, next_page, &page_map)?;
+    ensure!(
+        active || (pbn == PADDR_EMPTY && next_page == 0),
+        "inactive log slot has active state"
+    );
+    Ok(LogSlot {
+        pbn,
+        owner,
+        age,
+        next_page,
+        page_map,
+    })
+}
+
 fn decode_body(
     ftl: &BlockFtl,
     header: &[u8; CHECKPOINT_HEADER_BYTES],
@@ -278,11 +368,20 @@ fn decode_body(
         checkpoint_crc(&header[..CHECKPOINT_CRC_OFFSET], body) == stored_crc,
         "checksum mismatch"
     );
-    let mut reader = BodyReader::new(body);
     let nr_segments = ftl.segments.len();
     let qwords = nr_segments.div_ceil(64);
-    let quarantine =
-        try_collect_results(qwords, (0..qwords).map(|_| reader.u64("quarantine bitmap")))?;
+    let quarantine_len = qwords
+        .checked_mul(size_of::<u64>())
+        .ok_or_else(|| anyhow!("quarantine bitmap size overflows"))?;
+    let (quarantine_bytes, rest) = split_prefix(body, quarantine_len, "quarantine bitmap")?;
+    let (quarantine_chunks, remainder) = quarantine_bytes.as_chunks::<8>();
+    debug_assert!(remainder.is_empty());
+    let quarantine = try_collect_results(
+        qwords,
+        quarantine_chunks
+            .iter()
+            .map(|chunk| Ok(u64::from_le_bytes(*chunk))),
+    )?;
     ensure!(
         (nr_segments..qwords * 64).all(|segment| !bits::get_bit(&quarantine, segment as u64)),
         "quarantine bit outside the device"
@@ -291,6 +390,32 @@ fn decode_body(
     let logical_blocks = ftl.logical_blocks;
     let log_slots = ftl.log_slots;
     let pages_per_segment = ftl.pages_per_segment();
+    let block_map_len = logical_blocks
+        .checked_mul(size_of::<u32>())
+        .ok_or_else(|| anyhow!("block map size overflows"))?;
+    let (block_map_bytes, rest) = split_prefix(rest, block_map_len, "block map")?;
+    let (block_map_chunks, remainder) = block_map_bytes.as_chunks::<4>();
+    debug_assert!(remainder.is_empty());
+    let block_map = try_collect_results(
+        logical_blocks,
+        block_map_chunks
+            .iter()
+            .map(|chunk| Ok(u32::from_le_bytes(*chunk))),
+    )?;
+    let slot_size =
+        slot_bytes(pages_per_segment).ok_or_else(|| anyhow!("log slot size overflows"))?;
+    let log_bytes_len = log_slots
+        .checked_mul(slot_size)
+        .ok_or_else(|| anyhow!("log slots size overflows"))?;
+    let (log_bytes, rest) = split_prefix(rest, log_bytes_len, "log slots")?;
+    let log_blocks = try_collect_results(
+        log_slots,
+        log_bytes
+            .chunks_exact(slot_size)
+            .map(|chunk| parse_log_slot(chunk, pages_per_segment)),
+    )?;
+    ensure!(rest.is_empty(), "trailing bytes");
+
     let mut segments = try_collect(
         nr_segments,
         (0..nr_segments).map(|segment| {
@@ -303,74 +428,41 @@ fn decode_body(
             }
         }),
     )?;
-
-    let block_map = try_collect_results(
-        logical_blocks,
-        (0..logical_blocks).map(|_| reader.u32("block map")),
-    )?;
     block_map
         .iter()
         .try_for_each(|&entry| mark_data_segment(&mut segments, entry))?;
 
     let mut log_of = try_vec(logical_blocks, PADDR_EMPTY)?;
-    let mut any_active = false;
-    let mut max_age = 0u64;
-    let log_blocks = try_collect_results(
-        log_slots,
-        (0..log_slots).map(|slot_index| {
-            let pbn = reader.u32("log slot")?;
-            let owner = reader.u32("log slot")?;
-            let age = reader.u64("log slot")?;
-            let next_page = reader.u32("log slot")?;
-            ensure!(
-                (next_page as usize) <= pages_per_segment,
-                "log slot next page is outside the segment"
-            );
-            let active = owner != PADDR_EMPTY;
-            let page_map = read_page_map(&mut reader, pages_per_segment)?;
-            validate_page_map(active, next_page, &page_map)?;
-            if active {
-                ensure!(
-                    (owner as usize) < logical_blocks,
-                    "log owner outside logical capacity"
-                );
-                ensure!(
-                    pbn != PADDR_EMPTY,
-                    "active log slot has no physical segment"
-                );
-                let Some(kind) = segments.get_mut(pbn as usize) else {
-                    bail!("log segment outside the device");
-                };
-                ensure!(
-                    *kind == SegmentKind::Free,
-                    "log segment is bad, quarantined, or reused"
-                );
-                ensure!(
-                    log_of[owner as usize] == PADDR_EMPTY,
-                    "two log slots share one owner"
-                );
-                *kind = SegmentKind::Log;
-                log_of[owner as usize] = slot_index as u32;
-                any_active = true;
-                max_age = max_age.max(age);
-            } else {
-                ensure!(
-                    pbn == PADDR_EMPTY
-                        && next_page == 0
-                        && page_map.iter().all(|&entry| entry == PADDR_EMPTY),
-                    "inactive log slot has active state"
-                );
+    log_blocks
+        .iter()
+        .enumerate()
+        .try_for_each(|(slot_index, slot)| {
+            if slot.owner == PADDR_EMPTY {
+                return Ok(());
             }
-            Ok(LogSlot {
-                pbn,
-                owner,
-                age,
-                next_page,
-                page_map,
-            })
-        }),
-    )?;
-    reader.finish()?;
+            ensure!(
+                (slot.owner as usize) < logical_blocks,
+                "log owner outside logical capacity"
+            );
+            ensure!(
+                slot.pbn != PADDR_EMPTY,
+                "active log slot has no physical segment"
+            );
+            let Some(kind) = segments.get_mut(slot.pbn as usize) else {
+                bail!("log segment outside the device");
+            };
+            ensure!(
+                *kind == SegmentKind::Free,
+                "log segment is bad, quarantined, or reused"
+            );
+            ensure!(
+                log_of[slot.owner as usize] == PADDR_EMPTY,
+                "two log slots share one owner"
+            );
+            *kind = SegmentKind::Log;
+            log_of[slot.owner as usize] = slot_index as u32;
+            Ok(())
+        })?;
 
     let free_segments = try_collect_deque(
         nr_segments,
@@ -379,11 +471,12 @@ fn decode_body(
             .enumerate()
             .filter_map(|(segment, kind)| (*kind == SegmentKind::Free).then_some(segment as u32)),
     )?;
-    let next_age = if any_active {
-        max_age.saturating_add(1)
-    } else {
-        0
-    };
+    let next_age = log_blocks
+        .iter()
+        .filter(|slot| slot.owner != PADDR_EMPTY)
+        .map(|slot| slot.age)
+        .max()
+        .map_or(0, |max_age| max_age.saturating_add(1));
     Ok(LoadedCheckpoint {
         block_map,
         log_of,
@@ -410,13 +503,6 @@ fn mark_data_segment(segments: &mut [SegmentKind], entry: u32) -> Result<()> {
     Ok(())
 }
 
-fn read_page_map(reader: &mut BodyReader<'_>, pages_per_segment: usize) -> Result<Vec<u32>> {
-    try_collect_results(
-        pages_per_segment,
-        (0..pages_per_segment).map(|_| reader.u32("log page map")),
-    )
-}
-
 fn validate_page_map(active: bool, next_page: u32, page_map: &[u32]) -> Result<()> {
     if !active {
         ensure!(
@@ -425,18 +511,21 @@ fn validate_page_map(active: bool, next_page: u32, page_map: &[u32]) -> Result<(
         );
         return Ok(());
     }
-    page_map
+    let entries: Vec<u32> = page_map
         .iter()
-        .filter(|&&entry| entry != PADDR_EMPTY)
-        .try_fold(HashSet::new(), |mut seen, &entry| -> Result<HashSet<u32>> {
-            ensure!(entry < next_page, "log page entry is at or past next_page");
-            ensure!(
-                seen.insert(entry),
-                "two log page offsets share one physical page"
-            );
-            Ok(seen)
-        })
-        .map(|_| ())
+        .copied()
+        .filter(|&entry| entry != PADDR_EMPTY)
+        .collect();
+    ensure!(
+        entries.iter().all(|&entry| entry < next_page),
+        "log page entry is at or past next_page"
+    );
+    let unique: HashSet<u32> = entries.iter().copied().collect();
+    ensure!(
+        unique.len() == entries.len(),
+        "two log page offsets share one physical page"
+    );
+    Ok(())
 }
 
 fn apply_loaded(ftl: &mut BlockFtl, loaded: LoadedCheckpoint) {
@@ -711,12 +800,12 @@ mod tests {
         rewrite_crc(&mut bytes);
         cases.push(("quarantined data segment", bytes));
 
-        for (case, bytes) in cases {
+        cases.into_iter().for_each(|(case, bytes)| {
             std::fs::write(&file, bytes).expect("write malformed checkpoint");
             assert_eq!(fixture.open(Some(name.as_c_str())), 0, "{case}");
             assert_empty_mapping(&mut fixture);
             assert_eq!(fixture.close(), 0, "{case}");
-        }
+        });
 
         // A checkpoint with a short header is also ignored.
         std::fs::write(&file, &base[..8]).unwrap();
@@ -732,7 +821,7 @@ mod tests {
             Some(CString::new("").unwrap()),
             Some(CString::new(vec![0x80]).unwrap()),
         ];
-        for name in names {
+        names.into_iter().for_each(|name| {
             let mut fixture = BlockFixture::new(4, 2);
             let name_ref = name.as_deref();
             assert_eq!(fixture.open(name_ref), 0);
@@ -743,7 +832,7 @@ mod tests {
             assert_eq!(fixture.open(name_ref), 0);
             assert_empty_mapping(&mut fixture);
             assert_eq!(fixture.close(), 0);
-        }
+        });
     }
 
     #[test]

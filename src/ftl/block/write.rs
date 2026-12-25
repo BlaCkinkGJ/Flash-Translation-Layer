@@ -58,22 +58,19 @@ fn return_page_buffer(buffer: Vec<u8>) {
 /// Ensure `lbn` has an active log slot with room for one more page.
 fn ensure_log_slot(ftl: &mut BlockFtl, lbn: usize) -> Result<usize> {
     let pages = ftl.pages_per_segment();
-    if let Some(slot_index) = map::active_slot_for(ftl, lbn) {
-        if (ftl.log_blocks[slot_index].next_page as usize) < pages {
-            return Ok(slot_index);
+    match map::active_slot_for(ftl, lbn) {
+        Some(slot_index) if (ftl.log_blocks[slot_index].next_page as usize) < pages => {
+            Ok(slot_index)
         }
-        merge::merge_lbn(ftl, lbn)?;
-        return ensure_log_slot(ftl, lbn);
+        Some(_) => merge::merge_lbn(ftl, lbn).and_then(|()| ensure_log_slot(ftl, lbn)),
+        None => match map::free_log_slot(ftl) {
+            Some(slot_index) => map::allocate_segment(ftl).map(|pbn| {
+                map::activate_log_slot(ftl, slot_index, lbn, pbn);
+                slot_index
+            }),
+            None => merge::merge_oldest(ftl).and_then(|()| ensure_log_slot(ftl, lbn)),
+        },
     }
-
-    if let Some(slot_index) = map::free_log_slot(ftl) {
-        let pbn = map::allocate_segment(ftl)?;
-        map::activate_log_slot(ftl, slot_index, lbn, pbn);
-        return Ok(slot_index);
-    }
-
-    merge::merge_oldest(ftl)?;
-    ensure_log_slot(ftl, lbn)
 }
 
 /// Append one whole logical page to `lbn`'s log slot.

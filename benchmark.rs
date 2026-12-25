@@ -1074,9 +1074,9 @@ mod tests {
 
     #[test]
     fn a_module_name_picks_its_table_entry() {
-        for (index, (name, _)) in MODULES.iter().enumerate() {
+        MODULES.iter().enumerate().for_each(|(index, (name, _))| {
             assert_eq!(parsed(&["b", "-m", name]).module_idx, index);
-        }
+        });
         assert_eq!(parsed(&["b", "-mbftl"]).module_idx, 1);
     }
 
