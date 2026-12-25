@@ -509,20 +509,23 @@ One crate, two library artefacts from the same sources: `staticlib` produces
 (`Cargo.toml:10`). The archive is the only library `make install` puts down,
 next to the headers from `include/` (`Makefile:82`, `:133`).
 
-Three cargo targets sit beside the library:
+Four cargo targets sit beside the library:
 
 | Target | Kind | Path |
 | --- | --- | --- |
 | `rw_example` | example | `example/rw_example.rs` |
 | `integration-test` | bin | `integration-test.rs` |
 | `benchmark` | bin | `benchmark.rs` |
+| `nbd-ftl` | bin (`nbd` feature) | `nbd-ftl.rs` |
 
-Five features gate optional code, and each maps to a `Makefile` switch:
+Six features gate optional code. Five map to a `Makefile` switch, and `nbd`
+enables the NBD binary target:
 
-| Feature | Effect | Switch |
+| Feature | Effect | Selected by |
 | --- | --- | --- |
 | `silent` | `pr_*!` are no-ops | `USE_LOG_SILENT=1` |
 | `legacy-random` | legacy benchmark seed | `USE_LEGACY_RANDOM=1` |
+| `nbd` | NBD block device front end | `--features nbd` |
 | `zone` | zoned backend, 3/3/5/21 bits | `USE_ZONE_DEVICE=1` |
 | `bluedbm` | bluedbm backend | `USE_BLUEDBM_DEVICE=1` |
 | `raspberry` | raspberry backend | `USE_RASPBERRY_DEVICE=1` |
