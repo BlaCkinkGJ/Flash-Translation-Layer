@@ -35,11 +35,8 @@
 //!   `pthread_mutex_init`/`destroy`. `gc_mutex` guarded the dispatch switch
 //!   (`page-core.c:338`), which the borrow already covers.
 //! - The one global lock stays, and serial throughput is its intended ceiling
-//!   (Issue #164). Its handoff spins on `try_lock` for a short window before
-//!   parking, because the critical sections are short and a wakeup cost more
-//!   than the work at four jobs. The FTL is not split per bus or segment, and
-//!   whole-page writes still hold the same borrow the collector and checkpoint
-//!   use, so a narrower lock would have to track pages in flight.
+//!   (Issue #164). Its handoff spins on `try_lock` before parking so short
+//!   critical sections avoid a wakeup.
 //! - A poisoned guard is recovered, not propagated. `lock_recover` logs and
 //!   takes the guarded state back, matching C, where a thread that died mid
 //!   operation left the mutex free. Only the collector can poison a lock here,
@@ -382,9 +379,7 @@ pub struct PageFtl {
     pub dev: *mut device,
     /// C's `pgftl->mutex`, the lock every entry point takes through
     /// [`PageFtlLock`]. It lives in its own allocation so locking never writes
-    /// inside the FTL allocation another thread borrows. It is one global lock,
-    /// so operations serialize, and [`PageFtlLock::acquire`] spins briefly
-    /// before parking on the handoff.
+    /// inside the FTL allocation another thread borrows.
     pub mutex: Box<Mutex<()>>,
     /// C's `pgftl->gc_thread`, the handle [`page_core::close`] joins. `None`
     /// outside an open and close pair.
@@ -493,10 +488,6 @@ impl Default for PageFtl {
 /// the join. The operations `open` runs before the collector exists take their
 /// borrow directly. The guard releases the mutex on drop, so it is held for
 /// the lock's whole life even though nothing reads it.
-///
-/// The lock stays global and serializes every operation. Its handoff spins on
-/// `try_lock` before parking, which removes the wakeup cost from short critical
-/// sections without changing the serial ceiling (Issue #164).
 pub struct PageFtlLock<'a> {
     _guard: MutexGuard<'a, ()>,
     pgftl: &'a mut PageFtl,
@@ -523,21 +514,17 @@ impl<'a> PageFtlLock<'a> {
     }
 }
 
-/// How many `try_lock` rounds a contended lock spins before parking.
 const SPIN_ATTEMPTS: usize = 1024;
 
-/// Take `mutex` after a short spin, recovering a guard a panicking thread
-/// poisoned.
+/// Take `mutex`, spinning briefly before parking and recovering a guard a
+/// panicking thread poisoned.
 ///
-/// This is the crate's lock policy and every lock site goes through it. The
-/// spin polls `try_lock` for [`SPIN_ATTEMPTS`] rounds before parking on the
-/// blocking lock, so short critical sections hand off without a wakeup.
-///
-/// C has no poisoning concept, so a thread that died mid operation left the
-/// mutex free and the next caller carried on. Recovering keeps that behaviour
-/// instead of turning one panic into a panic in every later caller. A poisoned
-/// guard is logged and recovered, and `page_core::close` drops the checkpoint a
-/// panicked pass may have torn, so the next `open` starts empty.
+/// This is the crate's lock policy and every lock site goes through it. C has
+/// no poisoning concept, so a thread that died mid operation left the mutex
+/// free and the next caller carried on. Recovering keeps that behaviour instead
+/// of turning one panic into a panic in every later caller. A poisoned guard is
+/// logged and recovered, and `page_core::close` drops the checkpoint a panicked
+/// pass may have torn, so the next `open` starts empty.
 ///
 /// A panic unwinding through an `extern "C"` entry point aborts, so only the
 /// collector can poison a lock here. `page_core::close` logs that thread's
