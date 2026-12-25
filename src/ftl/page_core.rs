@@ -744,7 +744,12 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
     pgftl.gc_seg_bits = gc_seg_bits;
 
     pgftl.o_flags = flags;
-    pgftl.cache = PageCache::new(FTL_CACHE_PAGES, pgftl.dev().page_size());
+    let cache_pages = FTL_CACHE_PAGES.min(pgftl.map_entries().saturating_sub(1));
+    let Some(cache) = PageCache::try_new(cache_pages, pgftl.dev().page_size()) else {
+        pr_err!("page cache allocation failed");
+        return -libc::ENOMEM;
+    };
+    pgftl.cache = cache;
     load_checkpoint(pgftl, name);
     0
 }
@@ -1030,7 +1035,10 @@ mod tests {
             assert!(pgftl.gc_list.is_empty());
             assert_eq!(pgftl.alloc_segnum, 0);
             assert_eq!(pgftl.o_flags, FLAGS);
-            assert_eq!(pgftl.cache.capacity(), FTL_CACHE_PAGES);
+            assert_eq!(
+                pgftl.cache.capacity(),
+                FTL_CACHE_PAGES.min(NR_SEGMENTS * PAGES_PER_SEGMENT)
+            );
             assert!(pgftl.cache.is_empty());
             assert!(pgftl.gc_thread.is_some(), "the GC thread is running");
         }

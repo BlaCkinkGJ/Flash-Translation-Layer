@@ -21,7 +21,7 @@ use std::io;
 
 use crate::bits;
 use crate::device::{device_address, PADDR_EMPTY};
-use crate::ftl::PageFtl;
+use crate::ftl::{PageFtl, PageFtlLock};
 use crate::{pr_err, pr_warn};
 
 /// C's `page_ftl_get_free_page`: pick the next free physical page.
@@ -127,17 +127,18 @@ pub fn update_map(pgftl: &mut PageFtl, sector: usize, ppn: u32) -> io::Result<()
 /// dereference it.
 ///
 /// # Safety
-/// `pgftl` is `NULL` or a live page FTL with its geometry and `segments`
-/// array initialized.
+/// `pgftl` is `NULL` or a live page FTL with its geometry, `segments` array
+/// and mutex initialized.
 #[no_mangle]
 pub unsafe extern "C" fn ffi_page_ftl_get_free_page(pgftl: *mut PageFtl) -> device_address {
-    match pgftl.as_mut() {
-        Some(pgftl) => get_free_page(pgftl).unwrap_or(device_address::from(PADDR_EMPTY)),
-        None => {
-            pr_err!("page FTL is NULL");
-            device_address::from(PADDR_EMPTY)
-        }
+    if pgftl.is_null() {
+        pr_err!("page FTL is NULL");
+        return device_address::from(PADDR_EMPTY);
     }
+    // SAFETY: the null check above and the caller contract keep `pgftl` live
+    // while the guard holds the FTL mutex.
+    let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
+    get_free_page(lock.get()).unwrap_or(device_address::from(PADDR_EMPTY))
 }
 
 /// The C-ABI entry point for [`update_map`]. The native error becomes its
@@ -145,23 +146,24 @@ pub unsafe extern "C" fn ffi_page_ftl_get_free_page(pgftl: *mut PageFtl) -> devi
 /// yields `-EINVAL`, where C would dereference it.
 ///
 /// # Safety
-/// `pgftl` is `NULL` or a live page FTL with `trans_map` and its geometry
-/// initialized.
+/// `pgftl` is `NULL` or a live page FTL with `trans_map`, its geometry and
+/// mutex initialized.
 #[no_mangle]
 pub unsafe extern "C" fn ffi_page_ftl_update_map(
     pgftl: *mut PageFtl,
     sector: usize,
     ppn: u32,
 ) -> c_int {
-    match pgftl.as_mut() {
-        Some(pgftl) => match update_map(pgftl, sector, ppn) {
-            Ok(()) => 0,
-            Err(err) => -(err.raw_os_error().unwrap_or(libc::EINVAL)),
-        },
-        None => {
-            pr_err!("page FTL is NULL");
-            -libc::EINVAL
-        }
+    if pgftl.is_null() {
+        pr_err!("page FTL is NULL");
+        return -libc::EINVAL;
+    }
+    // SAFETY: the null check above and the caller contract keep `pgftl` live
+    // while the guard holds the FTL mutex.
+    let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
+    match update_map(lock.get(), sector, ppn) {
+        Ok(()) => 0,
+        Err(err) => -(err.raw_os_error().unwrap_or(libc::EINVAL)),
     }
 }
 

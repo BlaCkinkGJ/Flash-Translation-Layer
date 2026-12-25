@@ -125,7 +125,7 @@ unsafe extern "C" fn page_ftl_write_interface(
 
     while remain > 0 {
         let pos = pgftl.page_offset(sector);
-        let submit_size = if pos + remain < page_size {
+        let submit_size = if remain <= page_size - pos {
             remain
         } else {
             page_size - pos
@@ -230,7 +230,7 @@ unsafe extern "C" fn page_ftl_read_interface(
 
     while remain != 0 {
         let pos = pgftl.page_offset(sector);
-        let submit_size = if pos + remain < page_size {
+        let submit_size = if remain <= page_size - pos {
             remain
         } else {
             page_size - pos

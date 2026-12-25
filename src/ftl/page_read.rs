@@ -153,6 +153,15 @@ fn read_page_impl(
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
 
+    if request.data_len > 0 && request.data.is_null() {
+        pr_err!(
+            "read buffer is NULL (lpn: {}, length: {})",
+            lpn,
+            request.data_len
+        );
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+
     let paddr_word = pgftl.trans_map[lpn];
     let paddr = device_address::from(paddr_word);
 
@@ -167,7 +176,7 @@ fn read_page_impl(
         return Ok(len);
     }
 
-    if offset + request.data_len > page_size {
+    if request.data_len > page_size - offset {
         pr_err!(
             "overflow the read data (offset: {}, length: {})",
             offset,
@@ -624,7 +633,7 @@ mod tests {
     #[test]
     fn read_miss_fills_the_cache_and_hit_skips_the_device() {
         let mut f = test_support::Fixture::new(1, 8);
-        f.pgftl.cache = PageCache::new(4, DEVICE_PAGE_SIZE);
+        f.pgftl.cache = PageCache::try_new(4, DEVICE_PAGE_SIZE).expect("allocate the test cache");
 
         let mut data: Vec<u8> = (0..DEVICE_PAGE_SIZE)
             .map(|offset| (offset as u8) ^ 0x5a)
@@ -655,7 +664,7 @@ mod tests {
     #[test]
     fn partial_read_miss_caches_the_staged_page() {
         let mut f = test_support::Fixture::new(1, 8);
-        f.pgftl.cache = PageCache::new(4, DEVICE_PAGE_SIZE);
+        f.pgftl.cache = PageCache::try_new(4, DEVICE_PAGE_SIZE).expect("allocate the test cache");
         let data: Vec<u8> = (0..DEVICE_PAGE_SIZE)
             .map(|offset| (offset as u8).wrapping_mul(7))
             .collect();
@@ -679,7 +688,7 @@ mod tests {
     #[test]
     fn unmapped_reads_do_not_fill_the_cache() {
         let mut f = test_support::Fixture::new(1, 8);
-        f.pgftl.cache = PageCache::new(4, DEVICE_PAGE_SIZE);
+        f.pgftl.cache = PageCache::try_new(4, DEVICE_PAGE_SIZE).expect("allocate the test cache");
         let mut buf = vec![0xffu8; 16];
         test_support::read_at(&mut f, 0, &mut buf).unwrap();
         assert!(buf.iter().all(|byte| *byte == 0));
@@ -689,7 +698,7 @@ mod tests {
     #[test]
     fn cached_page_still_rejects_an_overflowing_read() {
         let mut f = test_support::Fixture::new(1, 8);
-        f.pgftl.cache = PageCache::new(4, DEVICE_PAGE_SIZE);
+        f.pgftl.cache = PageCache::try_new(4, DEVICE_PAGE_SIZE).expect("allocate the test cache");
         let mut data = vec![1u8; DEVICE_PAGE_SIZE];
         test_support::write_at(&mut f, 0, &mut data).unwrap();
         let mut whole = vec![0u8; DEVICE_PAGE_SIZE];
@@ -702,9 +711,27 @@ mod tests {
     }
 
     #[test]
+    fn mapped_read_rejects_a_wrapping_length() {
+        let mut f = test_support::Fixture::new(1, 8);
+        f.pgftl.cache = PageCache::try_new(4, DEVICE_PAGE_SIZE).expect("allocate the test cache");
+        let mut data = vec![0x7au8; DEVICE_PAGE_SIZE];
+        test_support::write_at(&mut f, 0, &mut data).unwrap();
+
+        let mut scratch = [0u8; 1];
+        let mut request = Request::new().expect("allocate a request");
+        request.flag = DeviceDirection::Read.into();
+        request.sector = 0;
+        request.data_len = usize::MAX;
+        request.data = scratch.as_mut_ptr() as *mut core::ffi::c_void;
+        request.end_rq = None;
+        let err = read_page(&mut f.pgftl, &mut request).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
     fn write_invalidates_the_cached_page() {
         let mut f = test_support::Fixture::new(2, 8);
-        f.pgftl.cache = PageCache::new(4, DEVICE_PAGE_SIZE);
+        f.pgftl.cache = PageCache::try_new(4, DEVICE_PAGE_SIZE).expect("allocate the test cache");
         let mut first = vec![0x11u8; DEVICE_PAGE_SIZE];
         test_support::write_at(&mut f, 0, &mut first).unwrap();
         let mut whole = vec![0u8; DEVICE_PAGE_SIZE];
@@ -730,7 +757,7 @@ mod tests {
     #[test]
     fn partial_write_does_not_fill_the_cache() {
         let mut f = test_support::Fixture::new(1, 8);
-        f.pgftl.cache = PageCache::new(4, DEVICE_PAGE_SIZE);
+        f.pgftl.cache = PageCache::try_new(4, DEVICE_PAGE_SIZE).expect("allocate the test cache");
         let mut data = vec![0x44u8; DEVICE_PAGE_SIZE];
         test_support::write_at(&mut f, 0, &mut data).unwrap();
         assert!(f.pgftl.cache.is_empty());

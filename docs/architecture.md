@@ -76,15 +76,16 @@ flowchart TD
 - `flash` is a three-field handle: the installed vtable, the submodule's
   private data and its teardown (`src/flash.rs:44`). It does no I/O itself.
 - `ftl` holds the state and all the policy. `page_core` owns the lifecycle,
-  the checkpoint and the request dispatch (`src/ftl/page_core.rs:224`).
+  the checkpoint and the request dispatch (`src/ftl/page_core.rs:210`).
   `page_read` and `page_write` are the two data paths, `page_gc` the
   collector, `page_map` the allocator and the single-entry map write
-  (`src/ftl/page_map.rs:36`, `:104`), and `page_interface` the bridge that
+  (`src/ftl/page_map.rs:36`, `:108`), and `page_interface` the bridge that
   installs `PAGE_FOPS` and splits caller buffers into page requests
   (`src/ftl/page_interface.rs:320`). `page_cache` is the clean read-through
   cache: `page_read` fills it on a miss and `page_map::update_map` invalidates
   the LPN it changes. Its capacity is `FTL_CACHE_PAGES`, generated from
-  `tuning.global.cache_pages` in `ftl.yaml`, and zero disables it.
+  `tuning.global.cache_pages` in `ftl.yaml`, capped to the device's logical
+  page count, and zero disables it.
 - `device` owns the `#[repr(C)]` mirrors, the backend vtable, the request
   allocation pair and the geometry accessors (`src/device/mod.rs:396`,
   `:442`). The backend table is `SUBMODULE_INIT` there too, with the ramdisk
@@ -143,25 +144,25 @@ sequenceDiagram
 
 The interface holds one lock for the whole transfer and allocates one request
 per page, so a transfer that does not start or end on a page boundary submits
-a partial first and last request (`src/ftl/page_interface.rs:125`, `:227`).
+a partial first and last request (`src/ftl/page_interface.rs:128`, `:233`).
 Each iteration calls `submit_request`, which switches on the request flag and
-calls `read_page` (`src/ftl/page_core.rs:224`).
+calls `read_page` (`src/ftl/page_core.rs:215`).
 
 `read_page` resolves the LPN and the in-page offset, refuses an LPN at or past
-the table with `EINVAL` (`src/ftl/page_read.rs:141`), and zero fills an
-unmapped page (`:159`). A mapped page that fits the page bounds is looked up
-in the clean cache (`:180`). A hit copies the requested subrange and returns
-without allocating a device request. A miss reads the page whole into a
-scratch `Vec`, or directly into the caller's buffer for a whole-page request,
-with `read_end_rq` installed as the completion callback (`:204`, `:226`). The
-backend's `read` is called directly through `d_op` (`:242`). The callback
-copies the requested subrange out, releases the internal request, and signals
-the caller's condition variable (`:70`). The read path then waits on that
-condition variable (`:254`), which on the ramdisk is already signalled because
-the backend completes inline, then inserts the whole page into the cache
-(`:262`, `:267`). The overwrite preparation and GC copy call
-`read_page_no_fill`, which still hits a clean cached page but does not fill a
-miss (`:129`). A mapping change invalidates the LPN in `update_map`
+the table with `EINVAL` (`src/ftl/page_read.rs:151`), rejects a null buffer,
+and zero fills an unmapped page (`:168`). A mapped page that fits the page
+bounds is looked up in the clean cache (`:189`). A hit copies the requested
+subrange and returns without allocating a device request. A miss reads the
+page whole into a scratch `Vec`, or directly into the caller's buffer for a
+whole-page request, with `read_end_rq` installed as the completion callback
+(`:205`, `:243`). The backend's `read` is called directly through `d_op`
+(`:252`). The callback copies the requested subrange out, releases the
+internal request, and signals the caller's condition variable (`:70`). The
+read path then waits on that condition variable (`:263`), which on the ramdisk
+is already signalled because the backend completes inline, then inserts the
+whole page into the cache (`:271`, `:276`). The overwrite preparation and GC
+copy call `read_page_no_fill`, which still hits a clean cached page but does
+not fill a miss (`:129`). A mapping change invalidates the LPN in `update_map`
 (`src/ftl/page_map.rs:121`).
 
 Failure shape: a missing handle or a null request is `EINVAL`, a failed
@@ -344,23 +345,23 @@ Ten sites acquire it. The operation sites hold it for a whole operation and
 - the three flash hooks `page_ftl_write_interface`, `page_ftl_read_interface`
   and `page_ftl_ioctl_interface` (`src/ftl/page_interface.rs:105`, `:212`,
   `:300`), each for the entire multi-page transfer
-- the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:252`,
+- the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:299`,
   `src/ftl/page_write.rs:358`, `src/ftl/page_gc.rs:311`, `:337`)
 - the dispatch entry point `ffi_page_ftl_submit_request`
   (`src/ftl/page_core.rs:842`)
 - one turn of the collector thread, taken around the whole pass
-  (`src/ftl/page_core.rs:293`)
+  (`src/ftl/page_core.rs:296`)
 - `close`, to take the collector handle out of the field
-  (`src/ftl/page_core.rs:776`)
+  (`src/ftl/page_core.rs:786`)
 
 `page_core::open` runs the segment and checkpoint setup before the collector
 exists, then writes the handle and checkpoint path under that lock. `close`
 takes the handle under the lock, releases it, joins the collector, and tears
-the rest down after the join (`src/ftl/page_core.rs:679`, `:773-776`).
+the rest down after the join (`src/ftl/page_core.rs:636`, `:778`).
 
 A poisoned lock is recovered, not propagated. `lock_recover` logs and takes
 the guarded state back, because a collector panic must not turn into a panic
-in every later caller (`src/ftl/mod.rs:532`). The mapping a panicked pass may
+in every later caller (`src/ftl/mod.rs:545`). The mapping a panicked pass may
 have torn is handled by `close` deleting the checkpoint, as above.
 
 Where atomics and pthread primitives actually appear:
@@ -374,7 +375,7 @@ Where atomics and pthread primitives actually appear:
 - `device_request` embeds a `pthread_mutex_t` and a `pthread_cond_t` around
   `is_finish` (`src/device/mod.rs:304`). The read path is the only place that
   locks them: the completion callback signals and the reader waits
-  (`src/ftl/page_read.rs:85`, `:184`).
+  (`src/ftl/page_read.rs:93`, `:263`).
 - `struct device` also embeds a `pthread_mutex_t` (`src/device/mod.rs:397`).
   It is initialized and destroyed (`:807`, `:768`) but no code in this tree
   locks it.
