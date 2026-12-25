@@ -81,7 +81,10 @@ flowchart TD
   collector, `page_map` the allocator and the single-entry map write
   (`src/ftl/page_map.rs:36`, `:104`), and `page_interface` the bridge that
   installs `PAGE_FOPS` and splits caller buffers into page requests
-  (`src/ftl/page_interface.rs:320`).
+  (`src/ftl/page_interface.rs:320`). `page_cache` is the clean read-through
+  cache: `page_read` fills it on a miss and `page_map::update_map` invalidates
+  the LPN it changes. Its capacity is `PAGE_FTL_CACHE_PAGES` from `ftl.yaml`,
+  and zero disables it.
 - `device` owns the `#[repr(C)]` mirrors, the backend vtable, the request
   allocation pair and the geometry accessors (`src/device/mod.rs:396`,
   `:442`). The backend table is `SUBMODULE_INIT` there too, with the ramdisk
@@ -108,6 +111,7 @@ sequenceDiagram
     participant I as page_interface
     participant Core as page_core
     participant R as page_read
+    participant K as page_cache
     participant D as device backend
 
     C->>I: f_op read buffer count offset
@@ -120,11 +124,18 @@ sequenceDiagram
             R-->>I: zero fill, data_len
         else LPN is mapped
             R->>R: check offset plus length fits the page
-            R->>R: allocate scratch page and internal request
-            R->>D: d_op read with read_end_rq installed
-            D-->>R: read_end_rq copies the subrange and signals
-            R->>R: wait on the request condition variable
-            R-->>I: data_len
+            R->>K: look up the clean page for lpn and paddr
+            alt clean cache hit
+                K-->>R: cached page
+                R-->>I: copy subrange, data_len
+            else cache miss
+                R->>R: allocate scratch page and internal request
+                R->>D: d_op read with read_end_rq installed
+                D-->>R: read_end_rq copies the subrange and signals
+                R->>R: wait on the request condition variable
+                R->>K: insert the whole page when filling is enabled
+                R-->>I: data_len
+            end
         end
     end
     I-->>C: bytes read
@@ -137,14 +148,21 @@ Each iteration calls `submit_request`, which switches on the request flag and
 calls `read_page` (`src/ftl/page_core.rs:224`).
 
 `read_page` resolves the LPN and the in-page offset, refuses an LPN at or past
-the table with `EINVAL` (`src/ftl/page_read.rs:111`), and zero fills an
-unmapped page (`:119`). A mapped page is read whole into a scratch `Vec`, with
-`read_end_rq` installed as the completion callback (`:139`, `:164`). The
-backend's `read` is called directly through `d_op` (`:169`). The callback
-copies the requested subrange out, releases the scratch page and the internal
-request, and signals the caller's condition variable (`:57`). The read path
-then waits on that condition variable (`:184`), which on the ramdisk is
-already signalled because the backend completes inline.
+the table with `EINVAL` (`src/ftl/page_read.rs:141`), and zero fills an
+unmapped page (`:159`). A mapped page that fits the page bounds is looked up
+in the clean cache (`:180`). A hit copies the requested subrange and returns
+without allocating a device request. A miss reads the page whole into a
+scratch `Vec`, or directly into the caller's buffer for a whole-page request,
+with `read_end_rq` installed as the completion callback (`:204`, `:226`). The
+backend's `read` is called directly through `d_op` (`:242`). The callback
+copies the requested subrange out, releases the internal request, and signals
+the caller's condition variable (`:70`). The read path then waits on that
+condition variable (`:254`), which on the ramdisk is already signalled because
+the backend completes inline, then inserts the whole page into the cache
+(`:262`, `:267`). The overwrite preparation and GC copy call
+`read_page_no_fill`, which still hits a clean cached page but does not fill a
+miss (`:129`). A mapping change invalidates the LPN in `update_map`
+(`src/ftl/page_map.rs:121`).
 
 Failure shape: a missing handle or a null request is `EINVAL`, a failed
 request allocation is `ENOMEM`, and a device failure is the backend's negated
@@ -275,18 +293,19 @@ Every field lives in `PageFtl` or `PageFtlSegment`, both in
 
 | Structure | Line | Holds | Guarded by |
 | --- | --- | --- | --- |
-| `trans_map` | 462 | one `u32` PADDR per LPN | `PageFtlLock` |
-| `alloc_segnum` | 463 | round-robin cursor | `PageFtlLock` |
-| `segments` | 464 | one segment per block | `PageFtlLock` |
-| `mutex` | 469 | the FTL lock itself | n/a |
-| `gc_thread` | 473 | collector handle | n/a |
-| `gc_list` | 475 | queued segments, head first | `PageFtlLock` |
-| `gc_seg_bits` | 476 | segments already queued | `PageFtlLock` |
-| `checkpoint` | 482 | path `close` writes to | open and close only |
-| `nr_free_pages` | 409 | free pages in a segment | `AtomicI32` |
-| `nr_valid_pages` | 410 | live pages in a segment | `AtomicI32` |
-| `use_bits` | 411 | programmed pages | `PageFtlLock` |
-| `lpn_list` | 412 | LPNs, oldest first | `PageFtlLock` |
+| `trans_map` | 382 | one `u32` PADDR per LPN | `PageFtlLock` |
+| `alloc_segnum` | 384 | round-robin cursor | `PageFtlLock` |
+| `segments` | 386 | one segment per block | `PageFtlLock` |
+| `mutex` | 392 | the FTL lock itself | n/a |
+| `gc_thread` | 395 | collector handle | n/a |
+| `gc_list` | 399 | queued segments, head first | `PageFtlLock` |
+| `gc_seg_bits` | 401 | segments already queued | `PageFtlLock` |
+| `cache` | 404 | clean read-through page cache | `PageFtlLock` |
+| `checkpoint` | 409 | path `close` writes to | open and close only |
+| `nr_free_pages` | 324 | free pages in a segment | `AtomicI32` |
+| `nr_valid_pages` | 326 | live pages in a segment | `AtomicI32` |
+| `use_bits` | 328 | programmed pages | `PageFtlLock` |
+| `lpn_list` | 330 | LPNs, oldest first | `PageFtlLock` |
 
 `open` builds and restores these before the collector exists, and `close`
 takes the collector handle under the mutex and tears the rest down after the

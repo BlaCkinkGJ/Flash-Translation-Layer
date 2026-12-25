@@ -28,7 +28,8 @@ C_BANNER = (
 BACKENDS = ("ramdisk", "zone", "bluedbm", "raspberry", "default")
 BIT_FIELDS = ("bus_bits", "chip_bits", "page_bits", "block_bits")
 GEOMETRY_FIELDS = BIT_FIELDS + ("page_size",)
-TUNING_FIELDS = ("gc_ratio", "gc_all", "gc_threshold")
+TUNING_FIELDS = ("gc_ratio", "gc_all", "gc_threshold", "cache_pages")
+GC_TUNING_FIELDS = ("gc_ratio", "gc_all", "gc_threshold")
 
 # The Rust geometry arms. The no-feature arm selects the ramdisk section, and
 # `default` is only the C header's fallback.
@@ -69,6 +70,10 @@ TUNING_DOCS = {
     "gc_threshold": (
         "/// GC triggers once the free-page fraction drops below this.\n"
         "/// Mirrors C's `PAGE_FTL_GC_THRESHOLD`."
+    ),
+    "cache_pages": (
+        "/// Maximum number of page buffers kept by the read cache.\n"
+        "/// Zero disables the cache."
     ),
 }
 
@@ -194,7 +199,7 @@ def validate(data, where, path=SOURCE.name):
             path, _line_of(where, "tuning"), "'tuning' must be a section"
         )
     _require_keys(tuning, TUNING_FIELDS, "tuning.", where, path, "tuning")
-    for key in TUNING_FIELDS:
+    for key in GC_TUNING_FIELDS:
         value = tuning[key]
         if isinstance(value, dict):
             raise ConfigError(
@@ -208,6 +213,19 @@ def validate(data, where, path=SOURCE.name):
                 _line_of(where, f"tuning.{key}"),
                 f"tuning.{key} must be in (0.0, 1.0], got {value}",
             )
+    value = tuning["cache_pages"]
+    if isinstance(value, dict):
+        raise ConfigError(
+            path,
+            _line_of(where, "tuning.cache_pages"),
+            "tuning.cache_pages must be a non-negative integer",
+        )
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ConfigError(
+            path,
+            _line_of(where, "tuning.cache_pages"),
+            f"tuning.cache_pages must be a non-negative integer, got {value}",
+        )
 
     geometry = data["geometry"]
     if not isinstance(geometry, dict):
@@ -305,6 +323,12 @@ def render_rust(config):
         lines.append(
             f"pub const {name}: f64 = {_rust_float(tuning[key])};"
         )
+
+    lines += ["", "// The page FTL's read-through cache capacity."]
+    lines.append(TUNING_DOCS["cache_pages"])
+    lines.append(
+        f"pub const PAGE_FTL_CACHE_PAGES: usize = {tuning['cache_pages']};"
+    )
 
     lines += ["", "// The device geometry. The Rust feature arms mirror the C"]
     lines.append("// header's FTL_BACKEND_* arms.")

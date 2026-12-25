@@ -13,6 +13,11 @@
 //! and lifecycle live in [`page_read`], [`page_write`], [`page_gc`] and
 //! [`page_core`]. [`page_interface`] bridges the flash operations over them.
 //!
+//! The read path also keeps a clean read-through cache in [`page_cache`],
+//! bounded by `PAGE_FTL_CACHE_PAGES` from `ftl.yaml`. C's removed cache held
+//! dirty requests. This one only mirrors programmed pages and invalidates on a
+//! mapping change.
+//!
 //! Deliberate deviations from the C original:
 //!
 //! - C's `pgftl->rwlock` and its `PAGE_FTL_USE_GLOBAL_RWLOCK` switch (set for
@@ -283,6 +288,7 @@ use std::thread::JoinHandle;
 use crate::device::device;
 use crate::pr_warn;
 
+pub(crate) mod page_cache;
 pub mod page_core;
 pub mod page_gc;
 pub mod page_interface;
@@ -295,7 +301,9 @@ pub(crate) mod test_support;
 
 /// GC tuning values generated from `ftl.yaml` by `tools/gen_config.py`
 /// (`make config` regenerates, `make check-config` verifies them).
-pub use crate::ftl_config::{PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+pub use crate::ftl_config::{
+    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+};
 
 /// C's `enum { PAGE_FTL_IOCTL_TRIM = 0 }`.
 pub const PAGE_FTL_IOCTL_TRIM: core::ffi::c_int = 0;
@@ -367,7 +375,8 @@ impl PageFtlSegment {
 /// `mutex` is the lock [`PageFtlLock`] takes and `gc_thread` the collector's
 /// [`JoinHandle`]. See the deviations in [`crate::ftl`] for C's `gc_mutex` and
 /// rwlocks. `checkpoint` is the port's own, since C never persists the mapping
-/// and had no field for a path.
+/// and had no field for a path. `cache` is the port's clean read-through page
+/// cache, accessed only under [`PageFtlLock`].
 pub struct PageFtl {
     /// One `u32` physical address per logical page, [`crate::device::PADDR_EMPTY`] when free.
     pub trans_map: Vec<u32>,
@@ -390,6 +399,9 @@ pub struct PageFtl {
     pub gc_list: Vec<usize>,
     /// Bitmap of segments already queued in `gc_list`.
     pub gc_seg_bits: Vec<u64>,
+    /// Clean read-through cache of mapped pages. `page_core::open` sizes it
+    /// from `PAGE_FTL_CACHE_PAGES`; every access holds [`PageFtlLock`].
+    pub(crate) cache: page_cache::PageCache,
     /// The checkpoint file `close` writes to, or `None` when `open` had no
     /// name. A boxed slice, not a `String`, keeps the field two words smaller.
     /// [`PageFtl::new`] sets `None` explicitly so nothing depends on a zeroed
@@ -414,6 +426,7 @@ impl PageFtl {
             o_flags: 0,
             gc_list: Vec::new(),
             gc_seg_bits: Vec::new(),
+            cache: page_cache::PageCache::default(),
             checkpoint: None,
         }
     }

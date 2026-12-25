@@ -15,6 +15,9 @@ tuning:
   gc_all: 1.0
   # GC triggers once the free-page fraction drops below this.
   gc_threshold: 0.2
+  # Maximum number of page buffers kept by the read-through cache.
+  # Zero disables the cache.
+  cache_pages: 1000
 
 geometry:
   # The default build's ramdisk geometry (1GiB).

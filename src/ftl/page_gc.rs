@@ -134,7 +134,7 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     request.data = buffer.as_mut_ptr() as *mut c_void;
     request.end_rq = None;
 
-    let ret = match page_read::read_page(pgftl, &mut request) {
+    let ret = match page_read::read_page_no_fill(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };

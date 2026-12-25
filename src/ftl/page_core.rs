@@ -26,10 +26,14 @@ use std::sync::{Mutex, MutexGuard};
 use crate::bits;
 use crate::crc32;
 use crate::device::{device_address, device_request, DeviceDirection, PADDR_EMPTY};
+use crate::ftl::page_cache::PageCache;
 use crate::ftl::page_gc;
 use crate::ftl::page_read;
 use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+use crate::ftl::{
+    PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_RATIO,
+    PAGE_FTL_GC_THRESHOLD,
+};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// C's `CRC32_INIT` (`include/crc32.h:9`), the seed of the checkpoint's
@@ -741,6 +745,7 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
     pgftl.gc_seg_bits = gc_seg_bits;
 
     pgftl.o_flags = flags;
+    pgftl.cache = PageCache::new(PAGE_FTL_CACHE_PAGES, pgftl.dev().page_size());
     load_checkpoint(pgftl, name);
     0
 }
@@ -807,6 +812,7 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     pgftl.trans_map = Vec::new();
     pgftl.gc_list = Vec::new();
     pgftl.gc_seg_bits = Vec::new();
+    pgftl.cache.clear();
 
     // SAFETY: `dev` is non-null on the left of the condition, and a non-null
     // `d_op` points at the backend's vtable.
@@ -1025,6 +1031,8 @@ mod tests {
             assert!(pgftl.gc_list.is_empty());
             assert_eq!(pgftl.alloc_segnum, 0);
             assert_eq!(pgftl.o_flags, FLAGS);
+            assert_eq!(pgftl.cache.capacity(), PAGE_FTL_CACHE_PAGES);
+            assert!(pgftl.cache.is_empty());
             assert!(pgftl.gc_thread.is_some(), "the GC thread is running");
         }
         assert!(!gc_stop_requested(key));
@@ -1037,6 +1045,8 @@ mod tests {
         assert!(pgftl.segments.is_empty());
         assert!(pgftl.gc_seg_bits.is_empty());
         assert!(pgftl.gc_list.is_empty());
+        assert!(pgftl.cache.is_empty());
+        assert_eq!(pgftl.cache.capacity(), 0);
         assert!(pgftl.gc_thread.is_none());
 
         // The device is closed too: the ramdisk released its bitmap.

@@ -99,7 +99,8 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
 }
 
 /// C's `page_ftl_update_map`: store `ppn` for the logical page holding
-/// `sector`.
+/// `sector`, and drop any clean cached copy because the page it mirrored is
+/// no longer the current mapping.
 ///
 /// # Errors
 /// Returns `EINVAL` when the logical page number would run past the L2P table,
@@ -117,6 +118,7 @@ pub fn update_map(pgftl: &mut PageFtl, sector: usize, ppn: u32) -> io::Result<()
     }
 
     pgftl.trans_map[lpn as usize] = ppn;
+    pgftl.cache.invalidate(lpn as usize);
     Ok(())
 }
 

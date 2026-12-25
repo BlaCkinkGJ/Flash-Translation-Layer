@@ -23,6 +23,11 @@ pub const PAGE_FTL_GC_ALL: f64 = 1.0;
 /// Mirrors C's `PAGE_FTL_GC_THRESHOLD`.
 pub const PAGE_FTL_GC_THRESHOLD: f64 = 0.2;
 
+// The page FTL's read-through cache capacity.
+/// Maximum number of page buffers kept by the read cache.
+/// Zero disables the cache.
+pub const PAGE_FTL_CACHE_PAGES: usize = 1000;
+
 // The device geometry. The Rust feature arms mirror the C
 // header's FTL_BACKEND_* arms.
 

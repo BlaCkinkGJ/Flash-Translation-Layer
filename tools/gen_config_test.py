@@ -21,6 +21,7 @@ tuning:
   gc_ratio: 0.1
   gc_all: 1.0
   gc_threshold: 0.2
+  cache_pages: 1000
 
 geometry:
   ramdisk:
@@ -188,7 +189,7 @@ class ValidationTests(unittest.TestCase):
         message = error(
             VALID.replace(
                 "tuning:\n  gc_ratio: 0.1\n  gc_all: 1.0\n"
-                "  gc_threshold: 0.2\n",
+                "  gc_threshold: 0.2\n  cache_pages: 1000\n",
                 "tuning: 1\n",
             )
         )
@@ -199,6 +200,18 @@ class ValidationTests(unittest.TestCase):
             VALID.replace("  gc_ratio: 0.1", "  gc_ratio:\n    nested: 1")
         )
         self.assertIn("must be a number", message)
+
+    def test_cache_pages_must_be_an_integer(self):
+        message = error(
+            VALID.replace("cache_pages: 1000", "cache_pages: 1.5")
+        )
+        self.assertIn("must be a non-negative integer", message)
+
+    def test_cache_pages_must_not_be_negative(self):
+        message = error(
+            VALID.replace("cache_pages: 1000", "cache_pages: -1")
+        )
+        self.assertIn("must be a non-negative integer", message)
 
     def test_geometry_must_be_a_section(self):
         message = error(VALID[: VALID.index("geometry:")] + "geometry: 1\n")
@@ -240,6 +253,7 @@ class GenerationTests(unittest.TestCase):
         rust = (self.root / "src" / "ftl_config.rs").read_text()
         header = (self.root / "include" / "ftl-config.h").read_text()
         self.assertIn("pub const PAGE_FTL_GC_RATIO: f64 = 0.1;", rust)
+        self.assertIn("pub const PAGE_FTL_CACHE_PAGES: usize = 1000;", rust)
         self.assertIn("pub const DEVICE_PAGE_SIZE: usize = 2048;", rust)
         self.assertIn("#define DEVICE_PAGE_SIZE (2048)", header)
         self.assertIn("#ifndef FTL_CONFIG_H", header)

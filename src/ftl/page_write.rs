@@ -137,7 +137,7 @@ fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io:
     read_rq.data = buffer.as_mut_ptr() as *mut c_void;
     read_rq.end_rq = None;
 
-    if page_read::read_page(pgftl, &mut read_rq).is_err() {
+    if page_read::read_page_no_fill(pgftl, &mut read_rq).is_err() {
         pr_err!("previous buffer read failed");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
