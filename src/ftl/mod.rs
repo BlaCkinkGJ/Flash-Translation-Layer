@@ -34,6 +34,9 @@
 //!   join. The `Mutex` needs no init or destroy, where C ran
 //!   `pthread_mutex_init`/`destroy`. `gc_mutex` guarded the dispatch switch
 //!   (`page-core.c:338`), which the borrow already covers.
+//! - The one global lock stays, and serial throughput is its intended ceiling
+//!   (Issue #164). Its handoff spins on `try_lock` before parking so short
+//!   critical sections avoid a wakeup.
 //! - A poisoned guard is recovered, not propagated. `lock_recover` logs and
 //!   takes the guarded state back, matching C, where a thread that died mid
 //!   operation left the mutex free. Only the collector can poison a lock here,
@@ -274,7 +277,7 @@
 
 use core::ptr;
 use core::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
 use crate::device::device;
@@ -511,7 +514,10 @@ impl<'a> PageFtlLock<'a> {
     }
 }
 
-/// Take `mutex`, recovering a guard a panicking thread poisoned.
+const SPIN_ATTEMPTS: usize = 1024;
+
+/// Take `mutex`, spinning briefly before parking and recovering a guard a
+/// panicking thread poisoned.
 ///
 /// This is the crate's lock policy and every lock site goes through it. C has
 /// no poisoning concept, so a thread that died mid operation left the mutex
@@ -524,6 +530,16 @@ impl<'a> PageFtlLock<'a> {
 /// collector can poison a lock here. `page_core::close` logs that thread's
 /// result and discards its checkpoint.
 fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    for _ in 0..SPIN_ATTEMPTS {
+        match mutex.try_lock() {
+            Ok(guard) => return guard,
+            Err(TryLockError::WouldBlock) => core::hint::spin_loop(),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                pr_warn!("a page FTL lock was poisoned by a panicking thread");
+                return poisoned.into_inner();
+            }
+        }
+    }
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
@@ -558,6 +574,32 @@ mod tests {
         assert_eq!(pgftl.map_entries(), total / DEVICE_PAGE_SIZE + 1);
         assert_eq!(pgftl.lpn(DEVICE_PAGE_SIZE + 7), 1);
         assert_eq!(pgftl.page_offset(DEVICE_PAGE_SIZE + 7), 7);
+    }
+
+    #[test]
+    fn lock_spin_then_park_hands_off_and_recovers_poison() {
+        let mutex = std::sync::Arc::new(Mutex::new(()));
+        let guard = mutex.lock().expect("take the lock");
+        let contender = {
+            let mutex = std::sync::Arc::clone(&mutex);
+            std::thread::spawn(move || {
+                let _guard = lock_recover(&mutex);
+            })
+        };
+        std::thread::yield_now();
+        drop(guard);
+        contender.join().expect("the contender finishes");
+
+        let poisoned = std::sync::Arc::new(Mutex::new(()));
+        let poisoner = {
+            let poisoned = std::sync::Arc::clone(&poisoned);
+            std::thread::spawn(move || {
+                let _guard = poisoned.lock().expect("take the lock");
+                panic!("poison the lock");
+            })
+        };
+        assert!(poisoner.join().is_err());
+        drop(lock_recover(&poisoned));
     }
 
     #[test]
