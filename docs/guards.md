@@ -174,8 +174,8 @@ Five jobs run on every pull request, and Codacy runs a sixth check.
 | `build-and-test-x86_64` | header analysis, the C consumer, clippy |
 | `bluedbm-feature` | the BlueDBM counter bound and the erase path |
 | `zone-emulator` | the libzbd build and the zoned paths against a real device |
-| `loom-model` | a lost wakeup in the completion handshake |
-| `miri` | a pointer tag that outlives the borrow it came from |
+| `concurrency-checker` | a lost wakeup in the completion handshake |
+| `memory-safety-checker` | a pointer tag outliving its borrow |
 | Codacy | markdownlint over the documentation |
 
 `build-and-test-x86_64` (`.github/workflows/build.yml:10-106`) runs `make
@@ -201,17 +201,19 @@ catches what the first job cannot: a break in the libzbd binding or in the
 zoned request path, neither of which can run without the library and a zoned
 device.
 
-`loom-model` (`.github/workflows/build.yml:220-230`) runs `make cargo-loom`,
-which builds the crate with `--cfg loom` and puts Loom in place of the thread
-scheduler. The model tests drive `completion::finish` and `completion::wait`,
+`concurrency-checker` (`.github/workflows/build.yml:227-241`)
+runs `make cargo-loom`, which builds the crate with `--cfg loom` and puts
+Loom in place of the thread scheduler. The model tests drive
+`completion::finish` and `completion::wait`,
 the same functions `read_end_rq` and `read_page` call, so the interleavings
 Loom explores are the production ones. Storing the finished word outside the
 lock deadlocks the model, which is what makes the job worth its minutes.
 
-`miri` (`.github/workflows/build.yml:238-247`) installs nightly with the Miri
-component and runs `make cargo-miri`, which puts the page FTL paths (read,
-write, GC, map, core and interface) and the container, module and bit helpers
-under Miri with Tree Borrows. It catches a raw pointer used outside the borrow
+`memory-safety-checker` (`.github/workflows/build.yml:243-256`)
+installs nightly with the Miri component and runs `make cargo-miri`, which
+puts the page FTL paths (read, write, GC, map, core and interface) and the
+container, module and bit helpers under Miri with Tree Borrows. It catches a
+raw pointer used outside the borrow
 it came from, which is the shape of every buffer handoff these paths make. The
 `device::` tests are not in the loop.
 

@@ -228,7 +228,7 @@ jobs:
   # and a lost wakeup hangs the caller rather than failing a test. Loom replaces
   # the scheduler, so the same `finish` and `wait` the device callbacks run are
   # explored over every interleaving. No extra tooling beyond the pin.
-  loom-model:
+  concurrency-checker:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v3
@@ -244,7 +244,7 @@ jobs:
   # completion callback. Miri with Tree Borrows catches a tag that outlives the
   # borrow it came from, which no test can see. The `device::` tests are not
   # measured there yet.
-  miri:
+  memory-safety-checker:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v3
