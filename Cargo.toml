@@ -45,6 +45,7 @@ legacy-random = []
 # that needs libmemio / libzbd / libnand. Full implementations land once the
 # hardware is available.
 bluedbm = []
+file = []
 raspberry = []
 zone = []
 

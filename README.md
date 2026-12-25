@@ -6,7 +6,7 @@
 A page-mapping NAND flash translation layer for Linux userspace, written in
 Rust. C and C++ programs link one static library, `libftl_rust.a`, through the
 headers in `include/`. The device backend is pluggable: a ramdisk by default,
-with zoned, bluedbm and raspberry backends behind cargo features.
+with file, zoned, bluedbm and raspberry backends behind cargo features.
 
 ## Structure
 
@@ -20,6 +20,7 @@ flowchart TB
         ftl["ftl: page core, interface, read, write, gc, map"]
         device["device: geometry and backend table"]
         ramdisk["ramdisk (in-memory, default)"]
+        file["file (persistent, feature)"]
         zone["zone (feature)"]
         bluedbm["bluedbm (feature)"]
         raspberry["raspberry (feature)"]
@@ -33,6 +34,7 @@ flowchart TB
         ftl --> shared
         ftl --> crc
         device --> ramdisk
+        device --> file
         device --> zone
         device --> bluedbm
         device --> raspberry
@@ -47,7 +49,7 @@ flowchart TB
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Rust crate: device layer, four backends, page FTL |
+| `src/` | Rust crate: device layer, five backends, page FTL |
 | `include/` | C ABI headers |
 | `ftl.yaml` | GC tuning and per-backend geometry |
 | `tools/` | generator from `ftl.yaml` and its tests |
@@ -78,6 +80,7 @@ says what each switch enables:
 
 | Switch | Effect |
 | --- | --- |
+| `USE_FILE_DEVICE=1` | file-backed persistent device, no extra library |
 | `USE_ZONE_DEVICE=1` | zoned backend, needs `libzbd` |
 | `USE_BLUEDBM_DEVICE=1` | bluedbm backend, needs `libmemio` |
 | `USE_RASPBERRY_DEVICE=1` | raspberry backend, needs `libnand` and `wiringPi` |
@@ -98,10 +101,11 @@ gcc -I/usr/local/include/ftl -DFTL_BACKEND_RAMDISK consumer.c \
     -L/usr/local/lib -lftl_rust -lm -lpthread
 ```
 
-Pass the `FTL_BACKEND_*` macro (`RAMDISK`, `ZONE`, `BLUEDBM` or `RASPBERRY`)
-that matches the archive. Leaving it out selects the bluedbm geometry, which
-does not match the default build. Add the backend library to the link line too:
-`-lzbd` for zone, `-lmemio` for bluedbm, or `-lnand -lwiringPi` for raspberry.
+Pass the `FTL_BACKEND_*` macro (`RAMDISK`, `FILE`, `ZONE`, `BLUEDBM` or
+`RASPBERRY`) that matches the archive. Leaving it out selects the bluedbm
+geometry, which does not match the default build. Add the backend library to
+the link line too: `-lzbd` for zone, `-lmemio` for bluedbm, or
+`-lnand -lwiringPi` for raspberry. The file backend needs no extra library.
 `make consumer-check` compiles and runs a consumer against a staging install.
 
 `make install` depends on the archive, so it runs cargo. Run it as root only

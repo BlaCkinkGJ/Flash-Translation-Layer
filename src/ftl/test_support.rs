@@ -124,6 +124,7 @@ impl Fixture {
                 read: Some(failing_read),
                 erase: None,
                 close: None,
+                flush: None,
             },
             body,
         )
@@ -142,6 +143,7 @@ impl Fixture {
                 read: None,
                 erase: Some(failing_erase),
                 close: None,
+                flush: None,
             },
             body,
         )
@@ -163,6 +165,7 @@ impl Fixture {
             read: ops.read.or(real.read),
             erase: ops.erase.or(real.erase),
             close: real.close,
+            flush: ops.flush.or(real.flush),
         };
         (*self.dev).d_op = &broken;
         let ret = body(self);
@@ -273,7 +276,7 @@ impl CoreFixture {
             assert_eq!(open_device(dev), 0);
             (*dev).info.nr_bus = 1;
             (*dev).info.nr_chips = 1;
-            (*dev).info.package.nr_blocks = nr_segments;
+            (*dev).info.package.nr_blocks = nr_segments + crate::ftl::journal::RESERVED_SEGMENTS;
             (*dev).info.package.block.nr_pages = pages_per_segment;
         }
 
@@ -288,6 +291,7 @@ impl CoreFixture {
             read: real.read,
             erase: real.erase,
             close: real.close,
+            flush: real.flush,
         }));
         unsafe { (*dev).d_op = ops };
 
@@ -329,6 +333,7 @@ impl CoreFixture {
             read: Some(failing_read),
             erase: real.erase,
             close: real.close,
+            flush: real.flush,
         };
         self.with_ops(&broken, body)
     }

@@ -1,40 +1,39 @@
-//! Page FTL core lifecycle, checkpoint and request dispatch, ported from
+//! Page FTL core lifecycle, journal recovery and request dispatch, ported from
 //! `ftl/page/page-core.c`.
 //!
 //! [`open`], [`close`] and [`submit_request`] mirror C's `page_ftl_open`,
 //! `page_ftl_close` and `page_ftl_submit_request`. The statics mirror the
 //! file's: `alloc_bitmap`, `init_segment`, `init_map`, the GC thread's
-//! `gc_thread_iteration` turn and `gc_pass` body, and `checkpoint_save` /
-//! `checkpoint_load`. C's `page_ftl_segment_data_init` lives here as
-//! [`segment_data_init`], which [`crate::ftl::page_gc`] calls.
-//! `page_ftl_free_segments` and `page_ftl_init_bus_lock` have no port: the
-//! buffers are owned here and the lock array is deleted (see the deviations in
-//! [`crate::ftl`]).
+//! `gc_thread_iteration` turn and `gc_pass` body. C's
+//! `page_ftl_segment_data_init` lives here as [`segment_data_init`], which
+//! [`crate::ftl::page_gc`] calls. `page_ftl_free_segments` and
+//! `page_ftl_init_bus_lock` have no port: the buffers are owned here and the
+//! lock array is deleted (see the deviations in [`crate::ftl`]).
+//!
+//! [`open`] recovers the newest on-device checkpoint and journal through
+//! [`crate::ftl::journal`], and [`close`] compacts the journal into a new
+//! checkpoint before releasing the state.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int};
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::collections::HashSet;
-use std::ffi::CStr;
 use std::io;
-use std::io::Read;
-use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(test)]
 use crate::bits;
-use crate::crc32;
-use crate::device::{device_address, device_request, DeviceDirection, PADDR_EMPTY};
+#[cfg(test)]
+use crate::device::device_address;
+use crate::device::{device_request, DeviceDirection, PADDR_EMPTY};
+use crate::ftl::journal;
 use crate::ftl::page_gc;
 use crate::ftl::page_read;
 use crate::ftl::page_write;
 use crate::ftl::{PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
 use crate::{pr_debug, pr_err, pr_warn};
-
-/// C's `CRC32_INIT` (`include/crc32.h:9`), the seed of the checkpoint's
-/// checksum.
-const CRC32_INIT: u32 = 0xFFFF_FFFF;
 
 /// C's `req.tv_sec = 1` (`ftl/page/page-core.c:35`), the pause between two GC
 /// thread turns.
@@ -77,41 +76,6 @@ fn gc_stop_requested(key: usize) -> bool {
     gc_thread_stop()
         .as_ref()
         .is_some_and(|stops| stops.contains(&key))
-}
-
-/// Checkpoint file magic, `PFTC` read as a little endian word.
-const CHECKPOINT_MAGIC: u32 = 0x5046_5443;
-
-/// Checkpoint layout version, so a later format can reject an older file
-/// instead of misreading it.
-const CHECKPOINT_VERSION: u32 = 1;
-
-/// Offset of the CRC32 field inside the header.
-const CHECKPOINT_CRC_OFFSET: usize = 4 + 4 + 8 + 8 + 8 + 8;
-
-/// Bytes before the body: magic, version, `alloc_segnum`, the segment count,
-/// the pages per segment, the entry count and the CRC32 of the whole file
-/// except that field.
-///
-/// The geometry is part of the file because the entry count alone does not
-/// identify the device it came from: a `1 x 8` and a `2 x 4` device share an
-/// entry count, and applying one device's entries to the other would place them
-/// in the wrong segment.
-const CHECKPOINT_HEADER_BYTES: usize = CHECKPOINT_CRC_OFFSET + 4;
-
-/// The checkpoint file of the device called `name`, or `None` when the caller
-/// passed no name and the FTL therefore persists nothing.
-fn checkpoint_path(name: *const c_char) -> Option<Box<str>> {
-    if name.is_null() {
-        return None;
-    }
-    // SAFETY: `open` documents `name` as NULL or a NUL terminated string, and
-    // the null check above handles the first case.
-    let name = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
-    if name.is_empty() {
-        return None;
-    }
-    Some(format!("{name}.ckpt").into_boxed_str())
 }
 
 /// C's `BITS_TO_UINT64_ALIGN` (`include/bits.h:17`): the bytes one bitmap of
@@ -223,7 +187,7 @@ pub fn submit_request(pgftl: &mut PageFtl, request: &mut device_request) -> io::
 /// [`PAGE_FTL_GC_RATIO`] of the segments. `page_ftl_do_gc` never reads its
 /// request, so this builds one per pass where C reused one.
 fn gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
-    let total_pages = pgftl.dev().total_pages();
+    let total_pages = pgftl.user_segments() * pgftl.dev().pages_per_segment();
     let free_pages = pgftl.free_pages();
     if free_pages as f64 > total_pages as f64 * PAGE_FTL_GC_THRESHOLD {
         return Ok(0);
@@ -297,327 +261,6 @@ fn gc_thread_main(target: GcThreadTarget) {
     }
 }
 
-/// Save `pgftl`'s L2P table and segment state to `path`.
-///
-/// Layout, little endian: magic, version, `alloc_segnum`, segment count, pages
-/// per segment, entry count, CRC32 of everything but that field, then one
-/// `uint32_t` per L2P slot and one free page count per segment. Storing the
-/// geometry refuses a checkpoint from a device with the same page count but a
-/// different split.
-fn checkpoint_save(pgftl: &PageFtl, path: &str) -> io::Result<()> {
-    let entries = pgftl.map_entries();
-    let nr_segments = pgftl.dev().nr_segments();
-    let pages_per_segment = pgftl.dev().pages_per_segment();
-    let body_bytes = entries * size_of::<u32>() + nr_segments * size_of::<u32>();
-    let mut buffer = Vec::with_capacity(CHECKPOINT_HEADER_BYTES + body_bytes);
-
-    buffer.extend_from_slice(&CHECKPOINT_MAGIC.to_le_bytes());
-    buffer.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
-    buffer.extend_from_slice(&pgftl.alloc_segnum.to_le_bytes());
-    buffer.extend_from_slice(&(nr_segments as u64).to_le_bytes());
-    buffer.extend_from_slice(&(pages_per_segment as u64).to_le_bytes());
-    buffer.extend_from_slice(&(entries as u64).to_le_bytes());
-    buffer.extend_from_slice(&0u32.to_le_bytes());
-    for entry in &pgftl.trans_map[..entries] {
-        buffer.extend_from_slice(&entry.to_le_bytes());
-    }
-    for segment in &pgftl.segments[..nr_segments] {
-        // Programmed pages are the prefix below the free count, so the count
-        // rebuilds `use_bits`. Clamped to that range: the load refuses a file
-        // outside it, and a broken counter must not make the whole file
-        // unreadable.
-        let free = segment.free_pages().clamp(0, pages_per_segment as i32);
-        buffer.extend_from_slice(&(free as u32).to_le_bytes());
-    }
-
-    let crc = checkpoint_crc(
-        &buffer[..CHECKPOINT_CRC_OFFSET],
-        &buffer[CHECKPOINT_HEADER_BYTES..],
-    );
-    buffer[CHECKPOINT_CRC_OFFSET..CHECKPOINT_HEADER_BYTES].copy_from_slice(&crc.to_le_bytes());
-
-    // Atomic replacement: write a sibling, then rename over the target, so a
-    // crash or full disk cannot destroy the last good copy. The temporary is
-    // removed on a failed write and left for the next save on a failed rename.
-    let temporary = format!("{path}.tmp");
-    let result = (|| -> io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&buffer)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-/// The checkpoint checksum: `before_crc` is the header up to the checksum
-/// field, `body` everything after it. `crc32`'s incremental form takes the
-/// previous result with its final xor undone (`src/crc32.rs`).
-fn checkpoint_crc(before_crc: &[u8], body: &[u8]) -> u32 {
-    // SAFETY: both slices are live for the duration of their calls.
-    let crc = unsafe {
-        crc32::crc32(
-            before_crc.as_ptr() as *const c_void,
-            before_crc.len(),
-            CRC32_INIT,
-        )
-    };
-    // SAFETY: `body` is live for the duration of this call.
-    unsafe {
-        crc32::crc32(
-            body.as_ptr() as *const c_void,
-            body.len(),
-            crc ^ 0xFFFF_FFFF,
-        )
-    }
-}
-
-/// Load the checkpoint at `path` into `pgftl`.
-///
-/// Returns `false` for a missing, foreign, truncated, oversized or
-/// inconsistent file: wrong magic or version, another geometry or entry count,
-/// a bad checksum, an allocation cursor or free page count outside range, or an
-/// entry the mapping cannot honour. Each leaves the empty mapping in place,
-/// which is C's start state, since C never fails `page_ftl_open` for a storage
-/// problem (`ftl/page/page-core.c:238`).
-///
-/// The checksum covers the header and body, so a corrupted `alloc_segnum` is
-/// caught. The body is read only after the header's geometry and entry count
-/// are checked against the device, so a foreign file cannot size an allocation
-/// here.
-///
-/// # Errors
-/// The read error when the file exists but cannot be read.
-fn checkpoint_load(pgftl: &mut PageFtl, path: &str) -> io::Result<bool> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-
-    let mut header = [0u8; CHECKPOINT_HEADER_BYTES];
-    match file.read_exact(&mut header) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-            pr_warn!("checkpoint {} is shorter than its header", path);
-            return Ok(false);
-        }
-        Err(err) => return Err(err),
-    }
-    let word = |offset: usize| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
-    let long = |offset: usize| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
-
-    if word(0) != CHECKPOINT_MAGIC {
-        pr_warn!("checkpoint {} has a foreign magic", path);
-        return Ok(false);
-    }
-    if word(4) != CHECKPOINT_VERSION {
-        pr_warn!(
-            "checkpoint {} has version {} (expected {})",
-            path,
-            word(4),
-            CHECKPOINT_VERSION
-        );
-        return Ok(false);
-    }
-    let alloc_segnum = long(8);
-    let nr_segments = long(16);
-    let pages_per_segment = long(24);
-    let nr_entries = long(32);
-    let stored_crc = word(CHECKPOINT_CRC_OFFSET);
-
-    let entries = pgftl.map_entries();
-    let segments = pgftl.dev().nr_segments();
-    let pages = pgftl.dev().pages_per_segment();
-    if nr_segments != segments as u64 || pages_per_segment != pages as u64 {
-        pr_warn!(
-            "checkpoint {} holds a {} x {} device (expected {} x {})",
-            path,
-            nr_segments,
-            pages_per_segment,
-            segments,
-            pages
-        );
-        return Ok(false);
-    }
-    if nr_entries != entries as u64 {
-        pr_warn!(
-            "checkpoint {} holds {} entries (expected {})",
-            path,
-            nr_entries,
-            entries
-        );
-        return Ok(false);
-    }
-
-    // Both sizes come from the device, never the file, so the body read cannot
-    // be enlarged by the file it checks.
-    let entries_bytes = entries * size_of::<u32>();
-    let frees_bytes = segments * size_of::<u32>();
-    let expected = CHECKPOINT_HEADER_BYTES + entries_bytes + frees_bytes;
-    if file.metadata()?.len() != expected as u64 {
-        pr_warn!("checkpoint {} is not {} bytes long", path, expected);
-        return Ok(false);
-    }
-    let mut body = vec![0u8; entries_bytes + frees_bytes];
-    if let Err(err) = file.read_exact(&mut body) {
-        pr_warn!("checkpoint {} cannot be read ({})", path, err);
-        return Ok(false);
-    }
-
-    if checkpoint_crc(&header[..CHECKPOINT_CRC_OFFSET], &body) != stored_crc {
-        pr_warn!("checkpoint {} checksum mismatch", path);
-        return Ok(false);
-    }
-    if alloc_segnum >= nr_segments {
-        pr_warn!(
-            "checkpoint {} allocates segment {} of {}",
-            path,
-            alloc_segnum,
-            nr_segments
-        );
-        return Ok(false);
-    }
-    let mut free_pages = Vec::with_capacity(segments);
-    for segnum in 0..segments {
-        let offset = entries_bytes + segnum * size_of::<u32>();
-        let free = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap());
-        if free > pages as u32 {
-            pr_warn!(
-                "checkpoint {} frees {} pages of segment {} (max {})",
-                path,
-                free,
-                segnum,
-                pages
-            );
-            return Ok(false);
-        }
-        free_pages.push(free);
-    }
-
-    for (lpn, slot) in pgftl.trans_map[..entries].iter_mut().enumerate() {
-        let offset = lpn * size_of::<u32>();
-        *slot = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap());
-    }
-    pgftl.alloc_segnum = alloc_segnum;
-    restore_segments(pgftl, &free_pages);
-
-    Ok(true)
-}
-
-/// Install a loaded L2P table and the per-segment free page counts.
-///
-/// `use_bits` is rebuilt from the free counts, not the mapping. A page an
-/// overwrite invalidated is still programmed until the erase
-/// (`ftl/page/page-write.c:43-47`), so the mapping alone would present it as
-/// free and the next allocation would program it twice. Programmed pages are
-/// the prefix below `pages_per_segment - free`: the allocator takes the lowest
-/// zero bit and only an erase clears a bit.
-///
-/// The walk then fills the GC `lpn_list`s and valid counters, dropping an entry
-/// outside the segment array, on an unprogrammed page, or when an earlier entry
-/// claimed the page. C drops nothing, having no recovery. The last case needs
-/// the set below: two entries on one page would count it twice and send the
-/// collector after a segment that does not hold the pages it claims.
-fn restore_segments(pgftl: &mut PageFtl, free_pages: &[u32]) {
-    let pages_per_segment = pgftl.dev().pages_per_segment();
-    let nr_segments = pgftl.dev().nr_segments();
-    let mut claimed = HashSet::new();
-
-    for (segnum, free) in free_pages.iter().enumerate() {
-        segment_data_init(pgftl, segnum);
-        let programmed = pages_per_segment as u32 - free;
-        let segment = &mut pgftl.segments[segnum];
-        segment.nr_free_pages.store(*free as i32, Ordering::SeqCst);
-        for page in 0..programmed as u64 {
-            bits::set_bit(&mut segment.use_bits, page);
-        }
-    }
-
-    for lpn in 0..pgftl.map_entries() {
-        let paddr = pgftl.trans_map[lpn];
-        if paddr == PADDR_EMPTY {
-            continue;
-        }
-        let address = device_address::from(paddr);
-        let segnum = address.block() as usize;
-        let programmed = if segnum < nr_segments {
-            pages_per_segment as u32 - free_pages[segnum]
-        } else {
-            0
-        };
-        let page = address.segment_page();
-        if segnum >= nr_segments || page >= programmed {
-            pr_warn!("checkpoint entry {} points outside a programmed page", lpn);
-            pgftl.trans_map[lpn] = PADDR_EMPTY;
-            continue;
-        }
-        if !claimed.insert(paddr) {
-            pr_warn!("checkpoint entry {} repeats page {}", lpn, paddr);
-            pgftl.trans_map[lpn] = PADDR_EMPTY;
-            continue;
-        }
-
-        let segment = &mut pgftl.segments[segnum];
-        segment.nr_valid_pages.fetch_add(1, Ordering::SeqCst);
-        segment.lpn_list.push(lpn);
-    }
-}
-
-/// Apply the checkpoint `name` names, if any. A failure is C's start state plus
-/// a warning: an unreadable checkpoint must not fail a valid open.
-fn load_checkpoint(pgftl: &mut PageFtl, name: *const c_char) {
-    let Some(path) = checkpoint_path(name) else {
-        return;
-    };
-    match checkpoint_load(pgftl, &path) {
-        Ok(true) => pr_debug!("checkpoint {} loaded", path),
-        Ok(false) => pr_debug!("no checkpoint at {}", path),
-        Err(err) => pr_warn!(
-            "checkpoint {} cannot be read ({}), starting from an empty mapping",
-            path,
-            err
-        ),
-    }
-}
-
-/// Write the checkpoint `open` recorded in `pgftl`, if any.
-///
-/// Nothing is written when the FTL has no mapping table, which is the case when
-/// `open` failed before the table was allocated. A failed write is logged and
-/// ignored: an unwritable directory must not fail a successful close.
-fn save_checkpoint(pgftl: &mut PageFtl) {
-    if pgftl.trans_map.is_empty() {
-        return;
-    }
-    let Some(path) = pgftl.checkpoint.take() else {
-        return;
-    };
-    match checkpoint_save(pgftl, &path) {
-        Ok(()) => pr_debug!("checkpoint {} saved", path),
-        Err(err) => pr_warn!("checkpoint {} cannot be written ({})", path, err),
-    }
-}
-
-/// Drop the checkpoint file, so the next `open` starts from C's empty mapping
-/// instead of the state a broken run left behind. C has no recovery
-/// (`ftl/page/page-core.c:238`). Taking the path out of the FTL keeps a later
-/// `save_checkpoint` from writing one.
-fn discard_checkpoint(pgftl: &mut PageFtl) {
-    let Some(path) = pgftl.checkpoint.take() else {
-        return;
-    };
-    match std::fs::remove_file(&*path) {
-        Ok(()) => pr_warn!("checkpoint {} discarded, the next open starts empty", path),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            pr_debug!("checkpoint {} is already gone", path)
-        }
-        Err(err) => pr_warn!("checkpoint {} cannot be removed ({})", path, err),
-    }
-}
-
 /// C's `page_ftl_open` (`ftl/page/page-core.c:240`): bring an FTL up on its
 /// `dev`.
 ///
@@ -641,7 +284,11 @@ pub unsafe fn open(pgftl: *mut PageFtl, name: *const c_char, flags: c_int) -> c_
 /// # Safety
 /// Same pointer and string contract as [`open`], without the thread lifetime.
 #[cfg(test)]
-unsafe fn open_without_collector(pgftl: *mut PageFtl, name: *const c_char, flags: c_int) -> c_int {
+pub(crate) unsafe fn open_without_collector(
+    pgftl: *mut PageFtl,
+    name: *const c_char,
+    flags: c_int,
+) -> c_int {
     open_impl(pgftl, name, flags, false)
 }
 
@@ -662,9 +309,7 @@ unsafe fn open_impl(
 
     let key = pgftl as usize;
     clear_gc_stop(key);
-    let checkpoint = checkpoint_path(name);
     if !spawn_collector {
-        (*pgftl).checkpoint = checkpoint;
         return 0;
     }
     // C's `pthread_create`. The spawn error's errno is C's `status`, reported
@@ -681,7 +326,6 @@ unsafe fn open_impl(
             // while the owner writes these fields.
             let _guard = crate::ftl::lock_recover(&(*pgftl).mutex);
             (*pgftl).gc_thread = Some(handle);
-            (*pgftl).checkpoint = checkpoint;
             0
         }
         Err(err) => {
@@ -723,6 +367,16 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
         return -libc::EINVAL;
     }
 
+    if pgftl.dev().nr_segments() <= journal::RESERVED_SEGMENTS {
+        pr_err!(
+            "device has {} segments, need more than {} for journal and checkpoints",
+            pgftl.dev().nr_segments(),
+            journal::RESERVED_SEGMENTS
+        );
+        return -libc::EINVAL;
+    }
+    pgftl.reserved_segments = journal::RESERVED_SEGMENTS;
+
     let mut err = init_map(pgftl);
     if err != 0 {
         return err;
@@ -741,8 +395,16 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
     pgftl.gc_seg_bits = gc_seg_bits;
 
     pgftl.o_flags = flags;
-    load_checkpoint(pgftl, name);
-    0
+    match journal::recover(pgftl) {
+        Ok(state) => {
+            pgftl.journal = Some(state);
+            0
+        }
+        Err(err) => {
+            pr_err!("page FTL recovery failed ({})", err);
+            -(err.raw_os_error().unwrap_or(libc::EIO))
+        }
+    }
 }
 
 /// C's `open` exception path: release what the call allocated and report
@@ -754,12 +416,12 @@ fn open_failed(pgftl: *mut PageFtl, err: c_int) -> c_int {
     err
 }
 
-/// C's `page_ftl_close` (`ftl/page/page-core.c:414`): save the checkpoint,
-/// stop the GC thread, release every allocation and close the device.
+/// C's `page_ftl_close` (`ftl/page/page-core.c:414`): compact the journal into
+/// a checkpoint, stop the GC thread, release every allocation and close the
+/// device.
 ///
-/// A panicked collector left the mapping half updated, so this closes on an
-/// empty mapping instead: log the panic, remove the checkpoint, and let the
-/// next `open` start with nothing mapped, as C's always does.
+/// A panicked collector left the mapping half updated, so this close skips the
+/// checkpoint and leaves the durable journal for recovery.
 ///
 /// Returns the device's result, and 0 when there is no device to close.
 ///
@@ -789,14 +451,17 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     let pgftl = &mut *pgftl;
 
     if collector_panicked {
-        // The panic makes the mapping untrustworthy: a pass that died mid way
-        // can leave a half updated bitmap, free count or cursor, which the next
-        // `open` would believe. C saves nothing, so the file goes and the next
-        // open starts empty.
-        pr_err!("the garbage collection thread panicked, discarding the checkpoint");
-        discard_checkpoint(pgftl);
+        pr_err!("the garbage collection thread panicked, leaving the journal for recovery");
     } else {
-        save_checkpoint(pgftl);
+        let dirty = pgftl
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.dirty && !journal.broken);
+        if dirty {
+            if let Err(err) = journal::compact(pgftl) {
+                pr_warn!("checkpoint compaction on close failed ({})", err);
+            }
+        }
     }
 
     // C's `page_ftl_free_segments` and four `free` calls
@@ -807,6 +472,8 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     pgftl.trans_map = Vec::new();
     pgftl.gc_list = Vec::new();
     pgftl.gc_seg_bits = Vec::new();
+    pgftl.journal = None;
+    pgftl.reserved_segments = 0;
 
     // SAFETY: `dev` is non-null on the left of the condition, and a non-null
     // `d_op` points at the backend's vtable.
@@ -889,29 +556,16 @@ mod tests {
     use super::*;
     use crate::device::{Request, DEVICE_PAGE_SIZE};
     use crate::ftl::test_support::{self, CoreFixture};
-    use core::sync::atomic::AtomicUsize;
+    use core::ffi::c_void;
 
-    /// Two segments of four pages: small enough that a write and an overwrite
-    /// reach the collection queue.
+    /// Two user segments of four pages, plus the three reserved journal
+    /// segments, small enough that a write and an overwrite reach the queue.
     const NR_SEGMENTS: usize = 2;
     const PAGES_PER_SEGMENT: usize = 4;
     /// Payload length every dispatch test uses.
     const LEN: usize = 16;
     /// The flag pair C's callers pass, `page-interface.c:192`.
     const FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
-
-    /// A unique device name in the temporary directory. The ramdisk ignores the
-    /// name, so only the checkpoint file lands there.
-    fn checkpoint_name(tag: &str) -> String {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        format!(
-            "{}/ftl-page-core-{}-{}-{}",
-            std::env::temp_dir().display(),
-            std::process::id(),
-            tag,
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        )
-    }
 
     /// A request the dispatch can drive. `data` must outlive the call.
     fn request(flag: DeviceDirection, sector: usize, data: &mut [u8]) -> Request {
@@ -922,45 +576,6 @@ mod tests {
         request.data = data.as_mut_ptr() as *mut c_void;
         request.end_rq = None;
         request
-    }
-
-    /// The bytes of a checkpoint holding `mapping` and per-segment `free_pages`,
-    /// checksummed the way [`checkpoint_save`] does. `nr_segments` and
-    /// `pages_per_segment` are the file's claim, so a test can pass a geometry
-    /// the device it loads into does not have.
-    fn checkpoint_image(
-        nr_segments: u64,
-        pages_per_segment: u64,
-        alloc_segnum: u64,
-        mapping: &[u32],
-        free_pages: &[u32],
-    ) -> Vec<u8> {
-        let mut buffer = Vec::new();
-        buffer.extend_from_slice(&CHECKPOINT_MAGIC.to_le_bytes());
-        buffer.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
-        buffer.extend_from_slice(&alloc_segnum.to_le_bytes());
-        buffer.extend_from_slice(&nr_segments.to_le_bytes());
-        buffer.extend_from_slice(&pages_per_segment.to_le_bytes());
-        buffer.extend_from_slice(&(mapping.len() as u64).to_le_bytes());
-        buffer.extend_from_slice(&0u32.to_le_bytes());
-        for entry in mapping {
-            buffer.extend_from_slice(&entry.to_le_bytes());
-        }
-        for free in free_pages {
-            buffer.extend_from_slice(&free.to_le_bytes());
-        }
-        let crc = checkpoint_crc(
-            &buffer[..CHECKPOINT_CRC_OFFSET],
-            &buffer[CHECKPOINT_HEADER_BYTES..],
-        );
-        buffer[CHECKPOINT_CRC_OFFSET..CHECKPOINT_HEADER_BYTES].copy_from_slice(&crc.to_le_bytes());
-        buffer
-    }
-
-    /// A mapping of `NR_SEGMENTS * PAGES_PER_SEGMENT + 1` [`PADDR_EMPTY`]
-    /// entries, the shape a checkpoint for [`opened_fixture`]'s geometry has.
-    fn empty_mapping() -> Vec<u32> {
-        vec![PADDR_EMPTY; NR_SEGMENTS * PAGES_PER_SEGMENT + 1]
     }
 
     /// An opened FTL of [`NR_SEGMENTS`] segments with [`PAGES_PER_SEGMENT`]
@@ -1004,7 +619,10 @@ mod tests {
         // The device is open: its backend filled the store, bad segment bitmap
         // and geometry the FTL then read.
         assert!(!unsafe { (*dev).badseg_bitmap }.is_null());
-        assert_eq!(unsafe { (*dev).info.package.nr_blocks }, NR_SEGMENTS);
+        assert_eq!(
+            unsafe { (*dev).info.package.nr_blocks },
+            NR_SEGMENTS + journal::RESERVED_SEGMENTS
+        );
         assert_eq!(
             unsafe { (*dev).info.package.block.nr_pages },
             PAGES_PER_SEGMENT
@@ -1044,20 +662,31 @@ mod tests {
 
         // A second lifecycle without `O_CREAT`, which C warns about and
         // accepts. The open reinitializes everything the close released.
+        let mut reopened = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
         assert_eq!(
-            unsafe { open(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), libc::O_RDWR) },
+            unsafe {
+                open(
+                    core::ptr::addr_of_mut!(*reopened.pgftl),
+                    ptr::null(),
+                    libc::O_RDWR,
+                )
+            },
             0
         );
         {
-            let mut lock = unsafe { PageFtlLock::acquire(core::ptr::addr_of_mut!(*f.pgftl)) };
+            let mut lock =
+                unsafe { PageFtlLock::acquire(core::ptr::addr_of_mut!(*reopened.pgftl)) };
             let pgftl = lock.get();
             assert_eq!(pgftl.o_flags, libc::O_RDWR);
             assert!(!pgftl.trans_map.is_empty());
             assert!(!pgftl.segments.is_empty());
             assert!(pgftl.gc_thread.is_some());
         }
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        assert!(f.pgftl.trans_map.is_empty());
+        assert_eq!(
+            unsafe { close(core::ptr::addr_of_mut!(*reopened.pgftl)) },
+            0
+        );
+        assert!(reopened.pgftl.trans_map.is_empty());
     }
 
     #[test]
@@ -1086,87 +715,6 @@ mod tests {
         assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*second.pgftl)) }, 0);
         assert!(!gc_stop_requested(second_key));
         assert!(second.pgftl.gc_thread.is_none());
-    }
-
-    #[test]
-    fn a_panicking_collector_discards_the_checkpoint() {
-        // A pass that panics mid way can leave a half updated bitmap, free
-        // count or cursor, so the close that joins it must not persist that
-        // state: it removes the checkpoint and the next open starts from C's
-        // empty mapping (`ftl/page/page-core.c:238`).
-        let name = checkpoint_name("panicked-collector");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-
-        // A healthy checkpoint holding one mapped page, so there is state a
-        // lazy close could persist.
-        let mut mapping = empty_mapping();
-        mapping[0] = device_address::from_segment_page(0, 0).lpn;
-        let image = checkpoint_image(
-            NR_SEGMENTS as u64,
-            PAGES_PER_SEGMENT as u64,
-            0,
-            &mapping,
-            &[PAGES_PER_SEGMENT as u32 - 1, PAGES_PER_SEGMENT as u32],
-        );
-        std::fs::write(&file, &image).unwrap();
-
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe { open(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS) },
-            0
-        );
-        {
-            let mut lock = unsafe { PageFtlLock::acquire(core::ptr::addr_of_mut!(*f.pgftl)) };
-            assert_ne!(
-                lock.get().trans_map[0],
-                PADDR_EMPTY,
-                "the mapping is loaded"
-            );
-        }
-
-        // Stop and join the open's collector, then install a handle that
-        // panics on join, which `close` reports.
-        let key = core::ptr::addr_of!(*f.pgftl) as usize;
-        request_gc_stop(key);
-        let f_ptr = core::ptr::addr_of_mut!(*f.pgftl);
-        let collector = unsafe {
-            let _guard = crate::ftl::lock_recover(&(*f_ptr).mutex);
-            (*f_ptr)
-                .gc_thread
-                .take()
-                .expect("the open spawned the collector")
-        };
-        collector.join().expect("the collector stops cleanly");
-        clear_gc_stop(key);
-        f.pgftl.gc_thread = Some(
-            std::thread::Builder::new()
-                .name("broken-collector".to_string())
-                .spawn(|| panic!("the collector is broken"))
-                .expect("spawn the broken collector"),
-        );
-
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        assert!(
-            !std::path::Path::new(&file).exists(),
-            "the panicked close removed the checkpoint"
-        );
-
-        // The next open finds no file, so the mapping is empty rather than the
-        // one the checkpoint held before the panic.
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        assert!(
-            f.pgftl.trans_map.iter().all(|&entry| entry == PADDR_EMPTY),
-            "the next open starts from an empty mapping"
-        );
-        assert!(f.pgftl.segments.iter().all(use_bits_clear));
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -1478,6 +1026,7 @@ mod tests {
             read: real.read,
             erase: real.erase,
             close: real.close,
+            flush: real.flush,
         };
         let ret = unsafe {
             f.with_ops(&failing, |f| {
@@ -1497,6 +1046,7 @@ mod tests {
             read: None,
             erase: None,
             close: None,
+            flush: None,
         };
         let ret = unsafe {
             f.with_ops(&empty, |f| {
@@ -1526,618 +1076,6 @@ mod tests {
         assert!(f.pgftl.segments.is_empty());
         assert!(f.pgftl.gc_seg_bits.is_empty());
         assert!(f.pgftl.gc_thread.is_none());
-    }
-
-    #[test]
-    fn checkpoint_round_trip_recovers_the_mapping() {
-        let name = checkpoint_name("round-trip");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-        let _ = std::fs::remove_file(&file);
-
-        // Two writes through the dispatch, then a close that saves the mapping.
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        let pgftl = f.pgftl.as_mut();
-        for lpn in 0..2 {
-            let mut payload = vec![0x30 + lpn as u8; LEN];
-            let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
-            assert_eq!(submit_request(pgftl, &mut rq).unwrap(), LEN as isize);
-        }
-        let saved_map = [pgftl.trans_map[0], pgftl.trans_map[1]];
-        let saved_segnum = pgftl.alloc_segnum;
-        let saved = &pgftl.segments[0];
-        let (saved_free, saved_valid, saved_list) = (
-            saved.free_pages(),
-            saved.nr_valid_pages.load(Ordering::SeqCst),
-            saved.lpn_list.len(),
-        );
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        assert!(std::path::Path::new(&file).exists(), "close wrote the file");
-
-        // A fresh FTL on the same name starts from the checkpoint.
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        let pgftl = f.pgftl.as_mut();
-        assert_eq!(pgftl.trans_map[0], saved_map[0]);
-        assert_eq!(pgftl.trans_map[1], saved_map[1]);
-        assert_eq!(pgftl.alloc_segnum, saved_segnum);
-        let recovered = &pgftl.segments[0];
-        assert_eq!(recovered.free_pages(), saved_free);
-        assert_eq!(recovered.nr_valid_pages.load(Ordering::SeqCst), saved_valid);
-        assert_eq!(recovered.lpn_list.len(), saved_list);
-        assert!(!use_bits_clear(recovered), "the used bits are back");
-
-        // The recovered accounting is live: the next write takes a fresh page.
-        let mut payload = vec![0x99u8; LEN];
-        let mut rq = request(DeviceDirection::Write, 2 * DEVICE_PAGE_SIZE, &mut payload);
-        assert_eq!(submit_request(pgftl, &mut rq).unwrap(), LEN as isize);
-        assert_eq!(
-            pgftl.trans_map[2],
-            device_address::from_segment_page(0, 2).lpn
-        );
-        assert_eq!(pgftl.segments[0].free_pages(), PAGES_PER_SEGMENT as i32 - 3);
-        assert_eq!(
-            pgftl.segments[0].nr_valid_pages.load(Ordering::SeqCst),
-            saved_valid + 1
-        );
-
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn checkpoint_keeps_a_programmed_page_out_of_the_allocator() {
-        // An overwrite leaves the replaced page physically programmed but
-        // unmapped: the write path clears only the mapping (`page-write.c:43-47`)
-        // and only the erase reclaims the page. A `use_bits` rebuilt from the
-        // mapping would see it as free and program it a second time, which the
-        // write-once ramdisk refuses and real NAND corrupts.
-        let name = checkpoint_name("programmed");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-        let _ = std::fs::remove_file(&file);
-
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        let pgftl = f.pgftl.as_mut();
-
-        // Fill the first segment, then overwrite its first page: the copy lands
-        // in the second segment and the first keeps four used bits, one unmapped.
-        for lpn in 0..PAGES_PER_SEGMENT {
-            let mut payload = vec![0x40 + lpn as u8; LEN];
-            let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
-            assert_eq!(submit_request(pgftl, &mut rq).unwrap(), LEN as isize);
-        }
-        let mut payload = vec![0xa0u8; LEN];
-        let mut rq = request(DeviceDirection::Write, 0, &mut payload);
-        assert_eq!(submit_request(pgftl, &mut rq).unwrap(), LEN as isize);
-        assert_eq!(
-            pgftl.trans_map[0],
-            device_address::from_segment_page(1, 0).lpn
-        );
-
-        // Fill the second segment so no page is free, leaving the stale page
-        // the only candidate a wrong rebuild could offer.
-        for lpn in PAGES_PER_SEGMENT..2 * PAGES_PER_SEGMENT - 1 {
-            let mut payload = vec![0x60 + lpn as u8; LEN];
-            let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
-            assert_eq!(submit_request(pgftl, &mut rq).unwrap(), LEN as isize);
-        }
-        let first = &pgftl.segments[0];
-        let second = &pgftl.segments[1];
-        assert_eq!(first.free_pages(), 0);
-        assert_eq!(first.nr_valid_pages.load(Ordering::SeqCst), 3);
-        assert_eq!(first.use_bits[0], 0b1111, "all four pages are used");
-        assert_eq!(second.free_pages(), 0);
-        assert_eq!(second.use_bits[0], 0b1111);
-
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        let pgftl = f.pgftl.as_mut();
-
-        // The used bits and the free counts come back as they were, and the
-        // mapping still points at the copy in the second segment.
-        let first = &pgftl.segments[0];
-        let second = &pgftl.segments[1];
-        assert_eq!(first.use_bits[0], 0b1111, "the stale page stays used");
-        assert_eq!(first.free_pages(), 0);
-        assert_eq!(first.nr_valid_pages.load(Ordering::SeqCst), 3);
-        assert_eq!(second.use_bits[0], 0b1111);
-        assert_eq!(second.free_pages(), 0);
-        assert_eq!(second.nr_valid_pages.load(Ordering::SeqCst), 4);
-        assert_eq!(
-            pgftl.trans_map[0],
-            device_address::from_segment_page(1, 0).lpn
-        );
-
-        // Every page of both segments is used, so the allocator refuses the
-        // write: `get_free_page` reports `PADDR_EMPTY` and the write path turns
-        // that into `-EFAULT` (`page-write.c:190-192`). A mapping-based rebuild
-        // would have offered the stale page and the device would refuse the
-        // second program with `-EINVAL`.
-        let mut payload = vec![0x99u8; LEN];
-        let mut rq = request(DeviceDirection::Write, 7 * DEVICE_PAGE_SIZE, &mut payload);
-        assert_eq!(
-            submit_request(pgftl, &mut rq).unwrap_err().raw_os_error(),
-            Some(libc::EFAULT)
-        );
-
-        // Nothing was handed out and nothing was reprogrammed.
-        assert_eq!(pgftl.segments[0].use_bits[0], 0b1111);
-        assert_eq!(pgftl.segments[0].free_pages(), 0);
-        assert_eq!(pgftl.segments[0].nr_valid_pages.load(Ordering::SeqCst), 3);
-        assert_eq!(pgftl.segments[1].use_bits[0], 0b1111);
-        assert_eq!(pgftl.segments[1].free_pages(), 0);
-        assert_eq!(pgftl.trans_map[7], PADDR_EMPTY);
-
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn checkpoint_drops_a_duplicate_physical_page() {
-        // Two entries on one page would count it twice in `nr_valid_pages` and
-        // send the collector after pages the segment does not hold. Only a hand
-        // written file can hold them. The second is dropped like an out of range
-        // entry.
-        let name = checkpoint_name("duplicate");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-
-        let mut mapping = empty_mapping();
-        let shared = device_address::from_segment_page(0, 1).lpn;
-        mapping[1] = shared;
-        mapping[2] = shared;
-        let image = checkpoint_image(
-            NR_SEGMENTS as u64,
-            PAGES_PER_SEGMENT as u64,
-            0,
-            &mapping,
-            &[2, PAGES_PER_SEGMENT as u32],
-        );
-        std::fs::write(&file, &image).unwrap();
-
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-
-        let pgftl = f.pgftl.as_mut();
-        assert_eq!(pgftl.trans_map[1], shared, "the first entry stays");
-        assert_eq!(pgftl.trans_map[2], PADDR_EMPTY, "the repeat is dropped");
-        let segment = &pgftl.segments[0];
-        assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 1);
-        assert_eq!(segment.free_pages(), 2, "the free count stays as it came");
-        assert_eq!(segment.lpn_list.len(), 1);
-
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn checkpoint_rejects_a_file_from_another_geometry() {
-        // Two devices with the same page and entry count but a different split,
-        // 1 x 8 and 2 x 4. One's entries decode in range on the other and would
-        // land in the wrong segment, so the header's geometry must refuse the
-        // file.
-        let name = checkpoint_name("geometry");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-        let _ = std::fs::remove_file(&file);
-
-        // A checkpoint the 1 x 8 device wrote itself.
-        let mut f = CoreFixture::new(1, 8);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        let mut payload = vec![0x77u8; LEN];
-        let mut rq = request(DeviceDirection::Write, 0, &mut payload);
-        assert_eq!(
-            submit_request(f.pgftl.as_mut(), &mut rq).unwrap(),
-            LEN as isize
-        );
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        assert!(std::path::Path::new(&file).exists());
-
-        // A 2 x 4 device must not apply it. Its entry count is the same, so
-        // only the geometry check refuses this file. The geometry is read and
-        // checked before the sizes.
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        let pgftl = f.pgftl.as_mut();
-        for entry in &pgftl.trans_map[..pgftl.map_entries()] {
-            assert_eq!(*entry, PADDR_EMPTY);
-        }
-        assert_eq!(pgftl.alloc_segnum, 0);
-        for segment in &pgftl.segments[..NR_SEGMENTS] {
-            assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32);
-            assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 0);
-        }
-        std::mem::drop(f);
-
-        // The same file resized for the 2 x 4 device: only the geometry check
-        // stands between it and acceptance, since magic, version, entry count
-        // and checksum are all right. It carries a mapping and a cursor so
-        // acceptance would be visible.
-        let mut mapping = empty_mapping();
-        mapping[1] = device_address::from_segment_page(0, 0).lpn;
-        let image = checkpoint_image(1, 8, 0, &mapping, &[3, PAGES_PER_SEGMENT as u32]);
-        assert_eq!(image.len(), CHECKPOINT_HEADER_BYTES + 9 * 4 + 2 * 4);
-        std::fs::write(&file, &image).unwrap();
-
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        assert_eq!(f.pgftl.trans_map[1], PADDR_EMPTY);
-        assert_eq!(f.pgftl.alloc_segnum, 0);
-        assert_eq!(f.pgftl.segments[0].free_pages(), PAGES_PER_SEGMENT as i32);
-
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn checkpoint_validation_falls_back_to_an_empty_mapping() {
-        let name = checkpoint_name("validation");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-
-        // Each file below fails one check, and everything before that check is
-        // right, so the file reaches the branch it is built for.
-        let valid = || {
-            checkpoint_image(
-                NR_SEGMENTS as u64,
-                PAGES_PER_SEGMENT as u64,
-                1,
-                &empty_mapping(),
-                &[PAGES_PER_SEGMENT as u32, PAGES_PER_SEGMENT as u32],
-            )
-        };
-        let mut wrong_version = valid();
-        wrong_version[4..8].copy_from_slice(&(CHECKPOINT_VERSION + 1).to_le_bytes());
-        let mut wrong_entries = valid();
-        wrong_entries[32..40].copy_from_slice(&7u64.to_le_bytes());
-        let mut short_body = valid();
-        short_body.truncate(short_body.len() - size_of::<u32>());
-        let mut oversized = valid();
-        oversized.extend_from_slice(&[0u8; 4096]);
-
-        let cases: Vec<Vec<u8>> = vec![
-            // No file at all.
-            Vec::new(),
-            // A header of zeros has a foreign magic.
-            vec![0u8; CHECKPOINT_HEADER_BYTES],
-            // Shorter than a header, so nothing is read into the body.
-            vec![0u8; 10],
-            // Same page count, another segment and page split.
-            checkpoint_image(1, 8, 0, &empty_mapping(), &[0, 0]),
-            // An allocation cursor at the segment array's end.
-            checkpoint_image(
-                NR_SEGMENTS as u64,
-                PAGES_PER_SEGMENT as u64,
-                NR_SEGMENTS as u64,
-                &empty_mapping(),
-                &[PAGES_PER_SEGMENT as u32, PAGES_PER_SEGMENT as u32],
-            ),
-            // A free page count above the segment's page count.
-            checkpoint_image(
-                NR_SEGMENTS as u64,
-                PAGES_PER_SEGMENT as u64,
-                0,
-                &empty_mapping(),
-                &[PAGES_PER_SEGMENT as u32 + 1, PAGES_PER_SEGMENT as u32],
-            ),
-            wrong_version,
-            wrong_entries,
-            short_body,
-            oversized,
-        ];
-
-        for (index, case) in cases.iter().enumerate() {
-            if case.is_empty() {
-                let _ = std::fs::remove_file(&file);
-            } else {
-                std::fs::write(&file, case).unwrap();
-            }
-            let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-            assert_eq!(
-                unsafe {
-                    open_without_collector(
-                        core::ptr::addr_of_mut!(*f.pgftl),
-                        name_c.as_ptr(),
-                        FLAGS,
-                    )
-                },
-                0
-            );
-            let pgftl = f.pgftl.as_mut();
-            for (lpn, entry) in pgftl.trans_map[..pgftl.map_entries()].iter().enumerate() {
-                assert_eq!(*entry, PADDR_EMPTY, "case {index} entry {lpn}");
-            }
-            assert_eq!(pgftl.alloc_segnum, 0, "case {index}");
-            assert_eq!(
-                pgftl.segments[0].free_pages(),
-                PAGES_PER_SEGMENT as i32,
-                "case {index}"
-            );
-            std::mem::drop(f);
-        }
-
-        // One flipped byte in the body or the header is refused by the checksum,
-        // which also covers the allocation cursor and the mapping.
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        let mut payload = vec![0x77u8; LEN];
-        let mut rq = request(DeviceDirection::Write, 0, &mut payload);
-        assert_eq!(
-            submit_request(f.pgftl.as_mut(), &mut rq).unwrap(),
-            LEN as isize
-        );
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        let whole = std::fs::read(&file).unwrap();
-
-        for offset in [CHECKPOINT_HEADER_BYTES, 8] {
-            let mut damaged = whole.clone();
-            damaged[offset] ^= 0xff;
-            std::fs::write(&file, &damaged).unwrap();
-
-            let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-            assert_eq!(
-                unsafe {
-                    open_without_collector(
-                        core::ptr::addr_of_mut!(*f.pgftl),
-                        name_c.as_ptr(),
-                        FLAGS,
-                    )
-                },
-                0
-            );
-            assert_eq!(f.pgftl.trans_map[0], PADDR_EMPTY, "byte {offset}");
-            assert_eq!(f.pgftl.alloc_segnum, 0, "byte {offset}");
-        }
-
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn checkpoint_restores_in_range_entries_and_drops_the_rest() {
-        // A hand written checkpoint with a correct checksum. Only a file
-        // another producer made reaches this. The port drops entries it cannot
-        // honour: outside the array, on an unprogrammed page, or repeating a
-        // page an earlier entry claimed.
-        let name = checkpoint_name("out-of-range");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-
-        // Segment 0 has three free pages, so one page of it is programmed, and
-        // the entry that is applied takes it.
-        let mut mapping = empty_mapping();
-        let inside = device_address::from_segment_page(0, 0).lpn;
-        let unprogrammed = device_address::from_segment_page(0, 3).lpn;
-        let outside = device_address::from_segment_page(NR_SEGMENTS as u16 + 1, 0).lpn;
-        mapping[1] = inside;
-        mapping[2] = unprogrammed;
-        mapping[3] = outside;
-        mapping[4] = inside;
-
-        let image = checkpoint_image(
-            NR_SEGMENTS as u64,
-            PAGES_PER_SEGMENT as u64,
-            1,
-            &mapping,
-            &[PAGES_PER_SEGMENT as u32 - 1, PAGES_PER_SEGMENT as u32],
-        );
-        std::fs::write(&file, &image).unwrap();
-
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-
-        let pgftl = f.pgftl.as_mut();
-        assert_eq!(pgftl.trans_map[1], inside, "the mapping is applied");
-        assert_eq!(
-            pgftl.trans_map[2], PADDR_EMPTY,
-            "an entry on a page that is not programmed is dropped"
-        );
-        assert_eq!(
-            pgftl.trans_map[3], PADDR_EMPTY,
-            "an entry outside the device is dropped"
-        );
-        assert_eq!(
-            pgftl.trans_map[4], PADDR_EMPTY,
-            "an entry that repeats a page is dropped"
-        );
-        assert_eq!(pgftl.trans_map[0], PADDR_EMPTY);
-        assert_eq!(pgftl.alloc_segnum, 1, "the cursor is applied");
-
-        // The accounting of the entry that was applied is rebuilt, and the
-        // programmed page of segment 0 is marked used.
-        let segment = &pgftl.segments[0];
-        assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32 - 1);
-        assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 1);
-        assert_eq!(segment.lpn_list.len(), 1);
-        assert_eq!(segment.use_bits[0], 0b0001);
-        let empty = &pgftl.segments[1];
-        assert_eq!(empty.free_pages(), PAGES_PER_SEGMENT as i32);
-        assert_eq!(empty.nr_valid_pages.load(Ordering::SeqCst), 0);
-        assert!(empty.lpn_list.is_empty());
-        assert_eq!(empty.use_bits[0], 0);
-
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn checkpoint_keeps_the_previous_file_when_the_next_save_fails() {
-        // The replacement is atomic, so a save that cannot complete leaves the
-        // last good file in place instead of truncating it into an empty
-        // mapping.
-        let name = checkpoint_name("atomic");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-        let temporary = format!("{file}.tmp");
-        let _ = std::fs::remove_file(&file);
-        let _ = std::fs::remove_dir(&temporary);
-
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        let mut payload = vec![0x12u8; LEN];
-        let mut rq = request(DeviceDirection::Write, 0, &mut payload);
-        assert_eq!(
-            submit_request(f.pgftl.as_mut(), &mut rq).unwrap(),
-            LEN as isize
-        );
-        let saved_entry = f.pgftl.trans_map[0];
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        let saved = std::fs::read(&file).unwrap();
-
-        // The next save cannot create its temporary, because that path is a
-        // directory.
-        std::fs::create_dir(&temporary).unwrap();
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        assert_eq!(f.pgftl.trans_map[0], saved_entry, "the load worked");
-
-        // Give this FTL state that differs from the saved file, so a save that
-        // wrote the target directly instead of renaming would leave different
-        // bytes and fail the assertion below.
-        let mut extra = vec![0x34u8; LEN];
-        let mut rq = request(DeviceDirection::Write, DEVICE_PAGE_SIZE, &mut extra);
-        assert_eq!(
-            submit_request(f.pgftl.as_mut(), &mut rq).unwrap(),
-            LEN as isize
-        );
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-
-        // The target still holds the last good checkpoint, byte for byte, and
-        // it still loads.
-        assert_eq!(std::fs::read(&file).unwrap(), saved);
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        assert_eq!(f.pgftl.trans_map[0], saved_entry);
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-
-        let _ = std::fs::remove_dir(&temporary);
-        let _ = std::fs::remove_file(&file);
-    }
-
-    #[test]
-    fn checkpoint_failures_leave_open_and_close_successful() {
-        // A checkpoint nothing can write: the directory does not exist, so the
-        // load is skipped and the save fails without failing the close.
-        let name = format!(
-            "{}/ftl-page-core-{}/image",
-            std::env::temp_dir().display(),
-            std::process::id()
-        );
-        let name_c = std::ffi::CString::new(name).unwrap();
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-
-        // A name that is not valid UTF-8 has no checkpoint path at all.
-        let raw = std::ffi::CString::new(vec![0x80u8, 0xffu8]).unwrap();
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), raw.as_ptr(), FLAGS)
-            },
-            0
-        );
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-
-        // An empty name names no checkpoint either, so the port does not write
-        // a `.ckpt` beside the device it was handed.
-        let empty = std::ffi::CString::new("").unwrap();
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), empty.as_ptr(), FLAGS)
-            },
-            0
-        );
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        assert!(!std::path::Path::new(".ckpt").exists());
-
-        // A checkpoint path that exists but cannot be read, since it is a
-        // directory: the load reports the read error and the save fails. Both
-        // are warnings, so open and close still succeed.
-        let name = checkpoint_name("directory");
-        let name_c = std::ffi::CString::new(name.clone()).unwrap();
-        let file = format!("{name}.ckpt");
-        std::fs::create_dir(&file).unwrap();
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), name_c.as_ptr(), FLAGS)
-            },
-            0
-        );
-        assert_eq!(f.pgftl.trans_map[0], PADDR_EMPTY);
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
-        std::fs::remove_dir(&file).unwrap();
     }
 
     #[test]

@@ -25,6 +25,7 @@ use crate::bits;
 use crate::device::{
     self, device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST,
 };
+use crate::ftl::journal;
 use crate::ftl::page_core;
 use crate::ftl::page_read;
 use crate::ftl::page_write;
@@ -243,15 +244,29 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
         return Err(err);
     }
 
+    let journaled = pgftl.journal.is_some();
+    if journaled {
+        journal::append_erase_begin(pgftl, segnum)?;
+    }
+
     // C: `paddr.lpn = 0; paddr.format.block = (uint16_t)segnum;`.
     let paddr = device_address::from_segment_page(segnum as u16, 0);
     if let Err(err) = segment_erase(pgftl, paddr) {
         pr_err!("do erase failed");
         return Err(err);
     }
+    if journaled {
+        if let Err(err) = journal::flush_device(pgftl) {
+            journal::mark_broken(pgftl);
+            return Err(err);
+        }
+    }
 
     page_core::segment_data_init(pgftl, segnum);
     bits::reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
+    if journaled {
+        journal::append_erase_done(pgftl, segnum)?;
+    }
 
     Ok(())
 }
@@ -276,7 +291,7 @@ pub fn gc_from_list(
     request: &mut device_request,
     gc_ratio: f64,
 ) -> io::Result<isize> {
-    let nr_segments = pgftl.dev().nr_segments();
+    let nr_segments = pgftl.user_segments();
     let nr_gc_segments = (nr_segments as f64 * gc_ratio) as usize;
 
     let mut idx = 0usize;

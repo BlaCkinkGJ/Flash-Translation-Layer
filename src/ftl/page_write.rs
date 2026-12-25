@@ -33,6 +33,7 @@ use crate::bits;
 use crate::device::{
     device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
 };
+use crate::ftl::journal;
 use crate::ftl::page_map;
 use crate::ftl::page_read;
 use crate::ftl::{PageFtl, PageFtlLock};
@@ -225,6 +226,13 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
 
+    if pgftl.journal.is_some() {
+        if let Err(err) = journal::append_reserve(pgftl, paddr) {
+            pr_err!("journal reserve failed");
+            return Err(err);
+        }
+    }
+
     // A whole-page write replaces every byte, so it needs neither a page buffer
     // nor the read for overwrite: the device takes the caller's bytes and the
     // completion callback has nothing to return. A partial write still needs a
@@ -325,6 +333,18 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         }
         let errno = if ret < 0 { -ret as i32 } else { libc::EIO };
         return Err(io::Error::from_raw_os_error(errno));
+    }
+
+    if pgftl.journal.is_some() {
+        if let Err(err) = journal::flush_device(pgftl) {
+            journal::mark_broken(pgftl);
+            pr_err!("device flush after program failed");
+            return Err(err);
+        }
+        if let Err(err) = journal::append_commit(pgftl, lpn, paddr) {
+            pr_err!("journal commit failed");
+            return Err(err);
+        }
     }
 
     update_metadata(pgftl, paddr, sector);
@@ -452,6 +472,7 @@ mod tests {
             read: Some(failing_read),
             erase: unsafe { (*saved).erase },
             close: unsafe { (*saved).close },
+            flush: unsafe { (*saved).flush },
         };
         unsafe { (*f.dev).d_op = &failing };
 
@@ -753,6 +774,7 @@ mod tests {
         read: None,
         erase: None,
         close: None,
+        flush: None,
     };
 
     /// Fails every device read with `EIO`.
@@ -766,6 +788,7 @@ mod tests {
         read: Some(failing_read),
         erase: None,
         close: None,
+        flush: None,
     };
 
     #[test]

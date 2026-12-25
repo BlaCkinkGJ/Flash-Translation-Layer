@@ -265,6 +265,15 @@ impl DeviceOperations for Ramdisk {
         *self.is_used.get() = Vec::new();
         0
     }
+
+    /// The store is memory, so every completed write is already visible.
+    /// Durability across a power loss belongs to a persistent backend.
+    ///
+    /// # Safety
+    /// `dev` is the device this backend was installed into.
+    unsafe fn flush(&self, _dev: *mut device) -> c_int {
+        0
+    }
 }
 
 /// Close the ramdisk, mirroring C's `ramdisk_close`.

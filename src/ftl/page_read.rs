@@ -332,6 +332,10 @@ mod tests {
         unsafe fn close(&self, _dev: *mut device) -> c_int {
             0
         }
+
+        unsafe fn flush(&self, _dev: *mut device) -> c_int {
+            0
+        }
     }
 
     /// A position dependent byte, so a copy from the wrong page or the wrong

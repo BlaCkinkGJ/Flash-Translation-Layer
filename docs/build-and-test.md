@@ -23,6 +23,8 @@ This file holds the normative targets and the backend matrix an agent needs.
 Each optional backend binds its library by hand, so a consumer of that build
 links it too:
 
+- `USE_FILE_DEVICE=1` is the file-backed persistent device and links no extra
+  library.
 - `USE_ZONE_DEVICE=1` needs
   [libzbd](https://github.com/westerndigitalcorporation/libzbd).
 - `USE_BLUEDBM_DEVICE=1` needs
@@ -30,13 +32,13 @@ links it too:
   later, where `memio_trim` takes the erase callback's context.
 - `USE_RASPBERRY_DEVICE=1` needs `libnand` and `wiringPi`.
 
-Each `USE_*_DEVICE` switch enables the cargo feature of the same name (`zone`,
-`bluedbm`, `raspberry`), which selects that backend into the Rust device table
-and names the library it needs in `DEVICE_LIBS`. `USE_DEBUG=1` builds the debug
-cargo profile, `USE_LOG_SILENT=1` silences the info logs (`silent`) and
-`USE_LEGACY_RANDOM=1` takes the legacy generator (`legacy-random`). The
-switches live in the `Makefile`, which is authoritative, and
-[docs/guards.md](guards.md) has the table of what each one enables.
+Each `USE_*_DEVICE` switch enables the cargo feature of the same name (`file`,
+`zone`, `bluedbm`, `raspberry`), which selects that backend into the Rust
+device table and names the library it needs in `DEVICE_LIBS`. `USE_DEBUG=1`
+builds the debug cargo profile, `USE_LOG_SILENT=1` silences the info logs
+(`silent`) and `USE_LEGACY_RANDOM=1` takes the legacy generator
+(`legacy-random`). The switches live in the `Makefile`, which is authoritative,
+and [docs/guards.md](guards.md) has the table of what each one enables.
 
 ## Targets
 
@@ -65,12 +67,19 @@ generates, are in [tools/AGENTS.md](../tools/AGENTS.md).
 
 ## Testing
 
-Rust tests are unit tests beside the code plus `tests/integration.rs`, run by
-`make test` (`cargo test --all-targets` with the derived feature flags). They
-cover success and error paths, and mock nothing device specific: use the
-ramdisk backend. `make consumer-check` is the C ABI gate: it installs into a
-staging prefix, compiles a consumer against the installed headers with
-`-Wall -Wextra -Werror`, links the archive and runs it over the ramdisk.
+Rust tests are unit tests beside the code plus `tests/integration.rs` and
+`tests/power_loss.rs`, run by `make test` (`cargo test --all-targets` with the
+derived feature flags). The page FTL unit tests run over the ramdisk and the
+in-memory fault backend in `src/device/test_flash.rs`, which checks every
+journal, write and GC boundary. The feature-gated file backend adds
+`cargo test --features file` coverage for its own persistence and for Page FTL
+journal/checkpoint recovery over the file. `tests/power_loss.rs` keeps flash contents in a
+formatted file across processes and kills real child processes with `SIGKILL`
+at every mutating device operation, then reopens the file in a verifier child
+and checks every acknowledged page. `make consumer-check` is the C ABI gate:
+it installs into a staging prefix, compiles a consumer against the installed
+headers with `-Wall -Wextra -Werror`, links the archive and runs it over the
+ramdisk.
 
 `make cargo-loom` puts Loom in place of the thread scheduler and explores the
 interleavings of `completion::finish` and `completion::wait`, where a lost

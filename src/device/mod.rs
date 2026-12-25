@@ -41,6 +41,9 @@
 
 pub mod ramdisk;
 
+#[cfg(test)]
+pub mod test_flash;
+
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::mem::MaybeUninit;
@@ -95,10 +98,12 @@ pub enum DeviceModule {
     Zone = 2,
     /// Raspberry Pi NAND backend, C's `RASPBERRY_MODULE`.
     Raspberry = 3,
+    /// Persistent file-backed flash device, C's `FILE_MODULE`.
+    File = 4,
 }
 
 /// Number of entries in C's `submodule_init[]`, one per [`DeviceModule`].
-pub const DEVICE_MODULE_COUNT: usize = 4;
+pub const DEVICE_MODULE_COUNT: usize = 5;
 
 impl DeviceModule {
     /// Map the `modnum` the C API passes to a module, or `None` when it is out
@@ -110,6 +115,7 @@ impl DeviceModule {
             1 => Some(DeviceModule::Bluedbm),
             2 => Some(DeviceModule::Zone),
             3 => Some(DeviceModule::Raspberry),
+            4 => Some(DeviceModule::File),
             _ => None,
         }
     }
@@ -441,7 +447,7 @@ impl device {
 }
 
 /// Mirrors `struct device_operations`, the vtable a backend installs into
-/// [`device::d_op`]. C calls these five pointers directly.
+/// [`device::d_op`]. C calls these six pointers directly.
 #[repr(C)]
 pub struct device_operations {
     /// Open the backend, C's `device_operations.open`.
@@ -454,6 +460,8 @@ pub struct device_operations {
     pub erase: Option<unsafe extern "C" fn(*mut device, *mut device_request) -> c_int>,
     /// Close the backend, C's `device_operations.close`.
     pub close: Option<unsafe extern "C" fn(*mut device) -> c_int>,
+    /// Flush earlier writes to durable media, C's `device_operations.flush`.
+    pub flush: Option<unsafe extern "C" fn(*mut device) -> c_int>,
 }
 
 /// Rust-side device backend interface, the trait form of the
@@ -500,6 +508,17 @@ pub trait DeviceOperations {
     /// # Safety
     /// `dev` is the device this backend was initialized into.
     unsafe fn close(&self, dev: *mut device) -> c_int;
+
+    /// Make every earlier write durable before this returns.
+    ///
+    /// Recovery journals one reservation before programming a page and one
+    /// commit after programming it, so a backend must order and persist those
+    /// writes across a power loss. A backend without a flush primitive returns
+    /// success and stays outside the power-loss guarantee.
+    ///
+    /// # Safety
+    /// `dev` is the device this backend was initialized into.
+    unsafe fn flush(&self, dev: *mut device) -> c_int;
 }
 
 /// A Rust backend together with the C-visible vtable built from it, so the
@@ -548,6 +567,11 @@ unsafe extern "C" fn shim_close<B: DeviceOperations>(dev: *mut device) -> c_int 
     slot.backend.close(dev)
 }
 
+unsafe extern "C" fn shim_flush<B: DeviceOperations>(dev: *mut device) -> c_int {
+    let slot = &*((*dev).d_private as *const BackendSlot<B>);
+    slot.backend.flush(dev)
+}
+
 impl device_operations {
     /// Build the C-visible vtable from a Rust backend.
     fn from_backend<B: DeviceOperations>() -> Self {
@@ -557,6 +581,7 @@ impl device_operations {
             read: Some(shim_read::<B>),
             erase: Some(shim_erase::<B>),
             close: Some(shim_close::<B>),
+            flush: Some(shim_flush::<B>),
         }
     }
 }
@@ -600,6 +625,8 @@ pub type SubmoduleInitFn = unsafe extern "C" fn(*mut device, u64) -> c_int;
 
 #[cfg(feature = "bluedbm")]
 mod bluedbm;
+#[cfg(feature = "file")]
+mod file;
 #[cfg(feature = "raspberry")]
 mod raspberry;
 #[cfg(feature = "zone")]
@@ -620,6 +647,11 @@ const RASPBERRY_INIT: Option<SubmoduleInitFn> = Some(raspberry::ffi_raspberry_de
 #[cfg(not(feature = "raspberry"))]
 const RASPBERRY_INIT: Option<SubmoduleInitFn> = None;
 
+#[cfg(feature = "file")]
+const FILE_INIT: Option<SubmoduleInitFn> = Some(file::ffi_file_device_init);
+#[cfg(not(feature = "file"))]
+const FILE_INIT: Option<SubmoduleInitFn> = None;
+
 /// C's `submodule_init[]`, indexed by [`DeviceModule`]. Each non-default entry
 /// is enabled by its Cargo feature. With the C table deleted this is the only
 /// backend table.
@@ -628,6 +660,7 @@ static SUBMODULE_INIT: [Option<SubmoduleInitFn>; DEVICE_MODULE_COUNT] = [
     BLUEDBM_INIT,
     ZONE_INIT,
     RASPBERRY_INIT,
+    FILE_INIT,
 ];
 
 /// Set `errno` as C's failure paths do before returning a negative value, so a
@@ -886,7 +919,14 @@ mod tests {
                 | (4 << (DEVICE_NR_BUS_BITS + DEVICE_NR_CHIPS_BITS))
                 | (3 << BLOCK_SHIFT)
         );
-        #[cfg(not(any(feature = "zone", feature = "bluedbm", feature = "raspberry")))]
+        #[cfg(not(any(
+            feature = "zone",
+            feature = "bluedbm",
+            feature = "raspberry",
+            feature = "file"
+        )))]
+        assert_eq!(addr.lpn, 6213);
+        #[cfg(feature = "file")]
         assert_eq!(addr.lpn, 6213);
         #[cfg(feature = "zone")]
         assert_eq!(addr.lpn, 6409);
@@ -913,7 +953,12 @@ mod tests {
             assert_eq!(full.lpn, u32::MAX);
             assert_eq!(full.lpn, PADDR_EMPTY);
         }
-        #[cfg(not(any(feature = "zone", feature = "bluedbm")))]
+        #[cfg(feature = "file")]
+        {
+            assert_eq!(full.lpn, (1u32 << 17) - 1);
+            assert_ne!(PADDR_EMPTY, full.lpn);
+        }
+        #[cfg(not(any(feature = "zone", feature = "bluedbm", feature = "file")))]
         {
             assert_eq!(full.lpn, (1u32 << 30) - 1);
             assert_ne!(PADDR_EMPTY, full.lpn);
@@ -934,10 +979,10 @@ mod tests {
             device_address::from_segment_page(2, 5).lpn,
             (2 << BLOCK_SHIFT) | 5
         );
-        // The segment keeps 16 bits, the width C's cast truncates to.
+        // The segment keeps the narrower of 16 bits and the block field.
         assert_eq!(
             device_address::from_segment_page(u16::MAX, 0).block(),
-            u16::MAX as u32
+            (u16::MAX as u32) & BLOCK_MASK
         );
     }
 
@@ -1049,8 +1094,8 @@ mod tests {
         assert_eq!(size_of::<device_info>(), 5 * size_of::<usize>());
         assert_eq!(offset_of!(device_info, nr_bus), 3 * size_of::<usize>());
 
-        // The vtable is five function pointers.
-        assert_eq!(size_of::<device_operations>(), 5 * PTR);
+        // The vtable is six function pointers.
+        assert_eq!(size_of::<device_operations>(), 6 * PTR);
     }
 
     #[test]
@@ -1106,7 +1151,14 @@ mod tests {
         let addr = device_address::new(1, 1, 3, 4);
         assert_eq!(u32::from(addr), addr.lpn);
         assert_eq!(device_address::from(addr.lpn), addr);
-        #[cfg(not(any(feature = "zone", feature = "bluedbm", feature = "raspberry")))]
+        #[cfg(not(any(
+            feature = "zone",
+            feature = "bluedbm",
+            feature = "raspberry",
+            feature = "file"
+        )))]
+        assert_eq!(addr.to_string(), "bus 1 chip 1 block 3 page 4 (lpn 0x1845)");
+        #[cfg(feature = "file")]
         assert_eq!(addr.to_string(), "bus 1 chip 1 block 3 page 4 (lpn 0x1845)");
         #[cfg(feature = "zone")]
         assert_eq!(addr.to_string(), "bus 1 chip 1 block 3 page 4 (lpn 0x1909)");
@@ -1167,6 +1219,10 @@ mod tests {
         unsafe fn close(&self, _dev: *mut device) -> c_int {
             0
         }
+
+        unsafe fn flush(&self, _dev: *mut device) -> c_int {
+            0
+        }
     }
 
     unsafe extern "C" fn mock_init(dev: *mut device, flags: u64) -> c_int {
@@ -1199,7 +1255,7 @@ mod tests {
     fn module_init_dispatches_through_the_trait() {
         let calls = MockCalls::default();
         unsafe {
-            let table = [Some(mock_init as SubmoduleInitFn), None, None, None];
+            let table = [Some(mock_init as SubmoduleInitFn), None, None, None, None];
             let flags = mock_flags(&calls);
             let mut dev: *mut device = ptr::null_mut();
             assert_eq!(
@@ -1335,6 +1391,7 @@ mod tests {
                 (DeviceModule::Bluedbm, cfg!(feature = "bluedbm")),
                 (DeviceModule::Zone, cfg!(feature = "zone")),
                 (DeviceModule::Raspberry, cfg!(feature = "raspberry")),
+                (DeviceModule::File, cfg!(feature = "file")),
             ] {
                 let mut dev: *mut device = ptr::null_mut();
                 if !wired {

@@ -7,7 +7,7 @@ re-run it.
 
 ## Header guards
 
-Each of the thirteen headers wraps its declarations in `#ifndef FOO_H`. The
+Each of the fourteen headers wraps its declarations in `#ifndef FOO_H`. The
 guard keeps a second include in the same translation unit from redefining a
 struct or a prototype.
 
@@ -21,6 +21,7 @@ struct or a prototype.
 | `BITS_H` | `include/bits.h:8` | `make check` |
 | `BLUEDBM_H` | `include/bluedbm.h:8` | `make check` |
 | `CRC32_H` | `include/crc32.h:8` | `make check` |
+| `FILE_H` | `include/file.h:8` | `make check` |
 | `LIST_H` | `include/list.h:8` | `make check` |
 | `LRU_H` | `include/lru.h:10` | `make check` |
 | `RAMDISK_H` | `include/ramdisk.h:8` | `make check` |
@@ -29,7 +30,7 @@ struct or a prototype.
 
 `make consumer-check` compiles the five headers the consumer includes
 (`Makefile:253-257`), which is a real include with gcc at `-Werror`. The other
-eight are read by cppcheck, flawfinder and lizard through `make check`
+nine are read by cppcheck, flawfinder and lizard through `make check`
 (`Makefile:222-228`) but no compilation includes them, so a guard there is
 currently checked by parsing only.
 
@@ -61,7 +62,7 @@ $ echo $?
 0
 ```
 
-with `all.cpp` including all thirteen headers. It compiles, which exercises
+with `all.cpp` including all fourteen headers. It compiles, which exercises
 the C++ half of every wrapper and every `static_assert` macro, and a probe
 that calls `ffi_module_init` leaves `U _ffi_module_init` in the object file,
 the unmangled name the archive exports.
@@ -115,7 +116,7 @@ a fake table into `MemioApi` for the erase path.
 
 ## Cargo features
 
-Five features gate whole backends or behaviours. A feature that is off
+Six features gate whole backends or behaviours. A feature that is off
 compiles its module out entirely, so the default build links no library it
 does not need.
 
@@ -123,13 +124,12 @@ does not need.
 | --- | --- | --- |
 | `silent` | `pr_*` macros are no-ops | `make test USE_LOG_SILENT=1` |
 | `legacy-random` | benchmark seed source | `make benchmark.out` |
+| `file` | file-backed persistent backend | `cargo test --features file` |
 | `bluedbm` | libmemio backend | `cargo build --features bluedbm` |
 | `raspberry` | libnand backend | `cargo test --features raspberry` |
 | `zone` | libzbd backend | `make zone-smoke`, `cargo test --features zone` |
 
-The features are declared at `Cargo.toml:36` (`silent`), `:41`
-(`legacy-random`), `:47` (`bluedbm`), `:48` (`raspberry`) and `:49`
-(`zone`). The `silent` feature is the Rust side of `-DENABLE_LOG_SILENT` and
+The features are declared in `Cargo.toml`'s `[features]` section. The `silent` feature is the Rust side of `-DENABLE_LOG_SILENT` and
 swaps `pr_info!`, `pr_warn!` and `pr_err!` for no-ops (`src/log.rs:50-87`),
 which CI builds with `make clean && make test USE_LOG_SILENT=1`
 (`.github/workflows/build.yml:73-74`). `legacy-random` drops the `getentropy`
@@ -145,6 +145,7 @@ with.
 
 | Switch | Selects | Effect |
 | --- | --- | --- |
+| `USE_FILE_DEVICE=1` | `file` | geometry `2/2/7/6`, no extra library |
 | `USE_ZONE_DEVICE=1` | `zone` | `-lzbd`, geometry `3/3/5/21` |
 | `USE_BLUEDBM_DEVICE=1` | `bluedbm` | `-lmemio`, geometry `3/3/7/19` |
 | `USE_RASPBERRY_DEVICE=1` | `raspberry` | `-lnand -lwiringPi` |

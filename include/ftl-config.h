@@ -31,6 +31,22 @@
 #ifndef DEVICE_PAGE_SIZE
 #define DEVICE_PAGE_SIZE (8192)
 #endif
+#elif defined(FTL_BACKEND_FILE)
+#ifndef DEVICE_NR_BUS_BITS
+#define DEVICE_NR_BUS_BITS (2)
+#endif
+#ifndef DEVICE_NR_CHIPS_BITS
+#define DEVICE_NR_CHIPS_BITS (2)
+#endif
+#ifndef DEVICE_NR_PAGES_BITS
+#define DEVICE_NR_PAGES_BITS (7)
+#endif
+#ifndef DEVICE_NR_BLOCKS_BITS
+#define DEVICE_NR_BLOCKS_BITS (6)
+#endif
+#ifndef DEVICE_PAGE_SIZE
+#define DEVICE_PAGE_SIZE (8192)
+#endif
 #elif defined(FTL_BACKEND_ZONE)
 #ifndef DEVICE_NR_BUS_BITS
 #define DEVICE_NR_BUS_BITS (3)

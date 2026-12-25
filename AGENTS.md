@@ -7,7 +7,7 @@ files (nearest file wins).
 ## Project
 
 A page-mapping NAND flash translation layer for Linux userspace, written in
-Rust. The four device backends (ramdisk by default, zoned, bluedbm and
+Rust. The five device backends (ramdisk by default, file, zoned, bluedbm and
 raspberry) are Rust behind cargo features, and the C surface is the headers in
 `include/`, which declare the C ABI `libftl_rust.a` exports. How the layers
 and the garbage collector fit together is in

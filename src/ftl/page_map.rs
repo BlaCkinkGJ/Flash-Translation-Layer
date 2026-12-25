@@ -40,7 +40,11 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
     }
 
     let dev = pgftl.dev();
-    let nr_segments = dev.nr_segments();
+    let nr_segments = pgftl.user_segments();
+    if nr_segments == 0 {
+        pr_err!("cannot find the free page in the device");
+        return None;
+    }
     let pages_per_segment = dev.pages_per_segment();
     let badseg_bitmap = dev.badseg_bitmap;
 
