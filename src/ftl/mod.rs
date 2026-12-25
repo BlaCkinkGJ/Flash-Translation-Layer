@@ -14,9 +14,9 @@
 //! [`page_core`]. [`page_interface`] bridges the flash operations over them.
 //!
 //! The read path also keeps a clean read-through cache in [`page_cache`],
-//! bounded by `PAGE_FTL_CACHE_PAGES` from `ftl.yaml`. C's removed cache held
-//! dirty requests. This one only mirrors programmed pages and invalidates on a
-//! mapping change.
+//! bounded by `FTL_CACHE_PAGES` from `tuning.global.cache_pages` in `ftl.yaml`.
+//! C's removed cache held dirty requests. This one only mirrors programmed
+//! pages and invalidates on a mapping change.
 //!
 //! Deliberate deviations from the C original:
 //!
@@ -302,7 +302,7 @@ pub(crate) mod test_support;
 /// GC tuning values generated from `ftl.yaml` by `tools/gen_config.py`
 /// (`make config` regenerates, `make check-config` verifies them).
 pub use crate::ftl_config::{
-    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+    FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
 };
 
 /// C's `enum { PAGE_FTL_IOCTL_TRIM = 0 }`.
@@ -400,7 +400,7 @@ pub struct PageFtl {
     /// Bitmap of segments already queued in `gc_list`.
     pub gc_seg_bits: Vec<u64>,
     /// Clean read-through cache of mapped pages. `page_core::open` sizes it
-    /// from `PAGE_FTL_CACHE_PAGES`; every access holds [`PageFtlLock`].
+    /// from `FTL_CACHE_PAGES`; every access holds [`PageFtlLock`].
     pub(crate) cache: page_cache::PageCache,
     /// The checkpoint file `close` writes to, or `None` when `open` had no
     /// name. A boxed slice, not a `String`, keeps the field two words smaller.

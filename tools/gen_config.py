@@ -28,8 +28,9 @@ C_BANNER = (
 BACKENDS = ("ramdisk", "zone", "bluedbm", "raspberry", "default")
 BIT_FIELDS = ("bus_bits", "chip_bits", "page_bits", "block_bits")
 GEOMETRY_FIELDS = BIT_FIELDS + ("page_size",)
-TUNING_FIELDS = ("gc_ratio", "gc_all", "gc_threshold", "cache_pages")
-GC_TUNING_FIELDS = ("gc_ratio", "gc_all", "gc_threshold")
+TUNING_SECTIONS = ("global", "page_ftl")
+GLOBAL_TUNING_FIELDS = ("cache_pages",)
+PAGE_FTL_TUNING_FIELDS = ("gc_ratio", "gc_all", "gc_threshold")
 
 # The Rust geometry arms. The no-feature arm selects the ramdisk section, and
 # `default` is only the C header's fallback.
@@ -72,7 +73,7 @@ TUNING_DOCS = {
         "/// Mirrors C's `PAGE_FTL_GC_THRESHOLD`."
     ),
     "cache_pages": (
-        "/// Maximum number of page buffers kept by the read cache.\n"
+        "/// Maximum number of page buffers kept by the clean page cache.\n"
         "/// Zero disables the cache."
     ),
 }
@@ -198,34 +199,66 @@ def validate(data, where, path=SOURCE.name):
         raise ConfigError(
             path, _line_of(where, "tuning"), "'tuning' must be a section"
         )
-    _require_keys(tuning, TUNING_FIELDS, "tuning.", where, path, "tuning")
-    for key in GC_TUNING_FIELDS:
-        value = tuning[key]
-        if isinstance(value, dict):
-            raise ConfigError(
-                path,
-                _line_of(where, f"tuning.{key}"),
-                f"tuning.{key} must be a number",
-            )
-        if not 0.0 < float(value) <= 1.0:
-            raise ConfigError(
-                path,
-                _line_of(where, f"tuning.{key}"),
-                f"tuning.{key} must be in (0.0, 1.0], got {value}",
-            )
-    value = tuning["cache_pages"]
+    _require_keys(tuning, TUNING_SECTIONS, "tuning.", where, path, "tuning")
+
+    tuning_global = tuning["global"]
+    if not isinstance(tuning_global, dict):
+        raise ConfigError(
+            path,
+            _line_of(where, "tuning.global"),
+            "'tuning.global' must be a section",
+        )
+    _require_keys(
+        tuning_global,
+        GLOBAL_TUNING_FIELDS,
+        "tuning.global.",
+        where,
+        path,
+        "tuning.global",
+    )
+    value = tuning_global["cache_pages"]
     if isinstance(value, dict):
         raise ConfigError(
             path,
-            _line_of(where, "tuning.cache_pages"),
-            "tuning.cache_pages must be a non-negative integer",
+            _line_of(where, "tuning.global.cache_pages"),
+            "tuning.global.cache_pages must be a non-negative integer",
         )
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise ConfigError(
             path,
-            _line_of(where, "tuning.cache_pages"),
-            f"tuning.cache_pages must be a non-negative integer, got {value}",
+            _line_of(where, "tuning.global.cache_pages"),
+            f"tuning.global.cache_pages must be a non-negative integer, got {value}",
         )
+
+    page_ftl = tuning["page_ftl"]
+    if not isinstance(page_ftl, dict):
+        raise ConfigError(
+            path,
+            _line_of(where, "tuning.page_ftl"),
+            "'tuning.page_ftl' must be a section",
+        )
+    _require_keys(
+        page_ftl,
+        PAGE_FTL_TUNING_FIELDS,
+        "tuning.page_ftl.",
+        where,
+        path,
+        "tuning.page_ftl",
+    )
+    for key in PAGE_FTL_TUNING_FIELDS:
+        value = page_ftl[key]
+        if isinstance(value, dict):
+            raise ConfigError(
+                path,
+                _line_of(where, f"tuning.page_ftl.{key}"),
+                f"tuning.page_ftl.{key} must be a number",
+            )
+        if not 0.0 < float(value) <= 1.0:
+            raise ConfigError(
+                path,
+                _line_of(where, f"tuning.page_ftl.{key}"),
+                f"tuning.page_ftl.{key} must be in (0.0, 1.0], got {value}",
+            )
 
     geometry = data["geometry"]
     if not isinstance(geometry, dict):
@@ -298,7 +331,7 @@ def render_rust(config):
     lines = [
         RUST_BANNER,
         "",
-        "//! Generated page FTL tuning and device geometry constants from `ftl.yaml`.",
+        "//! Generated FTL tuning and device geometry constants from `ftl.yaml`.",
         "",
         "// Cargo features are additive. Two backend features at once",
         "// would define every geometry constant twice, with different",
@@ -313,6 +346,14 @@ def render_rust(config):
     ]
 
     tuning = config["tuning"]
+    lines += ["", "// Global FTL tuning values."]
+    lines.append(TUNING_DOCS["cache_pages"])
+    lines.append(
+        "pub const FTL_CACHE_PAGES: usize = "
+        f"{tuning['global']['cache_pages']};"
+    )
+
+    page_ftl = tuning["page_ftl"]
     lines += ["", "// The page FTL's GC tuning values."]
     for key, name in (
         ("gc_ratio", "PAGE_FTL_GC_RATIO"),
@@ -321,14 +362,8 @@ def render_rust(config):
     ):
         lines.append(TUNING_DOCS[key])
         lines.append(
-            f"pub const {name}: f64 = {_rust_float(tuning[key])};"
+            f"pub const {name}: f64 = {_rust_float(page_ftl[key])};"
         )
-
-    lines += ["", "// The page FTL's read-through cache capacity."]
-    lines.append(TUNING_DOCS["cache_pages"])
-    lines.append(
-        f"pub const PAGE_FTL_CACHE_PAGES: usize = {tuning['cache_pages']};"
-    )
 
     lines += ["", "// The device geometry. The Rust feature arms mirror the C"]
     lines.append("// header's FTL_BACKEND_* arms.")

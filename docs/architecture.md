@@ -83,8 +83,8 @@ flowchart TD
   installs `PAGE_FOPS` and splits caller buffers into page requests
   (`src/ftl/page_interface.rs:320`). `page_cache` is the clean read-through
   cache: `page_read` fills it on a miss and `page_map::update_map` invalidates
-  the LPN it changes. Its capacity is `PAGE_FTL_CACHE_PAGES` from `ftl.yaml`,
-  and zero disables it.
+  the LPN it changes. Its capacity is `FTL_CACHE_PAGES`, generated from
+  `tuning.global.cache_pages` in `ftl.yaml`, and zero disables it.
 - `device` owns the `#[repr(C)]` mirrors, the backend vtable, the request
   allocation pair and the geometry accessors (`src/device/mod.rs:396`,
   `:442`). The backend table is `SUBMODULE_INIT` there too, with the ramdisk

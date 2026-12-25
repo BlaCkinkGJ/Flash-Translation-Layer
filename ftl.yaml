@@ -1,4 +1,4 @@
-# Source of truth for the page FTL's tuning values and the device geometry.
+# Source of truth for the FTL tuning values and the device geometry.
 #
 # `make` regenerates `src/ftl_config.rs` and `include/ftl-config.h` from this
 # file. `make check-config` fails when either generated file is stale. The
@@ -9,15 +9,20 @@
 # guessing.
 
 tuning:
-  # Maximum fraction of the segments one GC pass collects.
-  gc_ratio: 0.1
-  # Collect every dirty segment.
-  gc_all: 1.0
-  # GC triggers once the free-page fraction drops below this.
-  gc_threshold: 0.2
-  # Maximum number of page buffers kept by the read-through cache.
-  # Zero disables the cache.
-  cache_pages: 1000
+  # Settings shared by every FTL module that uses the clean page cache.
+  global:
+    # Maximum number of page buffers kept by the read-through cache.
+    # Zero disables the cache.
+    cache_pages: 1000
+
+  # Page FTL specific GC tuning.
+  page_ftl:
+    # Maximum fraction of the segments one GC pass collects.
+    gc_ratio: 0.1
+    # Collect every dirty segment.
+    gc_all: 1.0
+    # GC triggers once the free-page fraction drops below this.
+    gc_threshold: 0.2
 
 geometry:
   # The default build's ramdisk geometry (1GiB).
