@@ -65,6 +65,15 @@ change, and the prose blocks of code comments.
 Write English plainly and keep only the essential point. Use short, direct
 sentences and cut filler, repeated context, and detail the reader already has.
 
+Issue bodies MUST follow the design-doc outline in
+[Design Docs at Google](https://www.industrialempathy.com/posts/design-docs-at-google/):
+context and scope, goals and non-goals, the design and its trade-offs, and
+alternatives considered. Write them in plain words and keep only the core.
+
+`README.md` MUST follow [Make a README](https://www.makeareadme.com/) and keep
+only the core: what the project is, installation, usage, testing, support and
+contributing, and license. Move detail into `docs/` and link it.
+
 ## Permissions
 
 Never: commit secrets or user-specific paths, commit build artifacts (`*.o`,
