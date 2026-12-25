@@ -21,7 +21,6 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
 use std::sync::Mutex;
 
 use crate::device::{
@@ -237,24 +236,38 @@ impl DeviceOperations for FileDevice {
             }
         };
         let geometry = Geometry::current();
-        let exists = Path::new(path).exists();
-        if !exists && flags & libc::O_CREAT == 0 {
-            pr_err!("file flash does not exist and O_CREAT is not set");
-            return -libc::ENOENT;
-        }
+        let create = flags & libc::O_CREAT != 0;
+        let truncate = flags & libc::O_TRUNC != 0;
         let mut options = OpenOptions::new();
         options.read(true).write(true);
-        if !exists {
-            options.create(true);
-        }
-        let mut file = match options.open(path) {
-            Ok(file) => file,
+        let (mut file, created) = match options.open(path) {
+            Ok(file) => (file, false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && create => {
+                let mut create_options = OpenOptions::new();
+                create_options.read(true).write(true).create_new(true);
+                match create_options.open(path) {
+                    Ok(file) => (file, true),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        match options.open(path) {
+                            Ok(file) => (file, false),
+                            Err(err) => {
+                                pr_err!("file flash open failed ({})", err);
+                                return -errno(&err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        pr_err!("file flash create failed ({})", err);
+                        return -errno(&err);
+                    }
+                }
+            }
             Err(err) => {
                 pr_err!("file flash open failed ({})", err);
                 return -errno(&err);
             }
         };
-        let format = !exists || flags & libc::O_TRUNC != 0;
+        let format = created || truncate;
         if format {
             if let Err(err) = format_file(&mut file, geometry) {
                 pr_err!("file flash format failed ({})", err);
@@ -324,12 +337,13 @@ impl DeviceOperations for FileDevice {
         state.programmed[index] = 1;
         state.meta_dirty = true;
         state.pending.insert(index, source.to_vec());
+        let page_size = state.geometry.page_size;
+        drop(guard);
         if let Some(end_rq) = request.end_rq {
             // SAFETY: `request` is live and its completion callback, when
             // present, is valid.
             unsafe { end_rq(request) };
         }
-        let page_size = state.geometry.page_size;
         let _ = dev;
         page_size as isize
     }
@@ -378,6 +392,7 @@ impl DeviceOperations for FileDevice {
                 return -errno(&err) as isize;
             }
         }
+        drop(guard);
         if let Some(end_rq) = request.end_rq {
             // SAFETY: `request` is live and its completion callback, when
             // present, is valid.
@@ -415,6 +430,7 @@ impl DeviceOperations for FileDevice {
             state.pending.remove(&index);
         }
         state.meta_dirty = true;
+        drop(guard);
         if let Some(end_rq) = request.end_rq {
             // SAFETY: `request` is live and its completion callback, when
             // present, is valid.

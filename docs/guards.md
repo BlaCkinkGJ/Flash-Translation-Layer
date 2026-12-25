@@ -247,6 +247,7 @@ real dependency cannot run on every machine.
 | `MemioApi` | `src/device/bluedbm.rs:242` | the libmemio entry points |
 | libmemio symbols | `src/device/bluedbm.rs:962` | the library in a test build |
 | `Fixture` | `src/ftl/test_support.rs:39` | a small ramdisk geometry |
+| `TestFlash` | `src/device/test_flash.rs` | persistent fault backend |
 
 The dispatch functions take their table as a parameter, so the shipped table
 and a mock table run the same code. That is how

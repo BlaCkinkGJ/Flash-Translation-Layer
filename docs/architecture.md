@@ -253,11 +253,12 @@ to the backend (`:93`), and `segment_data_init` resets the free count, the
 valid count, the bitmap and the list before `gc_seg_bits` is cleared
 (`src/ftl/page_core.rs:151`, `src/ftl/page_gc.rs:265`).
 
-Durability lives in the last three device segments: two alternating
-checkpoint slots and one append-only journal segment
-(`src/ftl/journal.rs:28`). User allocation, GC and the L2P table stop at
-`user_segments`, so the default 64 segment ramdisk gives up 48 MiB of its 1
-GiB. Each journal record occupies one page and carries magic, version, a
+Durability lives in the trailing device segments: two alternating checkpoint
+slots and one append-only journal segment (`src/ftl/journal.rs:28`). A slot
+spans as many segments as its mapping body needs, one for ramdisk and file,
+two for bluedbm and three for raspberry. User allocation, GC and the L2P table
+stop at `user_segments`, so the default 64 segment ramdisk gives up 48 MiB of
+its 1 GiB. Each journal record occupies one page and carries magic, version, a
 sequence number, a kind, a payload length and a CRC32. A page write appends a
 reserve record and flushes, programs the data page and flushes, then appends a
 commit record and flushes (`src/ftl/page_write.rs:229`). GC appends erase

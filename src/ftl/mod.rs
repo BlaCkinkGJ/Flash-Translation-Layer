@@ -201,11 +201,12 @@
 //!   (`page-core.c:55`), so an interrupting signal aborts the process there,
 //!   while the port resumes the pause.
 //! - The page FTL keeps an on-device journal and two alternating checkpoint
-//!   slots in the last three device segments. Data allocation, GC and the
-//!   mapping table stop at `user_segments`, so the capacity cost is three
-//!   segments. With the default 64 segment ramdisk that is 48 MiB of the
-//!   1 GiB device. The host `.ckpt` file is gone, so recovery needs no host
-//!   filesystem.
+//!   slots in the last reserved segments. Data allocation, GC and the mapping
+//!   table stop at `user_segments`. A slot takes one segment for ramdisk and
+//!   file, two for bluedbm and three for raspberry, so the reserved count is
+//!   three, five and seven. With the default 64 segment ramdisk the cost is
+//!   48 MiB of the 1 GiB device. The host `.ckpt` file is gone, so recovery
+//!   needs no host filesystem.
 //! - A page write journals a reserve record, programs and flushes the data
 //!   page, then journals a commit record. GC journals erase begin and done
 //!   around the backend erase. `journal::recover` loads the newest valid
@@ -438,8 +439,8 @@ impl PageFtl {
         (self.user_segments() * dev.pages_per_segment() + 1) * core::mem::size_of::<u32>()
     }
 
-    /// Segments the FTL may map user pages into. The last three segments hold
-    /// the checkpoint slots and journal and are never allocated as data.
+    /// Segments the FTL may map user pages into. The trailing reserved segments
+    /// hold the checkpoint slots and journal and are never allocated as data.
     #[must_use]
     pub fn user_segments(&self) -> usize {
         let dev = self.dev();

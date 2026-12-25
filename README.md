@@ -157,8 +157,9 @@ sudo mkfs.ext4 /dev/nbd0
 sudo mount /dev/nbd0 /mnt
 ```
 
-Send SIGINT or SIGTERM to `nbd-ftl` to disconnect the block device. `-d <device>`
-selects the FTL backend (`ramdisk`, `file`, `bluedbm`, `zone` or `raspberry`).
+Send SIGINT or SIGTERM to `nbd-ftl` to disconnect the block device.
+`-d <device>` selects the FTL backend (`ramdisk`, `file`, `bluedbm`, `zone` or
+`raspberry`).
 The `file` backend needs `--features 'nbd file'`. `-n <name>` passes the FTL
 open name. A zone backend needs its device node as that name, for example
 `-n /dev/nullb0`. The file backend uses that name as its backing file path.

@@ -1,7 +1,9 @@
 //! Shared on-device journal and checkpoint core.
 //!
-//! The last [`RESERVED_SEGMENTS`] device segments hold two alternating
-//! checkpoint slots and one append-only journal segment. Each journal record
+//! The last reserved device segments hold two alternating checkpoint slots and
+//! one append-only journal segment. A checkpoint slot takes as many segments as
+//! its geometry needs for the mapping body, which is one for ramdisk and file,
+//! two for bluedbm and three for raspberry. Each journal record
 //! occupies one page and carries a magic, format version, sequence number,
 //! kind, payload length and CRC32. Each checkpoint is a header page followed by
 //! body pages, with its generation, end sequence and CRC in the header.
@@ -24,7 +26,8 @@ use crate::device::{device_address, Request, PADDR_EMPTY};
 use crate::ftl::page_core;
 use crate::ftl::PageFtl;
 
-/// Segments reserved for the two checkpoint slots and the journal.
+/// Minimum reserved segments for a geometry whose checkpoint fits one segment.
+#[cfg(test)]
 pub(crate) const RESERVED_SEGMENTS: usize = 3;
 
 const CRC32_INIT: u32 = 0xFFFF_FFFF;
@@ -43,7 +46,10 @@ const CHECKPOINT_HEADER_BYTES: usize = 72;
 
 /// Persistent journal cursor and checkpoint slot state.
 pub(crate) struct JournalState {
+    /// Starting segment of each alternating checkpoint slot.
     pub(crate) checkpoint_slots: [usize; 2],
+    /// Segments backing each checkpoint slot.
+    pub(crate) slot_segments: usize,
     pub(crate) journal_segment: usize,
     pub(crate) active_slot: Option<usize>,
     pub(crate) generation: u64,
@@ -213,6 +219,10 @@ pub(crate) fn mark_broken(pgftl: &mut PageFtl) {
     }
 }
 
+/// Flush earlier device writes so the journal and data ordering holds.
+///
+/// # Errors
+/// Returns the backend's flush error or `EIO` when the device is not open.
 pub(crate) fn flush_device(pgftl: &PageFtl) -> io::Result<()> {
     let dev = pgftl.dev;
     // SAFETY: `dev` is the live backing device of an opened FTL.
@@ -316,10 +326,20 @@ fn check_no_record_after(
     Ok(())
 }
 
-fn read_checkpoint(pgftl: &PageFtl, slot: usize, segment: usize) -> io::Result<SlotCheck> {
+fn read_checkpoint(
+    pgftl: &PageFtl,
+    slot: usize,
+    slot_start: usize,
+    slot_segments: usize,
+) -> io::Result<SlotCheck> {
     let page_size = pgftl.dev().page_size();
+    let pages = pgftl.dev().pages_per_segment();
     let mut header_page = vec![0u8; page_size];
-    read_page(pgftl, segment, 0, &mut header_page)?;
+    let Some((header_segment, header_index)) = slot_location(slot_start, slot_segments, pages, 0)
+    else {
+        return Ok(SlotCheck::Invalid(invalid_format()));
+    };
+    read_page(pgftl, header_segment, header_index, &mut header_page)?;
     if blank(&header_page) {
         return Ok(SlotCheck::Empty);
     }
@@ -357,14 +377,19 @@ fn read_checkpoint(pgftl: &PageFtl, slot: usize, segment: usize) -> io::Result<S
         return Ok(SlotCheck::Invalid(corrupted()));
     }
     let body_pages = body_len.div_ceil(page_size);
-    if 1 + body_pages > pages {
+    if 1 + body_pages > slot_segments * pages {
         return Ok(SlotCheck::Invalid(corrupted()));
     }
 
     let mut body = Vec::with_capacity(body_len);
     let mut page = vec![0u8; page_size];
     for index in 0..body_pages {
-        read_page(pgftl, segment, index + 1, &mut page)?;
+        let Some((segment, page_index)) =
+            slot_location(slot_start, slot_segments, pages, index + 1)
+        else {
+            return Ok(SlotCheck::Invalid(corrupted()));
+        };
+        read_page(pgftl, segment, page_index, &mut page)?;
         let take = (body_len - body.len()).min(page_size);
         body.extend_from_slice(&page[..take]);
     }
@@ -488,9 +513,96 @@ fn apply_record(
     Ok(())
 }
 
-fn layout(total_segments: usize) -> ([usize; 2], usize) {
-    let user = total_segments - RESERVED_SEGMENTS;
-    ([user, user + 1], user + 2)
+struct Layout {
+    user_segments: usize,
+    checkpoint_slots: [usize; 2],
+    slot_segments: usize,
+    journal_segment: usize,
+}
+
+fn slot_location(
+    slot_start: usize,
+    slot_segments: usize,
+    pages_per_segment: usize,
+    index: usize,
+) -> Option<(usize, usize)> {
+    let pages = slot_segments.checked_mul(pages_per_segment)?;
+    if index >= pages {
+        return None;
+    }
+    Some((
+        slot_start + index / pages_per_segment,
+        index % pages_per_segment,
+    ))
+}
+
+fn checkpoint_pages(
+    user_segments: usize,
+    pages_per_segment: usize,
+    page_size: usize,
+) -> Option<usize> {
+    let entries = user_segments
+        .checked_mul(pages_per_segment)?
+        .checked_add(1)?;
+    let body_bytes = entries
+        .checked_mul(4)?
+        .checked_add(user_segments.checked_mul(4)?)?;
+    Some(1 + body_bytes.div_ceil(page_size))
+}
+
+fn layout_fits(
+    total_segments: usize,
+    pages_per_segment: usize,
+    page_size: usize,
+    slot_segments: usize,
+) -> Option<bool> {
+    let reserved = slot_segments.checked_mul(2)?.checked_add(1)?;
+    let Some(user_segments) = total_segments.checked_sub(reserved) else {
+        return Some(false);
+    };
+    if user_segments == 0 {
+        return Some(false);
+    }
+    let needed = checkpoint_pages(user_segments, pages_per_segment, page_size)?;
+    Some(needed <= slot_segments.checked_mul(pages_per_segment)?)
+}
+
+fn layout_for(total_segments: usize, pages_per_segment: usize, page_size: usize) -> Option<Layout> {
+    if total_segments < 4 || pages_per_segment == 0 || page_size == 0 {
+        return None;
+    }
+    let mut high = (total_segments - 2) / 2;
+    if !layout_fits(total_segments, pages_per_segment, page_size, high)? {
+        return None;
+    }
+    let mut low = 1usize;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if layout_fits(total_segments, pages_per_segment, page_size, mid)? {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    let slot_segments = low;
+    let reserved = slot_segments.checked_mul(2)?.checked_add(1)?;
+    let user_segments = total_segments.checked_sub(reserved)?;
+    let checkpoint_slots = [user_segments, user_segments + slot_segments];
+    Some(Layout {
+        user_segments,
+        checkpoint_slots,
+        slot_segments,
+        journal_segment: user_segments + slot_segments * 2,
+    })
+}
+
+pub(crate) fn reserved_segments(
+    total_segments: usize,
+    pages_per_segment: usize,
+    page_size: usize,
+) -> Option<usize> {
+    let layout = layout_for(total_segments, pages_per_segment, page_size)?;
+    Some(total_segments - layout.user_segments)
 }
 
 /// Load the newest valid checkpoint, replay the journal and rebuild segment
@@ -501,19 +613,22 @@ fn layout(total_segments: usize) -> ([usize; 2], usize) {
 /// read or corrupt durable state. A fresh erased device opens empty.
 pub(crate) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
     let total_segments = pgftl.dev().nr_segments();
-    if total_segments <= RESERVED_SEGMENTS {
-        return Err(invalid_format());
-    }
-    let (checkpoint_slots, journal_segment) = layout(total_segments);
-    let user = pgftl.user_segments();
     let pages = pgftl.dev().pages_per_segment();
     let page_size = pgftl.dev().page_size();
+    let layout = layout_for(total_segments, pages, page_size).ok_or_else(invalid_format)?;
+    if layout.user_segments != pgftl.user_segments() {
+        return Err(invalid_format());
+    }
+    let checkpoint_slots = layout.checkpoint_slots;
+    let slot_segments = layout.slot_segments;
+    let journal_segment = layout.journal_segment;
+    let user = layout.user_segments;
     let entries = pgftl.map_entries();
 
     let mut valid_checkpoints: Vec<Checkpoint> = Vec::new();
     let mut invalid_slot: Option<io::Error> = None;
-    for (slot, &slot_segment) in checkpoint_slots.iter().enumerate() {
-        match read_checkpoint(pgftl, slot, slot_segment)? {
+    for (slot, &slot_start) in checkpoint_slots.iter().enumerate() {
+        match read_checkpoint(pgftl, slot, slot_start, slot_segments)? {
             SlotCheck::Empty => {}
             SlotCheck::Invalid(err) => {
                 if invalid_slot.is_none() {
@@ -699,6 +814,7 @@ pub(crate) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
 
     Ok(JournalState {
         checkpoint_slots,
+        slot_segments,
         journal_segment,
         active_slot,
         generation,
@@ -733,7 +849,8 @@ fn encode_checkpoint_header(
 
 fn write_checkpoint(
     pgftl: &PageFtl,
-    slot_segment: usize,
+    slot_start: usize,
+    slot_segments: usize,
     generation: u64,
     end_seq: u64,
 ) -> io::Result<()> {
@@ -750,23 +867,33 @@ fn write_checkpoint(
         body.extend_from_slice(&free.to_le_bytes());
     }
     let body_pages = body.len().div_ceil(page_size);
-    if 1 + body_pages > pages {
+    if 1 + body_pages > slot_segments * pages {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
     let header = encode_checkpoint_header(pgftl, generation, end_seq, &body);
 
-    erase_segment(pgftl, slot_segment)?;
+    for segment in slot_start..slot_start + slot_segments {
+        erase_segment(pgftl, segment)?;
+    }
     flush_device(pgftl)?;
     let mut page_buffer = vec![0u8; page_size];
     for (index, chunk) in body.chunks(page_size).enumerate() {
         page_buffer.fill(0);
         page_buffer[..chunk.len()].copy_from_slice(chunk);
-        write_page(pgftl, slot_segment, index + 1, &page_buffer)?;
+        let Some((segment, page_index)) =
+            slot_location(slot_start, slot_segments, pages, index + 1)
+        else {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        };
+        write_page(pgftl, segment, page_index, &page_buffer)?;
     }
     flush_device(pgftl)?;
     page_buffer.fill(0);
     page_buffer[..CHECKPOINT_HEADER_BYTES].copy_from_slice(&header);
-    write_page(pgftl, slot_segment, 0, &page_buffer)?;
+    let Some((segment, page_index)) = slot_location(slot_start, slot_segments, pages, 0) else {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    };
+    write_page(pgftl, segment, page_index, &page_buffer)?;
     flush_device(pgftl)?;
     Ok(())
 }
@@ -785,7 +912,7 @@ pub(crate) fn compact(pgftl: &mut PageFtl) -> io::Result<()> {
 
 fn compact_inner(pgftl: &mut PageFtl) -> io::Result<()> {
     let pages = pgftl.dev().pages_per_segment();
-    let (checkpoint_slots, journal_segment, active_slot, generation, last_seq) = {
+    let (checkpoint_slots, slot_segments, journal_segment, active_slot, generation, last_seq) = {
         let journal = pgftl
             .journal
             .as_ref()
@@ -795,6 +922,7 @@ fn compact_inner(pgftl: &mut PageFtl) -> io::Result<()> {
         }
         (
             journal.checkpoint_slots,
+            journal.slot_segments,
             journal.journal_segment,
             journal.active_slot,
             journal.generation,
@@ -806,9 +934,9 @@ fn compact_inner(pgftl: &mut PageFtl) -> io::Result<()> {
         Some(1) => 0,
         _ => 0,
     };
-    let slot_segment = checkpoint_slots[slot];
+    let slot_start = checkpoint_slots[slot];
     let next_generation = generation + 1;
-    write_checkpoint(pgftl, slot_segment, next_generation, last_seq)?;
+    write_checkpoint(pgftl, slot_start, slot_segments, next_generation, last_seq)?;
 
     let journal = pgftl
         .journal
@@ -896,10 +1024,19 @@ pub(crate) fn append(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io::Resu
     result
 }
 
+/// Append a reserve record before programming `paddr`.
+///
+/// # Errors
+/// Returns a journal append or checkpoint error.
 pub(crate) fn append_reserve(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
     append(pgftl, KIND_RESERVE, &paddr.lpn.to_le_bytes())
 }
 
+/// Append a commit record that maps `lpn` to `paddr`.
+///
+/// # Errors
+/// Returns `EINVAL` when the LPN does not fit `u32`, or a journal append
+/// error.
 pub(crate) fn append_commit(
     pgftl: &mut PageFtl,
     lpn: usize,
@@ -912,11 +1049,21 @@ pub(crate) fn append_commit(
     append(pgftl, KIND_COMMIT, &payload)
 }
 
+/// Append the record written before erasing `segnum`.
+///
+/// # Errors
+/// Returns `EINVAL` when the segment does not fit `u32`, or a journal append
+/// error.
 pub(crate) fn append_erase_begin(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     let segnum = u32::try_from(segnum).map_err(|_| invalid_format())?;
     append(pgftl, KIND_ERASE_BEGIN, &segnum.to_le_bytes())
 }
 
+/// Append the record written after erasing and resetting `segnum`.
+///
+/// # Errors
+/// Returns `EINVAL` when the segment does not fit `u32`, or a journal append
+/// error.
 pub(crate) fn append_erase_done(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     let segnum = u32::try_from(segnum).map_err(|_| invalid_format())?;
     append(pgftl, KIND_ERASE_DONE, &segnum.to_le_bytes())
@@ -1105,6 +1252,25 @@ mod tests {
     }
 
     #[test]
+    fn layout_grows_slots_for_wide_geometries() {
+        for (label, total, pages, page_size, expected) in [
+            ("ramdisk", 64, 2048, 8192, 3),
+            ("bluedbm", 4096, 8192, 8192, 5),
+            ("raspberry", 1024, 64, 2048, 7),
+        ] {
+            let reserved = reserved_segments(total, pages, page_size)
+                .unwrap_or_else(|| panic!("{label} layout"));
+            assert_eq!(reserved, expected, "{label} reserved segments");
+            let layout = layout_for(total, pages, page_size).expect("layout");
+            let needed = checkpoint_pages(layout.user_segments, pages, page_size).expect("pages");
+            assert!(
+                needed <= layout.slot_segments * pages,
+                "{label} checkpoint fits its slots"
+            );
+        }
+    }
+
+    #[test]
     fn clean_reopen_and_journal_recovery_preserve_pages() {
         let state = fresh_state();
         let mut h = Harness::open_expect(state.clone());
@@ -1253,7 +1419,7 @@ mod tests {
             h.abandon();
         }
         // Journal segment is the last reserved segment. Page 0 is the reserve
-        // and page 1 the commit; corrupt only the tail commit.
+        // and page 1 the commit, so corrupt only the tail commit.
         tail.lock().unwrap().page_mut(NR_SEGMENTS - 1, 1)[8] ^= 0xff;
         let mut h = Harness::open_expect(tail.clone());
         verify_page(&mut h, 0, 0x00);

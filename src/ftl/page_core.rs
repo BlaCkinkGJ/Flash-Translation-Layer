@@ -367,15 +367,20 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
         return -libc::EINVAL;
     }
 
-    if pgftl.dev().nr_segments() <= journal::RESERVED_SEGMENTS {
+    let total_segments = pgftl.dev().nr_segments();
+    let pages_per_segment = pgftl.dev().pages_per_segment();
+    let page_size = pgftl.dev().page_size();
+    let Some(reserved) = journal::reserved_segments(total_segments, pages_per_segment, page_size)
+    else {
         pr_err!(
-            "device has {} segments, need more than {} for journal and checkpoints",
-            pgftl.dev().nr_segments(),
-            journal::RESERVED_SEGMENTS
+            "device geometry ({} segments, {} pages per segment, {} byte pages) cannot fit journal and checkpoints",
+            total_segments,
+            pages_per_segment,
+            page_size
         );
         return -libc::EINVAL;
-    }
-    pgftl.reserved_segments = journal::RESERVED_SEGMENTS;
+    };
+    pgftl.reserved_segments = reserved;
 
     let mut err = init_map(pgftl);
     if err != 0 {
