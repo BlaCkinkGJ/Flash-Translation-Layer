@@ -1,8 +1,11 @@
 # tools/AGENTS.md
 
 The rules for `ftl.yaml`, the source of truth the generator in this directory
-reads. The root [AGENTS.md](../AGENTS.md) still governs the build commands, the
-permissions and the orchestrator workflow.
+reads. The root [AGENTS.md](../AGENTS.md) holds the project overview, the build
+and check commands, the permissions and the writing rules. Build and test
+details live in [docs/build-and-test.md](../docs/build-and-test.md), permissions
+in [docs/permissions.md](../docs/permissions.md), and the orchestrator workflow
+in [docs/orchestrator.md](../docs/orchestrator.md).
 
 ## ftl.yaml and its two generated files
 
