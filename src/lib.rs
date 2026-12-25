@@ -10,6 +10,7 @@
 //! unsafe operation in a safe function carries a `SAFETY:` comment explaining
 //! the invariant it relies on.
 
+#![cfg_attr(test, allow(clippy::cognitive_complexity))]
 #![cfg_attr(not(test), deny(clippy::undocumented_unsafe_blocks))]
 
 pub mod bits;
