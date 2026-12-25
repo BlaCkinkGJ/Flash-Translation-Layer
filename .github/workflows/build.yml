@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ main ]
 
+# The unit tests walk error paths on purpose, and the FTL logging facade prints
+# one JSON line per call. The CI log never needs that stream, so turn it off.
+env:
+  RUST_LOG: off
+
 jobs:
   build-and-test-x86_64:
     runs-on: ubuntu-latest
