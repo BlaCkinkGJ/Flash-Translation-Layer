@@ -216,10 +216,10 @@ lock deadlocks the model, which is what makes the job worth its minutes.
 
 `memory-safety-checker` (`.github/workflows/build.yml:243-256`)
 installs nightly with the Miri component and runs `make cargo-miri`, which
-puts the page FTL paths (read, write, GC, map, core and interface) and the
-container, module and bit helpers under Miri with Tree Borrows. It catches a
-raw pointer used outside the borrow
-it came from, which is the shape of every buffer handoff these paths make. The
+puts the page and block FTL paths (read, write, GC, merge, map, core,
+interface and checkpoint) and the container, module and bit helpers under
+Miri with Tree Borrows. It catches a raw pointer used outside the borrow it
+came from, which is the shape of every buffer handoff these paths make. The
 `device::` tests are not in the loop.
 
 `nbd` (`.github/workflows/build.yml:258-319`) installs `e2fsprogs` and the
