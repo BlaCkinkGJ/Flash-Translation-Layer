@@ -17,6 +17,10 @@ This file holds the normative targets and the backend matrix an agent needs.
   it through `lizard`, so install Python before either.
 - The ramdisk backend builds and tests with cargo on macOS, while Docker
   (`make docker-builder`, `make docker-make-test`) covers the Linux-only parts.
+- The optional `fuse-ftl` binary needs `fuse3` (`fusermount3`) on Linux, or
+  macFUSE with its FSKit extension enabled on macOS. Build it with
+  `cargo build --features fuse --bin fuse-ftl` and test its Rust half with
+  `cargo test --features fuse --bin fuse-ftl`.
 
 ## Backend build matrix
 
@@ -57,6 +61,8 @@ make cargo-doc      # = cargo doc --no-deps with -D warnings
 make cargo-coverage # cargo llvm-cov --lcov (llvm-tools + cargo-llvm-cov)
 make cargo-loom     # model check the completion handshake (--cfg loom)
 make cargo-miri     # pointer paths under Miri with Tree Borrows (nightly)
+cargo build --features fuse --bin fuse-ftl        # FUSE front end
+cargo test --features fuse --bin fuse-ftl         # its unit tests
 ```
 
 `ftl.yaml` is the source of truth the generator reads. Its rules, and the
@@ -78,4 +84,5 @@ wakeup would hang rather than fail. `make cargo-miri` runs the page FTL paths
 (read, write, GC, map, core and interface) and the container, module and bit
 helpers under Miri with Tree Borrows, which is what checks that a buffer tag
 never outlives the borrow it came from. The `device::` tests are not in the
-loop.
+loop. The `fuse` CI job runs the `fuse-ftl` unit tests and mounts the binary
+to write and read back direct I/O across a page boundary.

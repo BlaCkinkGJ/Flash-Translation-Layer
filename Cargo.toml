@@ -30,6 +30,13 @@ path = "integration-test.rs"
 name = "benchmark"
 path = "benchmark.rs"
 
+[[bin]]
+# FUSE front end over the page FTL. Mounted only when the `fuse` feature is
+# enabled, so the default build links no FUSE dependency.
+name = "fuse-ftl"
+path = "fuse-ftl.rs"
+required-features = ["fuse"]
+
 [features]
 # When enabled, pr_info / pr_warn / pr_err expand to no-ops.
 # Mirrors C `-DENABLE_LOG_SILENT` (Makefile `USE_LOG_SILENT=1`).
@@ -39,6 +46,10 @@ silent = []
 # `USE_LEGACY_RANDOM=1`). It drops the `getentropy` seed of `benchmark`'s
 # xorshift stream, which is all the C switch gated.
 legacy-random = []
+
+# FUSE front end over the page FTL, selecting the `fuser` dependency and the
+# `fuse-ftl` binary.
+fuse = ["dep:fuser"]
 
 # Hardware-specific device backends. Each gates the matching `src/device/*.rs`
 # stub and its `SUBMODULE_INIT` entry, so the default build links no backend
@@ -58,6 +69,8 @@ env_logger = "0.11"
 # of those types is part of the layout contract with C. `libc` is the standard
 # binding crate (no dependencies of its own).
 libc = "0.2"
+# FUSE userspace protocol client for the optional `fuse-ftl` binary.
+fuser = { version = "0.23.0", optional = true }
 
 [target.'cfg(loom)'.dev-dependencies]
 # The concurrency model checker. `make cargo-loom` builds the crate with

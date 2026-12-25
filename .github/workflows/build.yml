@@ -254,3 +254,56 @@ jobs:
         cargo +nightly miri setup
     - name: make cargo-miri
       run: make cargo-miri
+
+  # The FUSE binary is behind the `fuse` feature, which no other job builds,
+  # and mounting it needs the FUSE kernel device and a mount helper. The
+  # runner creates `/dev/fuse` if devtmpfs did not, `fuse3` supplies
+  # `fusermount3`, and the smoke step drives a real mount with direct I/O and
+  # waits for the checkpoint on unmount.
+  fuse:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: pin the rust toolchain
+      run: |
+        version=$(sed -n 's/.*--default-toolchain \([^ ]*\).*/\1/p' docker/Dockerfile)
+        rustup toolchain install "$version" --profile minimal --component clippy --component rustfmt
+        rustup default "$version"
+    - name: install fuse3
+      run: |
+        sudo apt-get update -y && sudo apt-get clean
+        sudo apt-get install --no-install-recommends -y fuse3
+    - name: build, test and lint fuse-ftl
+      run: |
+        cargo build --features fuse --bin fuse-ftl
+        cargo test --features fuse --bin fuse-ftl
+        cargo clippy --all-targets --features fuse -- -D warnings
+    - name: mount smoke
+      run: |
+        sudo modprobe fuse || true
+        if [ ! -e /dev/fuse ]; then
+          sudo mknod /dev/fuse c 10 229
+        fi
+        sudo chmod 666 /dev/fuse
+        dir=$(mktemp -d)
+        mkdir "$dir/mnt"
+        target/debug/fuse-ftl -n "$dir/state" "$dir/mnt" &
+        pid=$!
+        trap 'fusermount3 -u "$dir/mnt" 2>/dev/null || true; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+        for _ in $(seq 1 100); do
+          mountpoint -q "$dir/mnt" && break
+          sleep 0.1
+        done
+        mountpoint -q "$dir/mnt"
+        test "$(stat -c %s "$dir/mnt/ftl")" = 1073741824
+        dd if=/dev/urandom of="$dir/data" bs=4096 count=4 status=none
+        dd if="$dir/data" of="$dir/mnt/ftl" bs=4096 seek=3 conv=notrunc oflag=direct status=none
+        dd if="$dir/mnt/ftl" of="$dir/read" bs=4096 skip=3 count=4 iflag=direct status=none
+        cmp "$dir/data" "$dir/read"
+        if truncate -s 0 "$dir/mnt/ftl" 2>/dev/null; then
+          echo "truncate unexpectedly succeeded"
+          exit 1
+        fi
+        fusermount3 -u "$dir/mnt"
+        wait "$pid"
+        test -s "$dir/state.ckpt"

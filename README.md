@@ -53,6 +53,7 @@ flowchart TB
 | `tools/` | generator from `ftl.yaml` and its tests |
 | `tests/`, `example/` | cargo integration test and `rw_example` |
 | `benchmark.rs`, `integration-test.rs` | cargo bins at the crate root |
+| `fuse-ftl.rs` | FUSE front end behind the `fuse` feature |
 | `Makefile` | authoritative targets and `USE_*` switches |
 | `docs/` | architecture, C ABI, guards, build matrix, permissions |
 
@@ -131,6 +132,30 @@ and block count:
 ./benchmark.out -m pgftl -d ramdisk -t write -j 4 -b 1048576 -n 100
 ```
 
+### FUSE
+
+Install `fuse3` on Linux, or install macFUSE and enable its FSKit extension on
+macOS. Build and mount the front end over a directory:
+
+```bash
+cargo build --features fuse --bin fuse-ftl
+mkdir -p /tmp/ftl-mnt
+./target/debug/fuse-ftl /tmp/ftl-mnt
+```
+
+The mount contains one regular file, `ftl`, whose size is the device capacity.
+Ordinary file tools and FIO can read and write it. Unmount with
+`fusermount3 -u /tmp/ftl-mnt` and stop the process.
+
+```bash
+fio --filename=/tmp/ftl-mnt/ftl --direct=1 --rw=randwrite --bs=4k \
+    --size=64M --numjobs=4 --name=ftl
+```
+
+`-d ramdisk|bluedbm|zone|raspberry` selects the device backend. `-n <path>`
+passes a checkpoint name to the FTL open, so closing the FTL saves
+`<path>.ckpt`.
+
 See [docs/architecture.md](docs/architecture.md) for the read, write and GC
 paths and [docs/c-abi.md](docs/c-abi.md) for the C surface and ownership.
 
@@ -144,9 +169,12 @@ make check
 make consumer-check
 make cargo-loom
 make cargo-miri
+cargo test --features fuse --bin fuse-ftl
 ```
 
-`make test` runs `cargo test --all-targets` with the selected feature flags.
+`make test` runs `cargo test --all-targets` with the selected feature flags. The
+FUSE binary has its own tests behind the `fuse` feature, and its CI job mounts
+it on Linux.
 `make check` runs cppcheck, flawfinder and lizard over `include/`. The
 [build and test guide](docs/build-and-test.md) lists every target and the
 backend build matrix.
