@@ -201,14 +201,14 @@
 //!   (`page-core.c:55`), so an interrupting signal aborts the process there,
 //!   while the port resumes the pause.
 //! - The page FTL keeps an on-device journal and two alternating checkpoint
-//!   slots in the last [`journal::RESERVED_SEGMENTS`] segments. Data allocation,
-//!   GC and the mapping table stop at `user_segments`, so the capacity cost is
-//!   three segments. With the default 64 segment ramdisk that is 48 MiB of the
+//!   slots in the last three device segments. Data allocation, GC and the
+//!   mapping table stop at `user_segments`, so the capacity cost is three
+//!   segments. With the default 64 segment ramdisk that is 48 MiB of the
 //!   1 GiB device. The host `.ckpt` file is gone, so recovery needs no host
 //!   filesystem.
 //! - A page write journals a reserve record, programs and flushes the data
 //!   page, then journals a commit record. GC journals erase begin and done
-//!   around the backend erase. [`journal::recover`] loads the newest valid
+//!   around the backend erase. `journal::recover` loads the newest valid
 //!   checkpoint, replays the complete journal prefix, discards an incomplete
 //!   tail, resolves an interrupted erase and rejects corrupt durable state
 //!   instead of opening empty.
@@ -364,7 +364,7 @@ impl PageFtlSegment {
 ///
 /// `mutex` is the lock [`PageFtlLock`] takes and `gc_thread` the collector's
 /// [`JoinHandle`]. See the deviations in [`crate::ftl`] for C's `gc_mutex` and
-/// rwlocks. The journal and checkpoint state live in [`PageFtl::journal`].
+/// rwlocks. The journal and checkpoint state live in the journal field.
 pub struct PageFtl {
     /// One `u32` physical address per logical page, [`crate::device::PADDR_EMPTY`] when free.
     pub trans_map: Vec<u32>,
@@ -438,9 +438,8 @@ impl PageFtl {
         (self.user_segments() * dev.pages_per_segment() + 1) * core::mem::size_of::<u32>()
     }
 
-    /// Segments the FTL may map user pages into. The last
-    /// [`journal::RESERVED_SEGMENTS`] segments hold the checkpoint slots and
-    /// journal and are never allocated as data.
+    /// Segments the FTL may map user pages into. The last three segments hold
+    /// the checkpoint slots and journal and are never allocated as data.
     #[must_use]
     pub fn user_segments(&self) -> usize {
         let dev = self.dev();

@@ -10,9 +10,9 @@
 //! `page_ftl_init_bus_lock` have no port: the buffers are owned here and the
 //! lock array is deleted (see the deviations in [`crate::ftl`]).
 //!
-//! [`open`] recovers the newest on-device checkpoint and journal through
-//! [`crate::ftl::journal`], and [`close`] compacts the journal into a new
-//! checkpoint before releasing the state.
+//! [`open`] recovers the newest on-device checkpoint and journal through the
+//! journal module, and [`close`] compacts the journal into a new checkpoint
+//! before releasing the state.
 
 use core::ffi::{c_char, c_int};
 use core::mem::size_of;
