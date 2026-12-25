@@ -13,32 +13,33 @@ with zoned, bluedbm and raspberry backends behind cargo features.
 ```mermaid
 flowchart TB
     consumer["C / C++ consumer or Rust binary"]
-    storage[("NAND / block device")]
+    storage[("NAND / device")]
     subgraph crate["crate (src/)"]
         module["module: entry point"]
         flash["flash: vtable handle"]
-        ftl["ftl: page core, read, write, gc, map"]
+        ftl["ftl: page core, interface, read, write, gc, map"]
         device["device: geometry and backend table"]
-        ramdisk["ramdisk (default)"]
+        ramdisk["ramdisk (in-memory, default)"]
         zone["zone (feature)"]
         bluedbm["bluedbm (feature)"]
         raspberry["raspberry (feature)"]
-        helpers["bits, crc32, log, completion"]
+        shared["bits, log"]
+        crc["crc32, completion"]
 
         module --> flash
         module --> ftl
         ftl -->|"installs PAGE_FOPS"| flash
         ftl --> device
-        ftl --> helpers
+        ftl --> shared
+        ftl --> crc
         device --> ramdisk
         device --> zone
         device --> bluedbm
         device --> raspberry
-        device --> helpers
+        device --> shared
     end
 
     consumer -->|"ffi_* calls"| module
-    ramdisk --> storage
     zone --> storage
     bluedbm --> storage
     raspberry --> storage
@@ -53,7 +54,7 @@ flowchart TB
 | `tests/`, `example/` | cargo integration test and `rw_example` |
 | `benchmark.rs`, `integration-test.rs` | cargo bins at the crate root |
 | `Makefile` | authoritative targets and `USE_*` switches |
-| `docs/` | architecture, C ABI, guards, build matrix, permissions, orchestration |
+| `docs/` | architecture, C ABI, guards, build matrix, permissions |
 
 ## Installation
 
@@ -99,8 +100,13 @@ gcc -I/usr/local/include/ftl -DFTL_BACKEND_RAMDISK consumer.c \
 
 Pass the `FTL_BACKEND_*` macro (`RAMDISK`, `ZONE`, `BLUEDBM` or `RASPBERRY`)
 that matches the archive. Leaving it out selects the bluedbm geometry, which
-does not match the default build. `make consumer-check` compiles and runs a
-consumer against a staging install.
+does not match the default build. Add the backend library to the link line too:
+`-lzbd` for zone, `-lmemio` for bluedbm, or `-lnand -lwiringPi` for raspberry.
+`make consumer-check` compiles and runs a consumer against a staging install.
+
+`make install` depends on the archive, so it runs cargo. Run it as root only
+where root's `PATH` and rustup environment reach the toolchain, or stage the
+files with `make install DESTDIR=<dir>`.
 
 ## Usage
 
@@ -142,8 +148,22 @@ make cargo-miri
 
 `make test` runs `cargo test --all-targets` with the selected feature flags.
 `make check` runs cppcheck, flawfinder and lizard over `include/`. The
-[build and test guide](docs/build-and-test.md) lists every target, the backend
-build matrix, and the Docker targets for a Linux build on macOS.
+[build and test guide](docs/build-and-test.md) lists every target and the
+backend build matrix.
+
+### macOS and Docker
+
+The project targets Linux. `make test` and the benchmark run on macOS with
+cargo, and Docker provides the reproducible Linux build:
+
+```bash
+make docker-builder
+make docker-make-test
+```
+
+`make docker-make-<target>` runs any make target in that container. The `USE_*`
+switches are not forwarded, so enter the container with `make docker-console`
+and pass them there, for example `make test USE_ZONE_DEVICE=1`.
 
 ## Documentation
 
@@ -159,7 +179,8 @@ build matrix, and the Docker targets for a Linux build on macOS.
 
 ## Support
 
-Open an issue on the [issue tracker](https://github.com/BlaCkinkGJ/Flash-Translation-Layer/issues)
+Open an issue on the
+[issue tracker](https://github.com/BlaCkinkGJ/Flash-Translation-Layer/issues)
 or email the maintainer at <ss5kijun@gmail.com>.
 
 ## Contributing
