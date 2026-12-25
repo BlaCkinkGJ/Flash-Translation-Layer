@@ -9,68 +9,50 @@
 //! [`crate::ftl::PageFtlLock`], so it has no lock of its own. A write that
 //! changes `trans_map` invalidates the LPN through [`PageCache::invalidate`].
 //!
-//! Replacement is LRU with one victim per insertion. The cache owns a fixed
-//! number of [`Slot`]s, each made of one page buffer and an optional
-//! [`CacheEntry`]. An occupied slot is also linked into a doubly linked
-//! recency list between `most_recent` and `least_recent`. Removed slots keep
-//! their buffer and wait on `free_slots`, so a miss after the cache warms up
-//! neither allocates a slot nor a page buffer.
+//! Replacement is LRU. `order` holds the insertion and hit order, and
+//! `entries` owns each page buffer. Evicted buffers move to `free_buffers`
+//! and are reused by the next insertion, so a full cache stops allocating
+//! page buffers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// An in-memory LRU cache of clean page copies.
 #[derive(Debug, Default)]
 pub struct PageCache {
     capacity: usize,
     page_size: usize,
-    /// Storage slots allocated so far, each owning its page buffer.
-    slots: Vec<Slot>,
-    /// Indices of slots whose entry was removed and whose buffer is ready.
-    free_slots: Vec<usize>,
-    /// LPN to slot index.
-    index: HashMap<usize, usize>,
-    /// Slot at the most-recently-used end, `None` while the cache is empty.
-    most_recent: Option<usize>,
-    /// Slot at the least-recently-used end, `None` while the cache is empty.
-    least_recent: Option<usize>,
-}
-
-#[derive(Debug)]
-struct Slot {
-    buffer: Vec<u8>,
-    /// Present while this slot caches a page. `None` means the slot is free.
-    entry: Option<CacheEntry>,
+    /// Cached pages by LPN. Each entry owns its page buffer.
+    entries: HashMap<usize, CacheEntry>,
+    /// LPNs in access order, oldest first, keyed by a monotonic tick.
+    order: BTreeMap<u64, usize>,
+    next_tick: u64,
+    /// Buffers released by eviction or invalidation, ready for reuse.
+    free_buffers: Vec<Vec<u8>>,
 }
 
 #[derive(Debug)]
 struct CacheEntry {
-    lpn: usize,
     paddr: u32,
-    /// Slot farther toward `most_recent`, or `None` at the MRU end.
-    newer: Option<usize>,
-    /// Slot farther toward `least_recent`, or `None` at the LRU end.
-    older: Option<usize>,
+    tick: u64,
+    buffer: Vec<u8>,
 }
 
 impl PageCache {
     /// A cache holding at most `capacity` pages of `page_size` bytes. Zero for
     /// either value leaves caching disabled and allocates nothing. Returns
-    /// `None` when the slot array cannot be reserved.
+    /// `None` when the total size does not fit an addressable allocation.
     #[must_use]
     pub fn try_new(capacity: usize, page_size: usize) -> Option<Self> {
         if capacity == 0 || page_size == 0 {
             return Some(Self::default());
         }
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(capacity).ok()?;
+        if capacity > isize::MAX as usize / page_size {
+            return None;
+        }
         Some(PageCache {
             capacity,
             page_size,
-            slots,
-            free_slots: Vec::new(),
-            index: HashMap::new(),
-            most_recent: None,
-            least_recent: None,
+            ..Self::default()
         })
     }
 
@@ -85,14 +67,14 @@ impl PageCache {
     #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.entries.len()
     }
 
     /// Whether the cache holds no pages.
     #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.entries.is_empty()
     }
 
     /// Drop every cached page and release the buffers, leaving the cache
@@ -104,8 +86,8 @@ impl PageCache {
     /// Drop the cached copy of `lpn`, if any. Called when a write changes its
     /// mapping.
     pub fn invalidate(&mut self, lpn: usize) {
-        if let Some(&slot) = self.index.get(&lpn) {
-            self.remove_slot(slot);
+        if let Some(entry) = self.remove(lpn) {
+            self.free_buffers.push(entry.buffer);
         }
     }
 
@@ -113,177 +95,79 @@ impl PageCache {
     /// to most recently used. A cache entry tagged with another paddr is stale
     /// and is dropped.
     pub fn get(&mut self, lpn: usize, paddr: u32) -> Option<&[u8]> {
-        let slot = *self.index.get(&lpn)?;
-        let matches = self
-            .slots
-            .get(slot)
-            .and_then(|slot| slot.entry.as_ref())
-            .is_some_and(|entry| entry.paddr == paddr);
-        if !matches {
-            self.remove_slot(slot);
+        let stale = self.entries.get(&lpn)?.paddr != paddr;
+        if stale {
+            self.invalidate(lpn);
             return None;
         }
-        self.promote(slot);
-        self.slots.get(slot).map(|slot| slot.buffer.as_slice())
+
+        let tick = self.tick();
+        let entry = self.entries.get_mut(&lpn)?;
+        let old = entry.tick;
+        entry.tick = tick;
+        self.order.remove(&old);
+        self.order.insert(tick, lpn);
+        Some(entry.buffer.as_slice())
     }
 
     /// Cache a clean copy of `page` for `lpn`, tagged with `paddr`.
     ///
     /// A page of the wrong length is ignored, since every page in one FTL has
     /// the same size. An existing entry for `lpn` is replaced in place. A full
-    /// cache evicts the least recently used entry first, and the evicted slot
-    /// and buffer are reused.
+    /// cache evicts the least recently used entry first, and the evicted buffer
+    /// is reused.
     pub fn insert(&mut self, lpn: usize, paddr: u32, page: &[u8]) {
         if self.capacity == 0 || page.len() != self.page_size {
             return;
         }
 
-        if let Some(&slot) = self.index.get(&lpn) {
-            {
-                let slot_ref = &mut self.slots[slot];
-                slot_ref.buffer.copy_from_slice(page);
-                slot_ref
-                    .entry
-                    .as_mut()
-                    .expect("cache index points at an occupied slot")
-                    .paddr = paddr;
-            }
-            self.promote(slot);
+        let tick = self.tick();
+        if let Some(entry) = self.entries.get_mut(&lpn) {
+            entry.buffer.copy_from_slice(page);
+            entry.paddr = paddr;
+            let old = entry.tick;
+            entry.tick = tick;
+            self.order.remove(&old);
+            self.order.insert(tick, lpn);
             return;
         }
 
-        while self.index.len() >= self.capacity {
-            let Some(tail) = self.least_recent else {
+        while self.entries.len() >= self.capacity {
+            let Some((_, victim)) = self.order.pop_first() else {
                 break;
             };
-            self.remove_slot(tail);
+            if let Some(entry) = self.remove(victim) {
+                self.free_buffers.push(entry.buffer);
+            }
         }
 
-        let slot = match self.free_slots.pop() {
-            Some(slot) => slot,
-            None => {
-                let slot = self.slots.len();
-                if slot >= self.capacity {
-                    return;
-                }
-                self.slots.push(Slot {
-                    buffer: Vec::with_capacity(self.page_size),
-                    entry: None,
-                });
-                slot
-            }
-        };
-
-        let head = self.most_recent;
-        {
-            let slot = &mut self.slots[slot];
-            slot.buffer.clear();
-            slot.buffer.extend_from_slice(page);
-            slot.entry = Some(CacheEntry {
-                lpn,
+        let mut buffer = self.free_buffers.pop().unwrap_or_default();
+        buffer.clear();
+        if buffer.try_reserve_exact(self.page_size).is_err() {
+            return;
+        }
+        buffer.extend_from_slice(page);
+        self.entries.insert(
+            lpn,
+            CacheEntry {
                 paddr,
-                newer: None,
-                older: head,
-            });
-        }
-        if let Some(head) = head {
-            self.slots[head]
-                .entry
-                .as_mut()
-                .expect("MRU slot is occupied")
-                .newer = Some(slot);
-        } else {
-            self.least_recent = Some(slot);
-        }
-        self.most_recent = Some(slot);
-        self.index.insert(lpn, slot);
+                tick,
+                buffer,
+            },
+        );
+        self.order.insert(tick, lpn);
     }
 
-    /// Unlink `slot` from the recency list, keep its buffer and make the slot
-    /// free. Removing an empty slot is a no-op.
-    fn remove_slot(&mut self, slot: usize) {
-        let Some(entry) = self.slots.get_mut(slot).and_then(|slot| slot.entry.take()) else {
-            return;
-        };
-        self.index.remove(&entry.lpn);
-
-        match entry.newer {
-            Some(newer) => {
-                self.slots[newer]
-                    .entry
-                    .as_mut()
-                    .expect("newer slot is occupied")
-                    .older = entry.older;
-            }
-            None => self.most_recent = entry.older,
-        }
-        match entry.older {
-            Some(older) => {
-                self.slots[older]
-                    .entry
-                    .as_mut()
-                    .expect("older slot is occupied")
-                    .newer = entry.newer;
-            }
-            None => self.least_recent = entry.newer,
-        }
-
-        self.free_slots.push(slot);
+    fn tick(&mut self) -> u64 {
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        tick
     }
 
-    /// Move `slot` to the most-recently-used end of the recency list.
-    fn promote(&mut self, slot: usize) {
-        if self.most_recent == Some(slot) {
-            return;
-        }
-        let (newer, older) = {
-            let entry = self.slots[slot]
-                .entry
-                .as_ref()
-                .expect("promoted slot is occupied");
-            (entry.newer, entry.older)
-        };
-
-        match newer {
-            Some(newer) => {
-                self.slots[newer]
-                    .entry
-                    .as_mut()
-                    .expect("newer slot is occupied")
-                    .older = older;
-            }
-            None => self.most_recent = older,
-        }
-        match older {
-            Some(older) => {
-                self.slots[older]
-                    .entry
-                    .as_mut()
-                    .expect("older slot is occupied")
-                    .newer = newer;
-            }
-            None => self.least_recent = newer,
-        }
-
-        let head = self.most_recent;
-        {
-            let entry = self.slots[slot]
-                .entry
-                .as_mut()
-                .expect("promoted slot is occupied");
-            entry.newer = None;
-            entry.older = head;
-        }
-        if let Some(head) = head {
-            self.slots[head]
-                .entry
-                .as_mut()
-                .expect("MRU slot is occupied")
-                .newer = Some(slot);
-        } else {
-            self.least_recent = Some(slot);
-        }
-        self.most_recent = Some(slot);
+    fn remove(&mut self, lpn: usize) -> Option<CacheEntry> {
+        let entry = self.entries.remove(&lpn)?;
+        self.order.remove(&entry.tick);
+        Some(entry)
     }
 }
 
@@ -292,7 +176,7 @@ mod tests {
     use super::*;
 
     fn cache(capacity: usize) -> PageCache {
-        PageCache::try_new(capacity, 8).expect("reserve a small cache")
+        PageCache::try_new(capacity, 8).expect("small cache")
     }
 
     fn page(fill: u8, page_size: usize) -> Vec<u8> {
@@ -346,7 +230,6 @@ mod tests {
         let mut cache = cache(2);
         cache.insert(0, 10, &page(0, 8));
         cache.insert(1, 11, &page(1, 8));
-        // Promote 0, so 1 becomes the least recently used entry.
         assert!(cache.get(0, 10).is_some());
         cache.insert(2, 12, &page(2, 8));
 
@@ -357,14 +240,13 @@ mod tests {
     }
 
     #[test]
-    fn evicted_slot_and_buffer_are_reused() {
+    fn evicted_buffer_is_reused() {
         let mut cache = cache(1);
         cache.insert(0, 10, &page(1, 8));
         cache.insert(1, 11, &page(2, 8));
 
-        assert_eq!(cache.slots.len(), 1);
-        assert_eq!(cache.free_slots.len(), 0);
-        assert_eq!(cache.least_recent, Some(0));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.free_buffers.is_empty());
         assert_eq!(cache.get(1, 11), Some(page(2, 8).as_slice()));
     }
 
