@@ -11,7 +11,7 @@
 //! for a partial page, then waits on the request's condition variable. The
 //! completion callback copies the subrange out only in the scratch case.
 //!
-//! Deviations from C are in the [`crate::ftl`] module docs.
+//! Deviations from C are in the [`crate::ftl::page`] module docs.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -22,7 +22,7 @@ use crate::completion::{self, RawCompletion};
 use crate::device::{
     device_address, device_request, DeviceDirection, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
 };
-use crate::ftl::{PageFtl, PageFtlLock};
+use crate::ftl::page::{PageFtl, PageFtlLock};
 use crate::{pr_err, pr_warn};
 
 /// Release the staging page, when the read owned one, and the internal read
@@ -129,7 +129,7 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
     // (`ftl/page/page-read.c:71-78`), so a sector past the L2P table reads one
     // entry past its end. The port refuses it with the bound `update_map`
     // already applies, and the C ABI mirror reports the same `-EINVAL`. See
-    // `crate::ftl`.
+    // `crate::ftl::page`.
     let map_entries = pgftl.map_entries();
     if lpn >= map_entries {
         pr_err!("invalid lpn detected (lpn: {}, max: {})", lpn, map_entries);
@@ -264,7 +264,7 @@ mod tests {
     use super::*;
     use crate::device::ramdisk;
     use crate::device::{device, DeviceModule, DeviceOperations, Request, DEVICE_PAGE_SIZE};
-    use crate::ftl::page_map;
+    use crate::ftl::page::map;
     use core::ffi::{c_char, c_int};
     use core::mem::MaybeUninit;
 
@@ -346,7 +346,7 @@ mod tests {
     }
 
     /// Program logical page `lpn` through the device layer, then record its
-    /// physical page in the L2P table through `page_map`.
+    /// physical page in the L2P table through `map`.
     fn program(f: &mut Fixture, lpn: usize) {
         unsafe {
             let ppn = 1024 + lpn as u32;
@@ -361,7 +361,7 @@ mod tests {
             request.end_rq = None;
             let write = (*(*f.dev).d_op).write.expect("ramdisk vtable has write");
             assert_eq!(write(f.dev, request.as_ptr()), DEVICE_PAGE_SIZE as isize);
-            page_map::update_map(&mut f.pgftl, lpn * DEVICE_PAGE_SIZE, ppn).unwrap();
+            map::update_map(&mut f.pgftl, lpn * DEVICE_PAGE_SIZE, ppn).unwrap();
         }
     }
 

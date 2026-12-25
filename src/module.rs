@@ -6,10 +6,10 @@
 //! `page_ftl_module_init` reads the backend out of `flags` (`RAMDISK_MODULE` in
 //! `integration-test.c`). The flash layer ignores it.
 //!
-//! The submodule table holds C's single entry (`PAGE_FTL_MODULE = 0`), the
-//! `ffi_page_ftl_module_init` bridge ported from `ftl/page/page-interface.c`.
-//! The C table went with `interface/module.c`, so this is the only dispatcher.
-//! The `ffi_` prefix marks the crate's C ABI surface.
+//! The submodule table holds `PAGE_FTL_MODULE = 0` and `BLOCK_FTL_MODULE = 1`,
+//! their module init bridges. The C table went with `interface/module.c`, so
+//! this is the only dispatcher. The `ffi_` prefix marks the crate's C ABI
+//! surface.
 //!
 //! Deviations from C:
 //! - An out of range `modnum` returns `-EINVAL` (C indexes `submodule_init[]`
@@ -30,19 +30,24 @@ use crate::flash;
 use crate::flash::flash_device;
 use crate::{pr_err, pr_info};
 
-/// C's `PAGE_FTL_MODULE`, the only module number the header defines.
+/// C's `PAGE_FTL_MODULE`.
 pub const PAGE_FTL_MODULE: c_int = 0;
 
+/// C's `BLOCK_FTL_MODULE`.
+pub const BLOCK_FTL_MODULE: c_int = 1;
+
 /// Number of entries in C's `submodule_init[]`.
-pub const MODULE_COUNT: usize = 1;
+pub const MODULE_COUNT: usize = 2;
 
 /// Element type of C's `submodule_init[]`.
 pub type SubmoduleInitFn = unsafe extern "C" fn(*mut flash_device, u64) -> c_int;
 
 /// C's `submodule_init[]`, indexed by the `modnum` argument of
 /// [`ffi_module_init`].
-static SUBMODULE_INIT: [Option<SubmoduleInitFn>; MODULE_COUNT] =
-    [Some(crate::ftl::page_interface::ffi_page_ftl_module_init)];
+static SUBMODULE_INIT: [Option<SubmoduleInitFn>; MODULE_COUNT] = [
+    Some(crate::ftl::page::interface::ffi_page_ftl_module_init),
+    Some(crate::ftl::block::interface::ffi_block_ftl_module_init),
+];
 
 /// Dispatch through `table`, the body of [`ffi_module_init`]. The table is a
 /// parameter so tests can inject a mock submodule.
@@ -212,7 +217,7 @@ mod tests {
     #[test]
     fn init_dispatches_the_submodule_and_exit_runs_its_teardown() {
         let table: [Option<SubmoduleInitFn>; MODULE_COUNT] =
-            [Some(mock_submodule_init::<DISPATCH>)];
+            [Some(mock_submodule_init::<DISPATCH>), None];
         let mut flash: *mut flash_device = ptr::null_mut();
 
         let ret = unsafe { module_init_with(&table, PAGE_FTL_MODULE, &mut flash, 0) };
@@ -235,7 +240,8 @@ mod tests {
 
     #[test]
     fn init_rejects_an_out_of_range_module_number() {
-        let table: [Option<SubmoduleInitFn>; MODULE_COUNT] = [Some(mock_submodule_init::<RANGE>)];
+        let table: [Option<SubmoduleInitFn>; MODULE_COUNT] =
+            [Some(mock_submodule_init::<RANGE>), None];
         let mut flash: *mut flash_device = ptr::null_mut();
 
         let ret = unsafe { module_init_with(&table, MODULE_COUNT as c_int, &mut flash, 0) };
@@ -259,7 +265,7 @@ mod tests {
     #[test]
     fn a_failing_submodule_init_is_propagated_and_the_flash_is_released() {
         let table: [Option<SubmoduleInitFn>; MODULE_COUNT] =
-            [Some(mock_submodule_init::<INIT_FAILURE>)];
+            [Some(mock_submodule_init::<INIT_FAILURE>), None];
         MOCKS[INIT_FAILURE]
             .init_error
             .store(libc::ENOMEM as usize, Ordering::SeqCst);
@@ -274,7 +280,7 @@ mod tests {
     #[test]
     fn a_failing_submodule_exit_stops_before_the_flash_is_freed() {
         let table: [Option<SubmoduleInitFn>; MODULE_COUNT] =
-            [Some(mock_submodule_init::<EXIT_FAILURE>)];
+            [Some(mock_submodule_init::<EXIT_FAILURE>), None];
         let mut flash: *mut flash_device = ptr::null_mut();
         assert_eq!(
             unsafe { module_init_with(&table, PAGE_FTL_MODULE, &mut flash, 0) },
@@ -303,7 +309,7 @@ mod tests {
     #[test]
     fn the_shipped_table_dispatches_the_page_ftl() {
         use crate::device::DeviceModule;
-        use crate::ftl::page_interface::PAGE_FOPS;
+        use crate::ftl::page::interface::PAGE_FOPS;
 
         let mut flash: *mut flash_device = ptr::null_mut();
         let ret =

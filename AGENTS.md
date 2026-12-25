@@ -6,13 +6,13 @@ files (nearest file wins).
 
 ## Project
 
-A page-mapping NAND flash translation layer for Linux userspace, written in
-Rust. The four device backends (ramdisk by default, zoned, bluedbm and
-raspberry) are Rust behind cargo features, and the C surface is the headers in
-`include/`, which declare the C ABI `libftl_rust.a` exports. How the layers
-and the garbage collector fit together is in
-[docs/architecture.md](docs/architecture.md), and the boundary a C or C++
-consumer sees is in [docs/c-abi.md](docs/c-abi.md).
+A NAND flash translation layer for Linux userspace, written in Rust, with
+page-mapping and block-mapping FTL modules. The four device backends (ramdisk
+by default, zoned, bluedbm and raspberry) are Rust behind cargo features, and
+the C surface is the headers in `include/`, which declare the C ABI
+`libftl_rust.a` exports. How the layers, the page collector and the block
+merge path fit together is in [docs/architecture.md](docs/architecture.md), and
+the boundary a C or C++ consumer sees is in [docs/c-abi.md](docs/c-abi.md).
 
 ## Where the rules live
 

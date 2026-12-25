@@ -21,7 +21,7 @@
 //! 8K and doubles the physical bytes per logical byte. That amplification is
 //! inherent to the page geometry, not a buffer allocation cost.
 //!
-//! Deviations from C are in the [`crate::ftl`] module docs.
+//! Deviations from C are in the [`crate::ftl::page`] module docs.
 
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -33,9 +33,7 @@ use crate::bits;
 use crate::device::{
     device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
 };
-use crate::ftl::page_map;
-use crate::ftl::page_read;
-use crate::ftl::{PageFtl, PageFtlLock};
+use crate::ftl::page::{map, read, PageFtl, PageFtlLock};
 use crate::{pr_debug, pr_err};
 
 std::thread_local! {
@@ -137,7 +135,7 @@ fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io:
     read_rq.data = buffer.as_mut_ptr() as *mut c_void;
     read_rq.end_rq = None;
 
-    if page_read::read_page(pgftl, &mut read_rq).is_err() {
+    if read::read_page(pgftl, &mut read_rq).is_err() {
         pr_err!("previous buffer read failed");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
@@ -159,7 +157,7 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
     // C discards `page_ftl_update_map`'s result here
     // (`ftl/page/page-write.c:133`), so an out of range mapping is not
     // reported and the write still counts as done.
-    let _ = page_map::update_map(pgftl, sector, paddr.lpn);
+    let _ = map::update_map(pgftl, sector, paddr.lpn);
 
     pr_debug!(
         "new address: {} => {} (seg: {})",
@@ -204,7 +202,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     // C checks `lpn > nr_entries` (`ftl/page/page-write.c:175-179`), letting
     // the slot one past the table through and reading `trans_map` out of
     // bounds. `update_map` already refuses that slot with `lpn >= map_size`
-    // (`src/ftl/page_map.rs`), and this guard matches it. See `crate::ftl`.
+    // (`src/ftl/page/map.rs`), and this guard matches it. See `crate::ftl::page`.
     let nr_entries = pgftl.map_entries();
     if lpn >= nr_entries {
         pr_err!("invalid lpn detected (lpn: {}, max: {})", lpn, nr_entries);
@@ -220,7 +218,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
 
-    let Some(paddr) = page_map::get_free_page(pgftl) else {
+    let Some(paddr) = map::get_free_page(pgftl) else {
         pr_err!("cannot allocate the valid page from device");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
@@ -369,7 +367,7 @@ pub unsafe extern "C" fn ffi_page_ftl_write(
 mod tests {
     use super::*;
     use crate::device::{device, device_operations, DEVICE_PAGE_SIZE};
-    use crate::ftl::test_support::{self, Fixture};
+    use crate::ftl::page::test_support::{self, Fixture};
     use core::ptr;
 
     /// Two segments of four pages each, over a real ramdisk.
@@ -378,7 +376,7 @@ mod tests {
     const TOTAL_PAGES: usize = NR_SEGMENTS * PAGES_PER_SEGMENT;
 
     /// The geometry this module's tests run on. The fixture itself lives in
-    /// [`crate::ftl::test_support`], shared with the garbage collection tests.
+    /// [`crate::ftl::page::test_support`], shared with the garbage collection tests.
     fn new_fixture() -> Fixture {
         Fixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT)
     }

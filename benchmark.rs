@@ -1,8 +1,9 @@
-//! Performance benchmark over the page FTL, the Rust port of `benchmark.c`.
+//! Performance benchmark over the page and block FTLs, the Rust port of
+//! `benchmark.c`.
 //!
 //! Drives C's ABI in C's order: [`module::ffi_module_init`] over the device
 //! module `-d` names, `flash->f_op->open`, then
-//! [`page_interface::ffi_flash_write`] / [`page_interface::ffi_flash_read`] for
+//! [`interface::ffi_flash_write`] / [`interface::ffi_flash_read`] for
 //! every transfer. Nothing here mirrors a C struct.
 //!
 //! Kept from C: the `-m`, `-d`, `-t`, `-j`, `-b`, `-n`, `-p`, `-w`, `-h`
@@ -41,8 +42,8 @@ use std::time::{Duration, Instant};
 use ftl_rust::crc32;
 use ftl_rust::device::DeviceModule;
 use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page_interface;
-use ftl_rust::module::{self, PAGE_FTL_MODULE};
+use ftl_rust::ftl::page::interface;
+use ftl_rust::module::{self, BLOCK_FTL_MODULE, PAGE_FTL_MODULE};
 use libc::{off_t, ssize_t};
 
 /// `printf` to a stream, which C calls for its side effect and never checks.
@@ -89,7 +90,7 @@ const MIB: usize = 0x1 << 20;
 
 /// C's `module_str` and `module_list` as one table, in C's order: the `-m` name
 /// and the module number [`module::ffi_module_init`] takes.
-const MODULES: [(&str, c_int); 1] = [("pgftl", PAGE_FTL_MODULE)];
+const MODULES: [(&str, c_int); 2] = [("pgftl", PAGE_FTL_MODULE), ("bftl", BLOCK_FTL_MODULE)];
 
 /// C's `device_str` and `device_list` as one table, in C's order: the `-d` name
 /// and the device module number, which is C's `RAMDISK_MODULE` numbering.
@@ -613,9 +614,9 @@ struct Shared {
     next_thread_id: AtomicI32,
 }
 
-// Safety: every job reaches the handle through the page FTL's hooks, which hold
-// the FTL lock across the transfer. A job writes only its own slots and latency
-// vector, and the counters are atomics.
+// Safety: every job reaches the handle through the installed FTL's hooks, which
+// hold the FTL lock across the transfer. A job writes only its own slots and
+// latency vector, and the counters are atomics.
 unsafe impl Sync for Shared {}
 
 impl Shared {
@@ -678,14 +679,14 @@ fn sweep(shared: &Shared, workload: Workload, thread_id: usize) -> Vec<u64> {
         // `block_sz` bytes.
         let ret = unsafe {
             if workload.is_write() {
-                page_interface::ffi_flash_write(
+                interface::ffi_flash_write(
                     shared.flash,
                     buffer.as_mut_ptr().cast(),
                     shared.block_sz,
                     offset,
                 )
             } else {
-                page_interface::ffi_flash_read(
+                interface::ffi_flash_read(
                     shared.flash,
                     buffer.as_mut_ptr().cast(),
                     shared.block_sz,
@@ -1072,6 +1073,14 @@ mod tests {
     }
 
     #[test]
+    fn a_module_name_picks_its_table_entry() {
+        for (index, (name, _)) in MODULES.iter().enumerate() {
+            assert_eq!(parsed(&["b", "-m", name]).module_idx, index);
+        }
+        assert_eq!(parsed(&["b", "-mbftl"]).module_idx, 1);
+    }
+
+    #[test]
     fn an_argument_can_be_attached() {
         assert_eq!(parsed(&["b", "-j4"]).nr_jobs, 4);
         assert_eq!(parsed(&["b", "-mpgftl"]).module_idx, 0);
@@ -1223,7 +1232,7 @@ mod tests {
              -j <# of jobs> -b <block size(bytes)> -n <# of blocks> \
              -p <device path> [-w]\n"
         ));
-        assert!(text.contains("\t- modules     [pgftl]\n"));
+        assert!(text.contains("\t- modules     [pgftl, bftl]\n"));
         assert!(text.contains("\t- devices     [ramdisk, bluedbm, zone, raspberry]\n"));
         assert!(text.contains("\t- workloads   [write, read, randwrite, randread]\n"));
         assert!(text.contains("\t- jobs        (default: 0)\n"));

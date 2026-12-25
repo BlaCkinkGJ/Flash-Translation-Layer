@@ -21,7 +21,7 @@ use std::io;
 
 use crate::bits;
 use crate::device::{device_address, PADDR_EMPTY};
-use crate::ftl::PageFtl;
+use crate::ftl::page::PageFtl;
 use crate::{pr_err, pr_warn};
 
 /// C's `page_ftl_get_free_page`: pick the next free physical page.
@@ -170,7 +170,7 @@ mod tests {
     use crate::device::{
         device, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE,
     };
-    use crate::ftl::PageFtlSegment;
+    use crate::ftl::page::PageFtlSegment;
     use core::mem::MaybeUninit;
 
     /// Small but valid geometry: 3 segments of 16 pages each.
@@ -341,7 +341,7 @@ mod tests {
         // BITS_NOT_FOUND, so the port warns, retries, and re-assigns
         // alloc_segnum to the segment that supplied the page. C's scan returns
         // a bit at or past pages_per_segment, hands that out-of-range page from
-        // segment 0, and does not retry. See the deviation in `crate::ftl`.
+        // segment 0, and does not retry. See the deviation in `crate::ftl::page`.
         assert_eq!(f.pgftl.alloc_segnum, 1);
         // The desynced segment keeps its stale free-page counter, unlike C,
         // which decrements it for the out-of-range page.

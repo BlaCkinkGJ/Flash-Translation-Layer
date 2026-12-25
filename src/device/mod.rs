@@ -190,6 +190,18 @@ impl device_address {
         }
     }
 
+    /// Pack a segment and a segment-local page into one physical address
+    /// without the `u16` segment truncation of [`Self::from_segment_page`].
+    ///
+    /// `segment` is masked to the block field and `page` to the low
+    /// (bus + chip + page) field, so both stay inside the packed `u32`.
+    #[must_use]
+    pub const fn from_segment(segment: u32, page: u32) -> Self {
+        Self {
+            lpn: ((segment & BLOCK_MASK) << BLOCK_SHIFT) | (page & ((1u32 << BLOCK_SHIFT) - 1)),
+        }
+    }
+
     /// Bus (channel) of this address.
     #[must_use]
     pub const fn bus(&self) -> u32 {
@@ -938,6 +950,13 @@ mod tests {
         assert_eq!(
             device_address::from_segment_page(u16::MAX, 0).block(),
             u16::MAX as u32
+        );
+        let wide = device_address::from_segment(0x1_2345, 7);
+        assert_eq!(wide.block(), 0x1_2345 & BLOCK_MASK);
+        assert_eq!(wide.segment_page(), 7);
+        assert_eq!(
+            device_address::from_segment(BLOCK_MASK, PAGE_MASK | (CHIP_MASK << CHIP_SHIFT)).lpn,
+            (BLOCK_MASK << BLOCK_SHIFT) | (PAGE_MASK | (CHIP_MASK << CHIP_SHIFT))
         );
     }
 

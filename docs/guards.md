@@ -7,7 +7,7 @@ re-run it.
 
 ## Header guards
 
-Each of the thirteen headers wraps its declarations in `#ifndef FOO_H`. The
+Each of the fourteen headers wraps its declarations in `#ifndef FOO_H`. The
 guard keeps a second include in the same translation unit from redefining a
 struct or a prototype.
 
@@ -19,6 +19,7 @@ struct or a prototype.
 | `MODULE_H` | `include/module.h:8` | `make consumer-check` |
 | `PAGE_H` | `include/page.h:8` | `make consumer-check` |
 | `BITS_H` | `include/bits.h:8` | `make check` |
+| `BLOCK_H` | `include/block.h:8` | `make check` |
 | `BLUEDBM_H` | `include/bluedbm.h:8` | `make check` |
 | `CRC32_H` | `include/crc32.h:8` | `make check` |
 | `LIST_H` | `include/list.h:8` | `make check` |
@@ -29,7 +30,7 @@ struct or a prototype.
 
 `make consumer-check` compiles the five headers the consumer includes
 (`Makefile:253-257`), which is a real include with gcc at `-Werror`. The other
-eight are read by cppcheck, flawfinder and lizard through `make check`
+nine are read by cppcheck, flawfinder and lizard through `make check`
 (`Makefile:222-228`) but no compilation includes them, so a guard there is
 currently checked by parsing only.
 
@@ -46,7 +47,7 @@ redefinition under `-Werror`.
 
 `extern "C"` around the public declarations, guarded by `#ifdef __cplusplus`,
 is what lets a C++ consumer link the archive. Without it the C++ compiler
-mangles the declarations and the link fails. The wrappers are in all thirteen
+mangles the declarations and the link fails. The wrappers are in all fourteen
 headers, for example `include/module.h:11-13`. The `static_assert` macros
 choose the C++ or the C spelling behind the same guard
 (`include/flash.h:71-76`, `include/device.h:215-222`, `include/list.h:34-38`,
@@ -61,7 +62,7 @@ $ echo $?
 0
 ```
 
-with `all.cpp` including all thirteen headers. It compiles, which exercises
+with `all.cpp` including all fourteen headers. It compiles, which exercises
 the C++ half of every wrapper and every `static_assert` macro, and a probe
 that calls `ffi_module_init` leaves `U _ffi_module_init` in the object file,
 the unmangled name the archive exports.
@@ -233,7 +234,8 @@ real dependency cannot run on every machine.
 | `NandApi` | `src/device/raspberry.rs:181` | the libnand entry points |
 | `MemioApi` | `src/device/bluedbm.rs:242` | the libmemio entry points |
 | libmemio symbols | `src/device/bluedbm.rs:962` | the library in a test build |
-| `Fixture` | `src/ftl/test_support.rs:39` | a small ramdisk geometry |
+| `Fixture` | `src/ftl/page/test_support.rs:35` | a small ramdisk geometry |
+| `BlockFixture` | `src/ftl/block/test_support.rs:211` | a strict ordering and fault-injecting test backend |
 
 The dispatch functions take their table as a parameter, so the shipped table
 and a mock table run the same code. That is how
@@ -246,11 +248,14 @@ symbols in their `system` constructor and from fakes in `fake_api`
 what lets the raspberry and BlueDBM backends have tests at all on a machine
 without those libraries.
 `Fixture` wraps a real ramdisk backend narrowed to a four-segment geometry.
+`BlockFixture` uses a small in-memory NAND model that rejects non-contiguous
+page programs and double programs between erases, and can fail a chosen write
+or erase.
 
-`page_core::open_without_collector` is the one test-only variant of a
+`page::page_core::open_without_collector` is the one test-only variant of a
 production entry point. It runs the same setup as `open` and leaves the
 collector unspawned, for the tests that call the internals directly and so
-could not share the FTL with a live thread (`src/ftl/page_core.rs:679`).
+could not share the FTL with a live thread (`src/ftl/page/page_core.rs:679`).
 
 These compile only with `cargo test`, and the `#[cfg(test)]` attribute is what
 keeps a fake out of the release archive. Verified by `make test` and, for the

@@ -23,9 +23,7 @@ use crate::device::{
     device, device_address, device_operations, device_request, DeviceDirection, DeviceModule,
     Request, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
-use crate::ftl::page_read;
-use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlSegment};
+use crate::ftl::page::{read, write, PageFtl, PageFtlSegment};
 
 /// `u64` words reserved for one segment's `use_bits` bitmap. C sizes it with
 /// `BITS_TO_UINT64_ALIGN(pages_per_segment)`, and this is comfortably past it
@@ -233,7 +231,7 @@ unsafe fn dev_write(dev: *mut device, request: *mut device_request) -> isize {
     write(dev, request)
 }
 
-/// A ramdisk device plus an unopened [`PageFtl`], for the `page_core`
+/// A ramdisk device plus an unopened [`PageFtl`], for the `core`
 /// lifecycle tests.
 ///
 /// [`Fixture`] builds the FTL's state by hand because the read, write and GC
@@ -340,7 +338,7 @@ impl Drop for CoreFixture {
             // A test that opened and did not close leaves the FTL's state to
             // this teardown, which is also what releases the thread.
             if !self.pgftl.trans_map.is_empty() || !self.pgftl.segments.is_empty() {
-                let _ = crate::ftl::page_core::close(ptr::addr_of_mut!(*self.pgftl));
+                let _ = crate::ftl::page::page_core::close(ptr::addr_of_mut!(*self.pgftl));
             }
             (*self.dev).d_op = self.saved_ops;
             assert_eq!(ramdisk::ffi_ramdisk_close(self.dev), 0);
@@ -360,7 +358,7 @@ impl Drop for Fixture {
 }
 
 /// Write `data.len()` bytes at absolute byte `sector` through
-/// [`page_write::write_page`].
+/// [`write::write_page`].
 pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<usize> {
     let mut request = Request::new().expect("allocate a request");
     request.flag = DeviceDirection::Write.into();
@@ -368,7 +366,7 @@ pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<u
     request.data_len = data.len();
     request.data = data.as_mut_ptr() as *mut core::ffi::c_void;
     request.end_rq = None;
-    page_write::write_page(&mut f.pgftl, &mut request)
+    write::write_page(&mut f.pgftl, &mut request)
 }
 
 /// Read `buf.len()` bytes at absolute byte `sector` through the read path.
@@ -378,7 +376,7 @@ pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usi
     request.sector = sector;
     request.data_len = buf.len();
     request.data = buf.as_mut_ptr() as *mut core::ffi::c_void;
-    page_read::read_page(&mut f.pgftl, &mut request)
+    read::read_page(&mut f.pgftl, &mut request)
 }
 
 /// Read physical page `ppn` straight from the device.

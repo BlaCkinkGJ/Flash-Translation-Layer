@@ -2,7 +2,7 @@
 
 Every implementation in this tree is Rust. The archive the build produces is
 `libftl_rust.a` (`Cargo.toml:10`, `Makefile:82`), and the only C left is the
-thirteen headers under `include/`, which declare the symbols that archive
+fourteen headers under `include/`, which declare the symbols that archive
 exports. This document explains what that boundary is, which parts of it a
 consumer sees, and how the tree proves it still works.
 
@@ -61,11 +61,11 @@ recording which C source used to hold the implementation and when it went.
 
 Every symbol the archive exports carries the `ffi_` prefix
 (`include/AGENTS.md:19-20`).
-There are 47 `#[no_mangle]` functions in `src/`, 46 of them prefixed. The
-prefix marks the C ABI surface, so it is greppable as one pattern and cannot
-collide with a Rust-native name in the same module. A header and the module
-behind it then name the same thing, which is what makes the pairing above
-readable.
+There are 49 `#[no_mangle]` functions in production code in `src/`, 48 of them
+prefixed. The prefix marks the C ABI surface, so it is greppable as one pattern
+and cannot collide with a Rust-native name in the same module. A header and
+the module behind it then name the same thing, which is what makes the pairing
+above readable.
 
 There is one documented exception. `crc32` predates the migration and keeps
 its plain name:
@@ -83,11 +83,11 @@ every existing consumer for no gain, so the exception is recorded in
 Nothing forces the two sets to be equal, and they are not. The counts, all
 from the same tree:
 
-- 47 `#[no_mangle]` functions in `src/`
-- 39 of them exported by a default `cargo build --release` archive, the
+- 49 `#[no_mangle]` functions in production code in `src/`
+- 41 of them exported by a default `cargo build --release` archive, the
   other 8 being the bluedbm, raspberry and zone symbols
-- 34 distinct symbols declared across the thirteen headers
-- 28 declared and exported, 11 exported with no declaration, and 6 declared
+- 36 distinct symbols declared across the fourteen headers
+- 30 declared and exported, 11 exported with no declaration, and 6 declared
   but absent from the default archive
 - the remaining 2, `ffi_bluedbm_close` and `ffi_raspberry_close`, are in no
   header and in no default archive, only in a feature build
@@ -161,16 +161,22 @@ halves are declared next to each other.
 - The module handle comes from `ffi_module_init` and goes back to
   `ffi_module_exit` (`include/module.h:28-29`). Exit runs the submodule
   teardown, then releases the flash handle, so a consumer calls exactly one
-  free for the one init.
+  free for the one init. Module 0 is `PAGE_FTL_MODULE`, module 1 is
+  `BLOCK_FTL_MODULE` (`include/module.h:19-22`).
 - A flash handle is created by `ffi_flash_module_init` and released by
   `ffi_flash_module_exit` (`include/flash.h:114-115`, `src/flash.rs:118,145`).
-  The page FTL installs its own teardown into `f_submodule_exit`, so a
+  Each FTL module installs its own teardown into `f_submodule_exit`, so a
   consumer never calls the pair directly while a submodule is live.
+- `include/block.h` declares the block module pair
+  `ffi_block_ftl_module_init` / `ffi_block_ftl_module_exit` and
+  `BLOCK_FTL_IOCTL_TRIM` (`include/block.h:19,33-34`). `BlockFtl` is a plain
+  Rust type with no `repr(C)`: a consumer reaches it only through `f_private`
+  and the `BLOCK_FOPS` hooks (`src/ftl/block/interface.rs:188`).
 - A device request is allocated by `ffi_device_alloc_request` and released by
   `ffi_device_free_request` (`include/device.h:335-336`,
   `src/device/mod.rs:663,697`). The read and write paths free the caller's
   request on the success path, exactly as C did
-  (`src/ftl/page_read.rs:214-217`, `src/ftl/page_write.rs:266-271`), so a
+  (`src/ftl/page/read.rs:214-217`, `src/ftl/page/write.rs:266-271`), so a
   consumer frees it again only after an error return. Rust callers use the
   `Request` wrapper instead (`src/device/mod.rs:713`), whose `Drop` calls the
   free.
@@ -182,9 +188,9 @@ halves are declared next to each other.
 
 The device module pair `ffi_device_module_init` / `ffi_device_module_exit`
 (`include/device.h:338-340`, `src/device/mod.rs:835,848`) is internal to that
-contract. The page FTL calls it inside `ffi_page_ftl_module_init`, and
-`ffi_page_ftl_module_exit` tears it down through the flash handle
-(`src/ftl/page_interface.rs:352,401`), so a consumer that uses the module pair
+contract. Each FTL module calls it inside its module init and tears it down
+through the flash handle (`src/ftl/page/interface.rs:352,401`,
+`src/ftl/block/interface.rs:203,229`), so a consumer that uses the module pair
 never touches it.
 
 ## The call boundary
@@ -210,7 +216,9 @@ staging prefix under `$(PREFIX)`, compiles the consumer with
 `-Wall -Wextra -Werror`, links it with `-lftl_rust -lm -lpthread`, and runs
 it. The consumer calls `ffi_module_init` with `PAGE_FTL_MODULE` and
 `RAMDISK_MODULE`, opens the flash, writes a value, reads it back, compares,
-closes and calls `ffi_module_exit`.
+closes and calls `ffi_module_exit`. `include/block.h` is parsed by `make check`
+and its module hooks are exercised by `tests/block_ftl.rs`. The generated C
+consumer does not include `block.h`.
 
 That is why it is the real proof. Every claim this document makes is checked
 by it: the headers compile as C, the `extern "C"` wrappers and the
@@ -227,6 +235,6 @@ the tree, which is why `gcc` is the only compiler a Linux build needs
 The C++ half of the wrapper is not exercised by any target, because no C++
 source lives here and the build deliberately needs no `g++`
 (`include/AGENTS.md:18`). It is checked by hand: a translation unit including
-all thirteen headers compiles clean under
+all fourteen non-generated headers compiles clean under
 `g++ -std=c++17 -Wall -Wextra -Werror`. `docs/guards.md` records the same
 check.

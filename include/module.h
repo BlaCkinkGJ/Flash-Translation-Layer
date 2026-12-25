@@ -18,6 +18,7 @@ extern "C" {
 
 enum {
 	PAGE_FTL_MODULE = 0 /**< page FTL number*/,
+	BLOCK_FTL_MODULE = 1 /**< block FTL number*/,
 };
 
 /*

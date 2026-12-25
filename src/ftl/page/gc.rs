@@ -6,8 +6,8 @@
 //! `valid_page_copy`. The entry points are [`ffi_page_ftl_do_gc`] and
 //! [`ffi_page_ftl_gc_from_list`]. C's `page_ftl_gc_list_cmp` is the sort key
 //! `pick_gc_target` uses, the request dispatch is
-//! [`crate::ftl::page_core::submit_request`], and the segment reset is
-//! [`crate::ftl::page_core::segment_data_init`].
+//! [`crate::ftl::page::page_core::submit_request`], and the segment reset is
+//! [`crate::ftl::page::page_core::segment_data_init`].
 //!
 //! Flow matches C: sort the GC list by valid page count, take its head, pin
 //! the victim's free page count to 0 so the copy cannot allocate back into it,
@@ -15,7 +15,7 @@
 //! list), erase through `d_op->erase`, then reset segment metadata and the
 //! `gc_seg_bits` bit.
 //!
-//! Deviations from C are in the [`crate::ftl`] module docs.
+//! Deviations from C are in the [`crate::ftl::page`] module docs.
 
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
@@ -25,10 +25,7 @@ use crate::bits;
 use crate::device::{
     self, device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST,
 };
-use crate::ftl::page_core;
-use crate::ftl::page_read;
-use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlLock};
+use crate::ftl::page::{page_core, read, write, PageFtl, PageFtlLock};
 use crate::{pr_debug, pr_err};
 
 /// C's `page_ftl_erase_end_rq`: free the erase request. Runs on the device's
@@ -134,7 +131,7 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     request.data = buffer.as_mut_ptr() as *mut c_void;
     request.end_rq = None;
 
-    let ret = match page_read::read_page(pgftl, &mut request) {
+    let ret = match read::read_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -173,7 +170,7 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
     request.data = data.as_mut_ptr() as *mut c_void;
     request.end_rq = None;
 
-    let ret = match page_write::write_page(pgftl, &mut request) {
+    let ret = match write::write_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -346,7 +343,7 @@ mod tests {
     use super::*;
     use crate::bits;
     use crate::device::DEVICE_PAGE_SIZE;
-    use crate::ftl::test_support::{self, Fixture};
+    use crate::ftl::page::test_support::{self, Fixture};
     use core::ptr;
 
     /// Four segments of four pages each: enough for two full victim segments, a

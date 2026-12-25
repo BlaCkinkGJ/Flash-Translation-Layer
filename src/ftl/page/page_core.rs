@@ -6,10 +6,10 @@
 //! file's: `alloc_bitmap`, `init_segment`, `init_map`, the GC thread's
 //! `gc_thread_iteration` turn and `gc_pass` body, and `checkpoint_save` /
 //! `checkpoint_load`. C's `page_ftl_segment_data_init` lives here as
-//! [`segment_data_init`], which [`crate::ftl::page_gc`] calls.
+//! [`segment_data_init`], which [`crate::ftl::page::gc`] calls.
 //! `page_ftl_free_segments` and `page_ftl_init_bus_lock` have no port: the
 //! buffers are owned here and the lock array is deleted (see the deviations in
-//! [`crate::ftl`]).
+//! [`crate::ftl::page`]).
 
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::size_of;
@@ -26,10 +26,9 @@ use std::sync::{Mutex, MutexGuard};
 use crate::bits;
 use crate::crc32;
 use crate::device::{device_address, device_request, DeviceDirection, PADDR_EMPTY};
-use crate::ftl::page_gc;
-use crate::ftl::page_read;
-use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+use crate::ftl::page::{
+    gc, read, write, PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// C's `CRC32_INIT` (`include/crc32.h:9`), the seed of the checkpoint's
@@ -48,11 +47,11 @@ const GC_THREAD_INTERVAL: Duration = Duration::from_secs(1);
 /// `close` removes the key after the join.
 static GC_THREAD_STOP: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
-/// The GC thread stop set, taken through [`crate::ftl::lock_recover`]. The set
+/// The GC thread stop set, taken through [`crate::ftl::lock::lock_recover`]. The set
 /// holds addresses whose updates cannot panic, so recovery only ever sees a
 /// poison another thread left behind.
 fn gc_thread_stop() -> MutexGuard<'static, Option<HashSet<usize>>> {
-    crate::ftl::lock_recover(&GC_THREAD_STOP)
+    crate::ftl::lock::lock_recover(&GC_THREAD_STOP)
 }
 
 /// Ask the collector of the FTL at `key` to stop, C's
@@ -206,11 +205,9 @@ fn init_map(pgftl: &mut PageFtl) -> c_int {
 /// `EINVAL` for a flag C does not define, otherwise the dispatched path's error.
 pub fn submit_request(pgftl: &mut PageFtl, request: &mut device_request) -> io::Result<isize> {
     match request.direction() {
-        Some(DeviceDirection::Write) => {
-            page_write::write_page(pgftl, request).map(|len| len as isize)
-        }
-        Some(DeviceDirection::Read) => page_read::read_page(pgftl, request).map(|len| len as isize),
-        Some(DeviceDirection::Erase) => page_gc::do_gc(pgftl).map(|()| 0),
+        Some(DeviceDirection::Write) => write::write_page(pgftl, request).map(|len| len as isize),
+        Some(DeviceDirection::Read) => read::read_page(pgftl, request).map(|len| len as isize),
+        Some(DeviceDirection::Erase) => gc::do_gc(pgftl).map(|()| 0),
         None => {
             pr_err!("invalid flag detected: {}", request.flag);
             Err(io::Error::from_raw_os_error(libc::EINVAL))
@@ -233,7 +230,7 @@ fn gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
     // and this request only carries the erase flag into `gc_from_list`.
     let mut request = unsafe { core::mem::MaybeUninit::<device_request>::zeroed().assume_init() };
     request.flag = DeviceDirection::Erase.into();
-    page_gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
+    gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
 }
 
 /// One turn of C's GC thread loop after the sleep (`ftl/page/page-core.c:55-70`):
@@ -679,7 +676,7 @@ unsafe fn open_impl(
         Ok(handle) => {
             // Under the mutex, so an early-waking collector cannot be in a pass
             // while the owner writes these fields.
-            let _guard = crate::ftl::lock_recover(&(*pgftl).mutex);
+            let _guard = crate::ftl::lock::lock_recover(&(*pgftl).mutex);
             (*pgftl).gc_thread = Some(handle);
             (*pgftl).checkpoint = checkpoint;
             0
@@ -773,7 +770,7 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     // Take the handle under the mutex: the collector may be in a pass, and
     // `gc_thread` sits in the allocation its borrow covers.
     let collector = {
-        let _guard = crate::ftl::lock_recover(&(*pgftl).mutex);
+        let _guard = crate::ftl::lock::lock_recover(&(*pgftl).mutex);
         (*pgftl).gc_thread.take()
     };
     // C joins whatever `gc_thread` holds, including the zeroed field `open`
@@ -888,7 +885,7 @@ pub unsafe extern "C" fn ffi_page_ftl_segment_data_init(
 mod tests {
     use super::*;
     use crate::device::{Request, DEVICE_PAGE_SIZE};
-    use crate::ftl::test_support::{self, CoreFixture};
+    use crate::ftl::page::test_support::{self, CoreFixture};
     use core::sync::atomic::AtomicUsize;
 
     /// Two segments of four pages: small enough that a write and an overwrite
@@ -1131,7 +1128,7 @@ mod tests {
         request_gc_stop(key);
         let f_ptr = core::ptr::addr_of_mut!(*f.pgftl);
         let collector = unsafe {
-            let _guard = crate::ftl::lock_recover(&(*f_ptr).mutex);
+            let _guard = crate::ftl::lock::lock_recover(&(*f_ptr).mutex);
             (*f_ptr)
                 .gc_thread
                 .take()

@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 
 use ftl_rust::device::DeviceModule;
 use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page_interface;
-use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
+use ftl_rust::ftl::page::interface;
+use ftl_rust::ftl::page::PAGE_FTL_IOCTL_TRIM;
 use ftl_rust::module::{self, PAGE_FTL_MODULE};
 use libc::{off_t, ssize_t};
 
@@ -171,7 +171,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         // open until every worker has joined, and `buffer` is `BLOCK_SIZE`
         // writable bytes.
         let ret = unsafe {
-            page_interface::ffi_flash_read(
+            interface::ffi_flash_read(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,
@@ -228,7 +228,7 @@ fn write_thread(flash: SharedFlash, seed: u64) {
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
         let ret = unsafe {
-            page_interface::ffi_flash_write(
+            interface::ffi_flash_write(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,
@@ -263,7 +263,7 @@ fn overwrite_thread(flash: SharedFlash) {
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
         let ret = unsafe {
-            page_interface::ffi_flash_write(
+            interface::ffi_flash_write(
                 flash,
                 buffer.as_mut_ptr().cast(),
                 BLOCK_SIZE,

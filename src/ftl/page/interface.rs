@@ -4,7 +4,7 @@
 //! FTL reaches its state through `flash->f_private`. The five functions above
 //! the table are C's `page_ftl_*_interface` entry points, each casting
 //! `f_private` back to [`PageFtl`] (`page_ftl_of`) then driving
-//! [`crate::ftl::page_core`] and [`crate::ftl::page_gc`].
+//! [`crate::ftl::page::page_core`] and [`crate::ftl::page::gc`].
 //!
 //! [`ffi_page_ftl_module_init`] and [`ffi_page_ftl_module_exit`] are C's
 //! `page_ftl_module_init` and `page_ftl_module_exit`, run by the dispatch in
@@ -21,7 +21,7 @@
 //! callers. C has no such pair: its callers reach through `f_op` themselves
 //! (`integration-test.c:95`, `benchmark.c:646`).
 //!
-//! Deviations from C are in the [`crate::ftl`] module docs.
+//! Deviations from C are in the [`crate::ftl::page`] module docs.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
@@ -29,9 +29,7 @@ use libc::{off_t, size_t, ssize_t};
 
 use crate::device::{device, DeviceDirection, Request};
 use crate::flash::{flash_device, flash_operations};
-use crate::ftl::page_core;
-use crate::ftl::page_gc;
-use crate::ftl::{PageFtl, PageFtlLock, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
+use crate::ftl::page::{gc, page_core, PageFtl, PageFtlLock, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
 use crate::{pr_debug, pr_err, pr_info};
 
 /// The page FTL a flash handle carries, C's
@@ -84,7 +82,7 @@ unsafe extern "C" fn page_ftl_open_interface(
 ///
 /// The return value is C's, quirk included: a request that fails after an
 /// earlier one succeeded returns the byte count written so far, not an error
-/// (`ftl/page/page-interface.c:119-125`, `:140-144`). See [`crate::ftl`].
+/// (`ftl/page/page-interface.c:119-125`, `:140-144`). See [`crate::ftl::page`].
 ///
 /// # Safety
 /// `flash` is a live handle carrying an opened page FTL, and `buffer` points at
@@ -181,7 +179,7 @@ unsafe extern "C" fn page_ftl_write_interface(
 /// C stages every chunk through a page sized `malloc` and copies out of it
 /// (`ftl/page/page-interface.c:200-205`, `:241`). The port hands the caller's
 /// buffer to the read path directly, because
-/// [`crate::ftl::page_read::read_page`] already stages the device read in its
+/// [`crate::ftl::page::read::read_page`] already stages the device read in its
 /// own scratch page and copies the subrange into the request's buffer.
 ///
 /// Reports `-ENOMEM` when the per chunk request cannot be allocated
@@ -285,7 +283,7 @@ unsafe extern "C" fn page_ftl_close_interface(flash: *mut flash_device) -> c_int
 /// variadic argument. The two in-tree callers pass only the request
 /// (`integration-test.rs:322`, `example/rw_example.rs:97`), so the Rust slot is
 /// narrowed to that shape and the command reaches the operation type safely.
-/// See [`crate::ftl`].
+/// See [`crate::ftl::page`].
 ///
 /// # Safety
 /// `flash` is a live handle carrying an opened page FTL.
@@ -314,7 +312,7 @@ unsafe extern "C" fn page_ftl_ioctl_interface(flash: *mut flash_device, request:
     }
 
     device_rq.flag = DeviceDirection::Erase.into();
-    match page_gc::gc_from_list(pgftl, &mut device_rq, PAGE_FTL_GC_ALL) {
+    match gc::gc_from_list(pgftl, &mut device_rq, PAGE_FTL_GC_ALL) {
         Ok(ret) => ret as c_int,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO)),
     }
@@ -476,7 +474,7 @@ mod tests {
     use super::*;
     use crate::bits;
     use crate::device::{device_address, DeviceModule, DEVICE_PAGE_SIZE, PADDR_EMPTY};
-    use crate::ftl::test_support::Fixture;
+    use crate::ftl::page::test_support::Fixture;
     use crate::module::{self, PAGE_FTL_MODULE};
     use core::sync::atomic::Ordering;
 

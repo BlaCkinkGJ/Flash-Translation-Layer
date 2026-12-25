@@ -3,10 +3,11 @@
 ![build-and-test](https://github.com/BlaCkinkGJ/Flash-Translation-Layer/actions/workflows/build.yml/badge.svg)
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/9b16f37d8a314e14a049312b5cfad674)](https://www.codacy.com/gh/BlaCkinkGJ/Flash-Translation-Layer/dashboard?utm_source=github.com&utm_medium=referral&utm_content=BlaCkinkGJ/Flash-Translation-Layer&utm_campaign=Badge_Grade)
 
-A page-mapping NAND flash translation layer for Linux userspace, written in
-Rust. C and C++ programs link one static library, `libftl_rust.a`, through the
-headers in `include/`. The device backend is pluggable: a ramdisk by default,
-with zoned, bluedbm and raspberry backends behind cargo features.
+A NAND flash translation layer for Linux userspace, written in Rust, with a
+page-mapping module and a block-mapping module. C and C++ programs link one
+static library, `libftl_rust.a`, through the headers in `include/`. The device
+backend is pluggable: a ramdisk by default, with zoned, bluedbm and raspberry
+backends behind cargo features.
 
 ## Structure
 
@@ -17,7 +18,8 @@ flowchart TB
     subgraph crate["crate (src/)"]
         module["module: entry point"]
         flash["flash: vtable handle"]
-        ftl["ftl: page core, interface, read, write, gc, map"]
+        ftl["ftl/page: page core, interface, read, write, gc, map"]
+        block["ftl/block: block map, log blocks, merge, checkpoint"]
         device["device: geometry and backend table"]
         ramdisk["ramdisk (in-memory, default)"]
         zone["zone (feature)"]
@@ -28,10 +30,15 @@ flowchart TB
 
         module --> flash
         module --> ftl
+        module --> block
         ftl -->|"installs PAGE_FOPS"| flash
+        block -->|"installs BLOCK_FOPS"| flash
         ftl --> device
+        block --> device
         ftl --> shared
+        block --> shared
         ftl --> crc
+        block --> crc
         device --> ramdisk
         device --> zone
         device --> bluedbm
@@ -47,7 +54,7 @@ flowchart TB
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Rust crate: device layer, four backends, page FTL |
+| `src/` | Rust crate: device layer, four backends, page and block FTLs |
 | `include/` | C ABI headers |
 | `ftl.yaml` | GC tuning and per-backend geometry |
 | `tools/` | generator from `ftl.yaml` and its tests |
@@ -110,10 +117,20 @@ files with `make install DESTDIR=<dir>`.
 
 ## Usage
 
-A caller passes a byte offset and a length. The FTL splits the request into
-page operations, maps each logical page to a physical page through a page-level
-L2P table, and drives the backend one NAND operation at a time. Garbage
-collection runs in the background and reclaims space by segment.
+A caller passes a byte offset and a length. The module selected by
+`ffi_module_init` owns the translation:
+
+- `PAGE_FTL_MODULE` (`0`) maps every logical page through a page-level L2P
+  table and runs garbage collection in a background thread.
+- `BLOCK_FTL_MODULE` (`1`) maps each logical block to a segment, sends updates
+  to per-LBN append-only log blocks, and merges log blocks synchronously into
+  fresh data segments. It has no background thread.
+
+Both modules expose the same `open` / `read` / `write` / `ioctl` / `close`
+flash hooks and drive the backend one NAND page operation at a time. A clean
+`close` writes each module's own checkpoint file (`<name>.ckpt` or
+`<name>.bftl.ckpt`). Power-loss recovery and journaling are tracked in issue
+#177.
 
 Run the Rust example over the ramdisk:
 
@@ -129,9 +146,10 @@ and block count:
 
 ```bash
 ./benchmark.out -m pgftl -d ramdisk -t write -j 4 -b 1048576 -n 100
+./benchmark.out -m bftl -d ramdisk -t randwrite -j 4 -b 8192 -n 1000
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the read, write and GC
+See [docs/architecture.md](docs/architecture.md) for the page and block FTL
 paths and [docs/c-abi.md](docs/c-abi.md) for the C surface and ownership.
 
 ## Testing

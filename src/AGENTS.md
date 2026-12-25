@@ -50,7 +50,7 @@ Structure](https://kentcdodds.com/blog/newspaper-code-structure).
   beside their caller when moving them would break the port's order.
 - Import types and traits unqualified and import their module
   (`use crate::bits`). Qualify calls to free functions with the module name
-  (`bits::set_bit`, `page_map::get_free_page`, `module::ffi_module_init`). Keep
+  (`bits::set_bit`, `map::get_free_page`, `module::ffi_module_init`). Keep
   one module per `use` statement. Glob imports are limited to `use super::*` in
   inline test modules.
 - Document every public item. Add `# Errors`, `# Panics` and `# Safety`
@@ -76,10 +76,14 @@ cargo feature mirroring the existing ones, wire the entry into the table in
 
 ## Adding a new FTL policy
 
-New module under `src/ftl/`, declared in `src/ftl/mod.rs`. Register its C ABI
-entry point in `src/ftl/page_interface.rs` and declare it in `include/page.h`
-when C calls it. Keep allocation, GC ownership and locking in one place, with
-Rust owning the FTL state and the device IO.
+The page FTL lives under `src/ftl/page/` and the block FTL under
+`src/ftl/block/`. Declare a new module in that directory's `mod.rs`. Register
+its C ABI entry point in `src/ftl/page/interface.rs` or
+`src/ftl/block/interface.rs` and declare it in `include/page.h` or
+`include/block.h` when C calls it. Shared lock policy lives in
+`src/ftl/lock.rs` and the shared module root is `src/ftl/mod.rs`. Keep
+allocation, GC or merge ownership and locking in one place, with Rust owning
+the FTL state and the device IO.
 
 ## Mixing Rust
 
