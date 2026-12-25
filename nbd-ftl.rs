@@ -138,9 +138,9 @@ impl Ftl {
 
     /// Read the capacity exposed to the block layer.
     ///
-    /// The raw device keeps a fifth of its pages free for garbage collection
-    /// and overwrite allocation, so the advertised capacity is smaller than
-    /// the physical total.
+    /// The raw device keeps a fifth of its pages back for reserved journal and
+    /// checkpoint segments, garbage collection and overwrite allocation, so
+    /// the advertised capacity is smaller than the physical total.
     ///
     /// # Safety
     /// `flash` is an initialized flash handle whose page FTL open succeeded.

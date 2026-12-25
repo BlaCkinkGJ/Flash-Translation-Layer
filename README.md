@@ -132,8 +132,9 @@ sudo ./target/debug/nbd-ftl /dev/nbd0
 `-d` selects the FTL backend, and `file` needs `--features 'nbd file'`. `-n`
 sets the FTL open name, for example `-n /dev/nullb0` for zone or the backing
 file path for `file`. The block device uses 4096-byte logical blocks and
-exposes four fifths of the page store, keeping the rest for garbage collection
-and overwrite allocation. Recovery uses the on-device journal and checkpoints,
+exposes four fifths of the device. The rest leaves room for the reserved
+journal and checkpoint segments, garbage collection and overwrite allocation.
+Recovery uses the on-device journal and checkpoints,
 so persistence across runs needs `file` or `zone`. Send SIGINT or SIGTERM to
 disconnect.
 
