@@ -137,8 +137,8 @@ pub unsafe extern "C" fn ffi_page_ftl_get_free_page(pgftl: *mut PageFtl) -> devi
     }
     // SAFETY: the null check above and the caller contract keep `pgftl` live
     // while the guard holds the FTL mutex.
-    let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-    get_free_page(lock.get()).unwrap_or(device_address::from(PADDR_EMPTY))
+    get_free_page(unsafe { PageFtlLock::acquire(pgftl) }.get())
+        .unwrap_or(device_address::from(PADDR_EMPTY))
 }
 
 /// The C-ABI entry point for [`update_map`]. The native error becomes its
@@ -160,11 +160,8 @@ pub unsafe extern "C" fn ffi_page_ftl_update_map(
     }
     // SAFETY: the null check above and the caller contract keep `pgftl` live
     // while the guard holds the FTL mutex.
-    let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-    match update_map(lock.get(), sector, ppn) {
-        Ok(()) => 0,
-        Err(err) => -(err.raw_os_error().unwrap_or(libc::EINVAL)),
-    }
+    update_map(unsafe { PageFtlLock::acquire(pgftl) }.get(), sector, ppn)
+        .map_or_else(|err| -(err.raw_os_error().unwrap_or(libc::EINVAL)), |()| 0)
 }
 
 #[cfg(test)]

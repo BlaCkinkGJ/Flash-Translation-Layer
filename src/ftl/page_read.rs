@@ -170,13 +170,11 @@ pub fn read_page(
 
     let data_len = request.data_len;
     if let Some(page) = pgftl.cache.get(lpn, paddr_word) {
-        if data_len > 0 {
-            // SAFETY: the request contract ties `data` to `data_len` writable
-            // bytes for the duration of this call.
-            if let Some(buf) = unsafe { request.buffer_mut() } {
-                buf.copy_from_slice(&page[offset..offset + data_len]);
-            }
-        }
+        // SAFETY: the request contract ties `data` to `data_len` writable
+        // bytes for the duration of this call.
+        unsafe { request.buffer_mut() }
+            .into_iter()
+            .for_each(|buf| buf.copy_from_slice(&page[offset..offset + data_len]));
         return Ok(data_len);
     }
 
@@ -247,24 +245,27 @@ pub fn read_page(
     // C waits on the request's condition variable (`page-read.c:129-133`).
     completion::wait(&RawCompletion(request));
 
-    if fill_cache {
-        if uses_page_buffer {
+    match (fill_cache, uses_page_buffer) {
+        (true, true) => {
             // SAFETY: the separate page buffer came from `vec![0u8; page_size]`
             // and `read_end_rq` left it for this function to release after the
             // successful wait.
             let page = unsafe { Vec::from_raw_parts(page_ptr, page_size, page_size) };
             pgftl.cache.insert(lpn, paddr_word, &page);
-        } else {
+        }
+        (true, false) => {
             // SAFETY: the request contract ties `data` to `data_len` readable
             // bytes, and the device read filled the whole page.
-            if let Some(page) = unsafe { request.buffer_mut() } {
-                pgftl.cache.insert(lpn, paddr_word, page);
-            }
+            unsafe { request.buffer_mut() }
+                .into_iter()
+                .for_each(|page| pgftl.cache.insert(lpn, paddr_word, page));
         }
-    } else if uses_page_buffer {
-        // SAFETY: the separate page buffer is still owned here after the
-        // successful wait, and nothing will cache it.
-        drop(unsafe { Vec::from_raw_parts(page_ptr, page_size, page_size) });
+        (false, true) => {
+            // SAFETY: the separate page buffer is still owned here after the
+            // successful wait, and nothing will cache it.
+            drop(unsafe { Vec::from_raw_parts(page_ptr, page_size, page_size) });
+        }
+        (false, false) => {}
     }
 
     Ok(data_len)

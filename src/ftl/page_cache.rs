@@ -10,9 +10,7 @@
 //! changes `trans_map` invalidates the LPN through [`PageCache::invalidate`].
 //!
 //! Replacement is LRU. `order` holds the insertion and hit order, and
-//! `entries` owns each page buffer. Evicted buffers move to `free_buffers`
-//! and are reused by the next insertion, so a full cache stops allocating
-//! page buffers.
+//! `entries` owns each page buffer.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,8 +24,6 @@ pub struct PageCache {
     /// LPNs in access order, oldest first, keyed by a monotonic tick.
     order: BTreeMap<u64, usize>,
     next_tick: u64,
-    /// Buffers released by eviction or invalidation, ready for reuse.
-    free_buffers: Vec<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -43,17 +39,15 @@ impl PageCache {
     /// `None` when the total size does not fit an addressable allocation.
     #[must_use]
     pub fn try_new(capacity: usize, page_size: usize) -> Option<Self> {
-        if capacity == 0 || page_size == 0 {
-            return Some(Self::default());
+        match (capacity, page_size) {
+            (0, _) | (_, 0) => Some(Self::default()),
+            _ if capacity > isize::MAX as usize / page_size => None,
+            _ => Some(PageCache {
+                capacity,
+                page_size,
+                ..Self::default()
+            }),
         }
-        if capacity > isize::MAX as usize / page_size {
-            return None;
-        }
-        Some(PageCache {
-            capacity,
-            page_size,
-            ..Self::default()
-        })
     }
 
     /// Maximum number of cached pages.
@@ -86,9 +80,7 @@ impl PageCache {
     /// Drop the cached copy of `lpn`, if any. Called when a write changes its
     /// mapping.
     pub fn invalidate(&mut self, lpn: usize) {
-        if let Some(entry) = self.remove(lpn) {
-            self.free_buffers.push(entry.buffer);
-        }
+        let _ = self.remove(lpn);
     }
 
     /// Return the cached page for `lpn` when it mirrors `paddr`, promoting it
@@ -114,8 +106,7 @@ impl PageCache {
     ///
     /// A page of the wrong length is ignored, since every page in one FTL has
     /// the same size. An existing entry for `lpn` is replaced in place. A full
-    /// cache evicts the least recently used entry first, and the evicted buffer
-    /// is reused.
+    /// cache evicts the least recently used entry first.
     pub fn insert(&mut self, lpn: usize, paddr: u32, page: &[u8]) {
         if self.capacity == 0 || page.len() != self.page_size {
             return;
@@ -132,27 +123,15 @@ impl PageCache {
             return;
         }
 
-        while self.entries.len() >= self.capacity {
-            let Some((_, victim)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some(entry) = self.remove(victim) {
-                self.free_buffers.push(entry.buffer);
-            }
+        if self.entries.len() >= self.capacity {
+            self.evict_lru();
         }
-
-        let mut buffer = self.free_buffers.pop().unwrap_or_default();
-        buffer.clear();
-        if buffer.try_reserve_exact(self.page_size).is_err() {
-            return;
-        }
-        buffer.extend_from_slice(page);
         self.entries.insert(
             lpn,
             CacheEntry {
                 paddr,
                 tick,
-                buffer,
+                buffer: page.to_vec(),
             },
         );
         self.order.insert(tick, lpn);
@@ -160,14 +139,22 @@ impl PageCache {
 
     fn tick(&mut self) -> u64 {
         let tick = self.next_tick;
-        self.next_tick = self.next_tick.wrapping_add(1);
+        self.next_tick = tick.wrapping_add(1);
         tick
     }
 
+    fn evict_lru(&mut self) {
+        drop(
+            self.order
+                .pop_first()
+                .and_then(|(_, victim)| self.remove(victim)),
+        );
+    }
+
     fn remove(&mut self, lpn: usize) -> Option<CacheEntry> {
-        let entry = self.entries.remove(&lpn)?;
-        self.order.remove(&entry.tick);
-        Some(entry)
+        self.entries.remove(&lpn).inspect(|entry| {
+            self.order.remove(&entry.tick);
+        })
     }
 }
 
@@ -237,17 +224,6 @@ mod tests {
         assert!(cache.get(1, 11).is_none());
         assert!(cache.get(0, 10).is_some());
         assert!(cache.get(2, 12).is_some());
-    }
-
-    #[test]
-    fn evicted_buffer_is_reused() {
-        let mut cache = cache(1);
-        cache.insert(0, 10, &page(1, 8));
-        cache.insert(1, 11, &page(2, 8));
-
-        assert_eq!(cache.len(), 1);
-        assert!(cache.free_buffers.is_empty());
-        assert_eq!(cache.get(1, 11), Some(page(2, 8).as_slice()));
     }
 
     #[test]

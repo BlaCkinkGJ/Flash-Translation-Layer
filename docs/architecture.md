@@ -155,12 +155,12 @@ bounds is looked up in the clean cache (`:172`). A hit copies the requested
 subrange and returns without allocating a device request. A miss reads the
 page whole into a separate `Vec` page buffer, or directly into the caller's
 buffer for a whole-page request, with `read_end_rq` installed as the completion
-callback (`:189`, `:228`). The backend's `read` is called directly through
-`d_op` (`:237`). The callback copies the requested subrange out, releases the
+callback (`:189`, `:226`). The backend's `read` is called directly through
+`d_op` (`:233`). The callback copies the requested subrange out, releases the
 internal request, and signals the caller's condition variable (`:71`, `:94`).
-The read path then waits on that condition variable (`:248`), which on the
+The read path then waits on that condition variable (`:246`), which on the
 ramdisk is already signalled because the backend completes inline, then inserts
-the whole page into the cache (`:256`, `:261`). The overwrite preparation and GC
+the whole page into the cache (`:254`, `:261`). The overwrite preparation and GC
 copy call `read_page` with cache filling off, so they still hit a clean cached
 page but do not fill a miss. A mapping change invalidates the LPN in
 `update_map` (`src/ftl/page_map.rs:121`).
@@ -345,7 +345,7 @@ Ten sites acquire it. The operation sites hold it for a whole operation and
 - the three flash hooks `page_ftl_write_interface`, `page_ftl_read_interface`
   and `page_ftl_ioctl_interface` (`src/ftl/page_interface.rs:105`, `:212`,
   `:300`), each for the entire multi-page transfer
-- the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:284`,
+- the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:285`,
   `src/ftl/page_write.rs:347`, `src/ftl/page_gc.rs:326`)
 - the dispatch entry point `ffi_page_ftl_submit_request`
   (`src/ftl/page_core.rs:845`)
@@ -375,7 +375,7 @@ Where atomics and pthread primitives actually appear:
 - `device_request` embeds a `pthread_mutex_t` and a `pthread_cond_t` around
   `is_finish` (`src/device/mod.rs:304`). The read path is the only place that
   locks them: the completion callback signals and the reader waits
-  (`src/ftl/page_read.rs:94`, `:248`).
+  (`src/ftl/page_read.rs:94`, `:246`).
 - `struct device` also embeds a `pthread_mutex_t` (`src/device/mod.rs:397`).
   It is initialized and destroyed (`:807`, `:768`) but no code in this tree
   locks it.
