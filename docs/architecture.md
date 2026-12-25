@@ -280,12 +280,12 @@ The checkpoint fits at the lifecycle boundary, not in the pass. `close` joins
 the collector and then writes `<device name>.ckpt`: magic, version,
 `alloc_segnum`, the device geometry, the entry count, a CRC32 over header and
 body, the whole L2P table, and one free page count per segment
-(`src/ftl/page/page_core.rs:328`, `:801`). `open` loads it back before spawning the
-collector and rebuilds each segment's `use_bits` from the free counts, not
-from the mapping, so an invalidated but still programmed page is not handed
-out twice (`:415`, `:550`). A file that fails any check is ignored and the
-mapping starts empty. A collector that panicked makes the join fail, and
-`close` deletes the checkpoint instead of writing one (`:830`).
+(`src/ftl/page/page_core.rs:328`, `:801`). `open` loads it back before
+spawning the collector and rebuilds each segment's `use_bits` from the free
+counts, not from the mapping, so an invalidated but still programmed page is
+not handed out twice (`:415`, `:550`). A file that fails any check is ignored
+and the mapping starts empty. A collector that panicked makes the join fail,
+and `close` deletes the checkpoint instead of writing one (`:830`).
 
 One consequence worth naming: when `do_gc` fails after `pick_gc_target`, the
 segment has already left `gc_list` and its `gc_seg_bits` bit is still set, so
@@ -398,8 +398,8 @@ The state is in `BlockFtl` (`src/ftl/block/mod.rs:104`):
 | --- | --- |
 | `block_map` | `L` entries, LBN to data segment or `PADDR_EMPTY` |
 | `log_of` | `L` entries, LBN to log slot or `PADDR_EMPTY` |
-| `log_blocks` | `M` slots, each a `pbn`, owner LBN, age, `next_page` and `page_map[P]` |
-| `segments` | One `Free`, `Data`, `Log`, `Bad` or `Quarantined` state per device segment |
+| `log_blocks` | `M` slots: `pbn`, owner, age, next page, page map |
+| `segments` | One `Free`, `Data`, `Log`, `Bad` or `Quarantined` per segment |
 | `free_segments` | Erased segments available for a data or log block |
 | `quarantine` | Bitmap of segments retired after a failed erase |
 

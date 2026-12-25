@@ -130,8 +130,8 @@ A caller passes a byte offset and a length. The module selected by
 Both modules expose the same `open` / `read` / `write` / `ioctl` / `close`
 flash hooks and drive the backend one NAND page operation at a time. A clean
 `close` writes each module's own checkpoint file (`<name>.ckpt` or
-`<name>.bftl.ckpt`). Power-loss recovery and journaling are tracked in issue
-#177.
+`<name>.bftl.ckpt`). Power-loss recovery and journaling are tracked in
+issue #177.
 
 Run the Rust example over the ramdisk:
 
