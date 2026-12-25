@@ -30,6 +30,13 @@ path = "integration-test.rs"
 name = "benchmark"
 path = "benchmark.rs"
 
+[[bin]]
+# NBD block device front end over the page FTL. Mounted only when the `nbd`
+# feature is enabled.
+name = "nbd-ftl"
+path = "nbd-ftl.rs"
+required-features = ["nbd"]
+
 [features]
 # When enabled, pr_info / pr_warn / pr_err expand to no-ops.
 # Mirrors C `-DENABLE_LOG_SILENT` (Makefile `USE_LOG_SILENT=1`).
@@ -39,6 +46,9 @@ silent = []
 # `USE_LEGACY_RANDOM=1`). It drops the `getentropy` seed of `benchmark`'s
 # xorshift stream, which is all the C switch gated.
 legacy-random = []
+
+# NBD block device front end over the page FTL.
+nbd = []
 
 # Hardware-specific device backends. Each gates the matching `src/device/*.rs`
 # stub and its `SUBMODULE_INIT` entry, so the default build links no backend

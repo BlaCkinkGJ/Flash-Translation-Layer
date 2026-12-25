@@ -116,15 +116,16 @@ a fake table into `MemioApi` for the erase path.
 
 ## Cargo features
 
-Six features gate whole backends or behaviours. A feature that is off
-compiles its module out entirely, so the default build links no library it
-does not need.
+Seven features gate backends, behaviours or the NBD binary. A feature that is
+off compiles its module out or skips its binary target, so the default build
+links no library it does not need.
 
 | Feature | Protects | Verified by |
 | --- | --- | --- |
 | `silent` | `pr_*` macros are no-ops | `make test USE_LOG_SILENT=1` |
 | `legacy-random` | benchmark seed source | `make benchmark.out` |
 | `file` | file-backed persistent backend | `cargo test --features file` |
+| `nbd` | `nbd-ftl` binary | CI `nbd` job |
 | `bluedbm` | libmemio backend | `cargo build --features bluedbm` |
 | `raspberry` | libnand backend | `cargo test --features raspberry` |
 | `zone` | libzbd backend | `make zone-smoke`, `cargo test --features zone` |
@@ -136,7 +137,8 @@ feature is the Rust side of `-DENABLE_LOG_SILENT` and swaps `pr_info!`,
 (`.github/workflows/build.yml:73-74`). `legacy-random` drops the `getentropy`
 seed (`benchmark.rs:555`). The four backend features are what select a backend
 module into the tree: `#[cfg(feature = "zone")] mod zone;` and the matching
-entry in the device table (`src/device/mod.rs:597-629`).
+entry in the device table (`src/device/mod.rs:597-629`). The `nbd` feature only
+enables the `nbd-ftl` binary (`Cargo.toml`).
 
 ## Makefile switches
 
@@ -169,7 +171,7 @@ own counts beside their backends (`src/device/bluedbm.rs:123,127`,
 
 ## CI jobs
 
-Five jobs run on every pull request, and Codacy runs a sixth check.
+Six jobs run on every pull request, and Codacy runs a seventh check.
 
 | Job | Uniquely catches |
 | --- | --- |
@@ -178,6 +180,7 @@ Five jobs run on every pull request, and Codacy runs a sixth check.
 | `zone-emulator` | the libzbd build and the zoned paths against a real device |
 | `concurrency-checker` | a lost wakeup in the completion handshake |
 | `memory-safety-checker` | a pointer tag outliving its borrow |
+| `nbd` | the `nbd-ftl` build, NBD protocol, file backend and ext4 mount |
 | Codacy | markdownlint over the documentation |
 
 `build-and-test-x86_64` (`.github/workflows/build.yml:10-106`) runs `make
@@ -219,8 +222,16 @@ raw pointer used outside the borrow
 it came from, which is the shape of every buffer handoff these paths make. The
 `device::` tests are not in the loop.
 
+`nbd` (`.github/workflows/build.yml:258-319`) installs `e2fsprogs` and the
+NBD driver, builds, tests and lints `nbd-ftl` with `--features 'nbd file'`,
+then attaches `/dev/nbd0` over the file backend, formats it with ext4, mounts
+it, writes a 64 KiB file, unmounts and remounts read-only to read the file back
+from the device, and stops the process with SIGTERM. It checks the file-backed
+store that holds the on-device journal and checkpoint. It is the only job that
+compiles `nbd-ftl.rs` and exercises a real block device.
+
 Codacy runs markdownlint, which is the gate for any line this document
-touches. Where those five jobs are declared in the workflow, Codacy is
+touches. Where those six jobs are declared in the workflow, Codacy is
 configured outside the tree.
 
 ## `cfg(test)` seams
@@ -268,8 +279,8 @@ intra-doc links and public docs compiling. `make consumer-check` compiles the
 consumer with `-Wall -Wextra -Werror` (`Makefile:283`), which is what keeps a
 header line clean. `make check` runs cppcheck, flawfinder and lizard over the
 headers (`Makefile:222-228`), and `make flow` runs cflow over the inline
-helpers (`Makefile:233-234`). CI runs all of them, and `bluedbm-feature` also
-runs clippy with the `bluedbm` feature.
+helpers (`Makefile:233-234`). CI runs all of them, and `bluedbm-feature` and
+`nbd` also run clippy with their features.
 
 ## Backend selection
 

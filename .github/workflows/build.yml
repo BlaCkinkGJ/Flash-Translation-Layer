@@ -254,3 +254,66 @@ jobs:
         cargo +nightly miri setup
     - name: make cargo-miri
       run: make cargo-miri
+
+  # The NBD front end is behind the `nbd` feature, which no other job builds.
+  # The runner needs the NBD driver and root to attach `/dev/nbd0`, format it
+  # with ext4, mount it, and check the file-backed store after a clean SIGTERM.
+  nbd:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: pin the rust toolchain
+      run: |
+        version=$(sed -n 's/.*--default-toolchain \([^ ]*\).*/\1/p' docker/Dockerfile)
+        rustup toolchain install "$version" --profile minimal --component clippy --component rustfmt
+        rustup default "$version"
+    - name: install NBD tools and driver
+      run: |
+        sudo apt-get update -y && sudo apt-get clean
+        sudo apt-get install --no-install-recommends -y e2fsprogs util-linux
+        sudo apt-get install --no-install-recommends -y \
+          linux-modules-extra-$(uname -r) || true
+        sudo modprobe nbd max_part=0 || true
+        if [ ! -b /dev/nbd0 ]; then
+          sudo mknod /dev/nbd0 b 43 0 || true
+        fi
+        test -b /dev/nbd0
+        sudo chmod 666 /dev/nbd0
+    - name: build, test and lint nbd-ftl
+      run: |
+        cargo build --features 'nbd file' --bin nbd-ftl
+        cargo test --features 'nbd file' --bin nbd-ftl
+        cargo clippy --all-targets --features 'nbd file' -- -D warnings
+    - name: NBD ext4 smoke
+      run: |
+        set -euo pipefail
+        dir=$(mktemp -d)
+        sudo sh -c 'echo $$ > "$1"; exec "$2" -d file -n "$3" /dev/nbd0' _ \
+          "$dir/pid" "$PWD/target/debug/nbd-ftl" "$dir/state" \
+          >"$dir/nbd.log" 2>&1 &
+        sudo_pid=$!
+        cleanup() {
+          sudo umount "$dir/mnt" 2>/dev/null || true
+          sudo kill -TERM "$(cat "$dir/pid" 2>/dev/null)" 2>/dev/null || true
+          wait "$sudo_pid" 2>/dev/null || true
+        }
+        trap cleanup EXIT
+        for _ in $(seq 1 100); do
+          size=$(cat /sys/block/nbd0/size 2>/dev/null || true)
+          [ -n "$size" ] && [ "$size" != 0 ] && break
+          sleep 0.1
+        done
+        test -n "${size:-}" && test "$size" != 0
+        sudo mkfs.ext4 -q -F /dev/nbd0
+        mkdir "$dir/mnt"
+        sudo mount /dev/nbd0 "$dir/mnt"
+        sudo dd if=/dev/urandom of="$dir/data" bs=4096 count=16 status=none
+        sudo cp "$dir/data" "$dir/mnt/file"
+        sync
+        sudo umount "$dir/mnt"
+        sudo mount -o ro /dev/nbd0 "$dir/mnt"
+        sudo cmp "$dir/data" "$dir/mnt/file"
+        sudo umount "$dir/mnt"
+        sudo kill -TERM "$(cat "$dir/pid")"
+        wait "$sudo_pid"
+        test -s "$dir/state"
