@@ -13,7 +13,7 @@
 //! and lifecycle live in [`page_read`], [`page_write`], [`page_gc`] and
 //! [`page_core`]. [`page_interface`] bridges the flash operations over them.
 //!
-//! The read path also keeps a clean read-through cache in [`page_cache`],
+//! The read path also keeps a clean read-through cache in `page_cache`,
 //! bounded by `FTL_CACHE_PAGES` from `tuning.global.cache_pages` in `ftl.yaml`.
 //! C's removed cache held dirty requests. This one only mirrors programmed
 //! pages and invalidates on a mapping change.
