@@ -308,34 +308,43 @@ Two details that the comments make easy to get wrong:
 There is exactly one FTL lock. `PageFtl::mutex` is a `Box<Mutex<()>>` on its
 own allocation, so taking it never writes inside the FTL allocation another
 thread borrows. `PageFtlLock` takes it and returns the exclusive `&mut
-PageFtl` borrow behind it (`src/ftl/mod.rs:469`, `:592`, `:603`). The borrow
+PageFtl` borrow behind it (`src/ftl/mod.rs:374`, `:500`, `:545`). The borrow
 alone would not exclude a second caller, because both callers reach the same
 structure through a raw pointer, so the mutex is what makes the borrow
 exclusive.
+
+The one global lock stays, and serial throughput is the intended ceiling for
+now (Issue #164). The FTL state is not split per bus or segment, and a write
+holds the same borrow the collector and checkpoint use while it programs the
+device, so a narrower lock would have to track pages in flight. To keep the
+handoff cheap, `PageFtlLock` spins on `try_lock` for `SPIN_ATTEMPTS` rounds
+before parking on the blocking lock (`src/ftl/mod.rs:527`, `:545`). A `-j 4`
+run still serializes transfers, but no longer pays a park and wakeup for every
+short critical section.
 
 Ten sites acquire it. The operation sites hold it for a whole operation and
 `close` takes it only to pull the collector handle:
 
 - the three flash hooks `page_ftl_write_interface`, `page_ftl_read_interface`
-  and `page_ftl_ioctl_interface` (`src/ftl/page_interface.rs:97`, `:200`,
-  `:297`), each for the entire multi-page transfer
-- the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:226`,
-  `src/ftl/page_write.rs:357`, `src/ftl/page_gc.rs:319`, `:340`)
+  and `page_ftl_ioctl_interface` (`src/ftl/page_interface.rs:105`, `:212`,
+  `:300`), each for the entire multi-page transfer
+- the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:252`,
+  `src/ftl/page_write.rs:358`, `src/ftl/page_gc.rs:311`, `:337`)
 - the dispatch entry point `ffi_page_ftl_submit_request`
-  (`src/ftl/page_core.rs:862`)
+  (`src/ftl/page_core.rs:842`)
 - one turn of the collector thread, taken around the whole pass
-  (`src/ftl/page_core.rs:313`)
+  (`src/ftl/page_core.rs:293`)
 - `close`, to take the collector handle out of the field
-  (`src/ftl/page_core.rs:808`)
+  (`src/ftl/page_core.rs:776`)
 
 `page_core::open` runs the segment and checkpoint setup before the collector
 exists, then writes the handle and checkpoint path under that lock. `close`
 takes the handle under the lock, releases it, joins the collector, and tears
-the rest down after the join (`src/ftl/mod.rs:573-590`).
+the rest down after the join (`src/ftl/page_core.rs:679`, `:773-776`).
 
 A poisoned lock is recovered, not propagated. `lock_recover` logs and takes
 the guarded state back, because a collector panic must not turn into a panic
-in every later caller (`src/ftl/mod.rs:550`). The mapping a panicked pass may
+in every later caller (`src/ftl/mod.rs:545`). The mapping a panicked pass may
 have torn is handled by `close` deleting the checkpoint, as above.
 
 Where atomics and pthread primitives actually appear:
