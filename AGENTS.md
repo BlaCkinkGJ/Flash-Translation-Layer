@@ -48,6 +48,27 @@ checks the pointer paths under Miri. The full matrix, from the backend
 libraries to Docker and install, is in
 [docs/build-and-test.md](docs/build-and-test.md).
 
+## Code quality
+
+Follow the [Karpathy coding
+guidelines](https://github.com/multica-ai/andrej-karpathy-skills/blob/main/CLAUDE.md)
+on every change:
+
+- State assumptions and tradeoffs before coding, and ask when the request has
+  more than one reading.
+- Change only what the request needs. Match the surrounding style, remove
+  what your change orphans, and mention unrelated dead code instead of
+  deleting it.
+- Turn the task into a verifiable check and loop until it passes.
+
+Keep the code simple. The minimum that solves the request beats speculative
+flexibility, a single-caller abstraction, or handling for a state that
+cannot occur. If a 200 line change fits in 50, rewrite it. Check SOLID on
+every changed module: one responsibility, open to extension, substitutable
+implementations, narrow interfaces, dependencies pointed at the seam. Add a
+trait, generic, or factory only for a real second implementation. If a
+senior engineer would call the change overcomplicated, simplify it.
+
 ## Code style and writing
 
 C headers follow [include/AGENTS.md](include/AGENTS.md), everything under
