@@ -1,8 +1,9 @@
 # src/AGENTS.md
 
 The Rust rules for the crate: `src/`, `benchmark.rs`, `integration-test.rs`,
-`example/` and `tests/`. The root [AGENTS.md](../AGENTS.md) holds the project
-overview, the build and check commands, the permissions and the writing rules.
+`nbd-ftl.rs`, `example/` and `tests/`. The root
+[AGENTS.md](../AGENTS.md) holds the project overview, the build and check
+commands, the permissions and the writing rules.
 Build and test details live in
 [docs/build-and-test.md](../docs/build-and-test.md), permissions in
 [docs/permissions.md](../docs/permissions.md), and the orchestrator workflow in

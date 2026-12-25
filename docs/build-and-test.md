@@ -17,6 +17,10 @@ This file holds the normative targets and the backend matrix an agent needs.
   it through `lizard`, so install Python before either.
 - The ramdisk backend builds and tests with cargo on macOS, while Docker
   (`make docker-builder`, `make docker-make-test`) covers the Linux-only parts.
+- The optional `nbd-ftl` binary needs the Linux `nbd` driver and permission to
+  open `/dev/nbdN`, normally as root. Build it with
+  `cargo build --features nbd --bin nbd-ftl` and test its protocol loop with
+  `cargo test --features nbd --bin nbd-ftl`.
 
 ## Backend build matrix
 
@@ -57,6 +61,8 @@ make cargo-doc      # = cargo doc --no-deps with -D warnings
 make cargo-coverage # cargo llvm-cov --lcov (llvm-tools + cargo-llvm-cov)
 make cargo-loom     # model check the completion handshake (--cfg loom)
 make cargo-miri     # pointer paths under Miri with Tree Borrows (nightly)
+cargo build --features nbd --bin nbd-ftl        # NBD block device front end
+cargo test --features nbd --bin nbd-ftl         # its unit tests
 ```
 
 `ftl.yaml` is the source of truth the generator reads. Its rules, and the
@@ -78,4 +84,5 @@ wakeup would hang rather than fail. `make cargo-miri` runs the page FTL paths
 (read, write, GC, map, core and interface) and the container, module and bit
 helpers under Miri with Tree Borrows, which is what checks that a buffer tag
 never outlives the borrow it came from. The `device::` tests are not in the
-loop.
+loop. The `nbd` CI job runs the `nbd-ftl` unit tests and attaches `/dev/nbd0`
+to format and mount ext4 on the FTL-backed device.
