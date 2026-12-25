@@ -22,11 +22,11 @@ Three things follow from that, and they explain most of the code:
 - **A NAND page is programmed once between erases.** An overwrite therefore
   reads the page the LPN currently maps to, splices the new bytes into a copy,
   writes that copy to a free page, and invalidates the old mapping
-  (`src/ftl/page_write.rs:124`, `:243`, `:70`). The old page stays on the
-  device until its segment is erased. A partial write stages in a per-worker
-  reusable buffer, but still programs the whole physical page, so a 4K write to
-  an 8K page costs one 8K program and doubles the physical bytes per logical
-  byte. That amplification is inherent to the page geometry.
+  (`src/ftl/page_write.rs:125`, `:245`, `:71`). The old page stays on the
+  device until its segment is erased. A partial write prepares its page in a
+  per-worker reusable buffer, but still programs the whole physical page, so a
+  4K write to an 8K page costs one 8K program and doubles the physical bytes
+  per logical byte. That amplification is inherent to the page geometry.
 - **Space is reclaimed by segment.** A segment is one block across every bus
   and chip, so `nr_segments` is the block count and `pages_per_segment` is
   `nr_bus * nr_chips * pages_per_block` (`src/device/mod.rs:407`, `:412`,
@@ -182,36 +182,36 @@ sequenceDiagram
 ```
 
 `write_page` checks the LPN bound and the in-page bound, then asks
-`get_free_page` for a page (`src/ftl/page_write.rs:231`). The allocator starts
+`get_free_page` for a page (`src/ftl/page_write.rs:232`). The allocator starts
 at `alloc_segnum`, walks every segment once, skips bad segments and segments
 with no free page, takes the first zero bit of the chosen segment's
 `use_bits`, sets it, decrements `nr_free_pages`, increments `nr_valid_pages`
 and advances the cursor (`src/ftl/page_map.rs:36`).
 
-A partial write takes this worker's staging page from its slot instead of
-allocating one per call (`src/ftl/page_write.rs:243`). For an already mapped
-LPN, `read_for_overwrite` reads the page from the start of the page holding the
-LPN, not from the caller's offset (`:124`). An unmapped LPN zero fills the
-staging page first. The new bytes are spliced in, and the whole page is handed
-to the backend with `write_end_rq` as the completion callback (`:70`, `:309`).
-The callback returns the staging page to the worker's slot instead of freeing
-it. A backend that fails does not run the completion callback, so on that path
-the write path returns the staging page to the slot and releases the request
-itself (`:320`). A partial write still programs a whole physical page.
+A partial write takes this worker's reusable page buffer instead of allocating
+one per call (`src/ftl/page_write.rs:245`). For an already mapped LPN,
+`read_for_overwrite` reads the page from the start of the page holding the LPN,
+not from the caller's offset (`:125`). An unmapped LPN zero fills the page
+buffer first. The new bytes are spliced in, and the whole page is handed to the
+backend with `write_end_rq` as the completion callback (`:71`, `:311`). The
+callback returns the page buffer to the worker instead of freeing it. A backend
+that fails does not run the completion callback, so on that path the write path
+returns the page buffer and releases the request itself (`:322`). A partial
+write still programs a whole physical page.
 
 `update_metadata` invalidates the previous mapping, appends the LPN to the new
-segment's `lpn_list` and calls `update_map` (`src/ftl/page_write.rs:153`).
+segment's `lpn_list` and calls `update_map` (`src/ftl/page_write.rs:154`).
 Invalidation clears the `trans_map` entry and decrements `nr_valid_pages`,
 but deliberately leaves `nr_free_pages` alone: an invalidated page is still
-programmed until the erase (`:94`, `:107`). When the segment has no free page
+programmed until the erase (`:95`, `:108`). When the segment has no free page
 left and is not already queued, invalidation puts it at the head of `gc_list`
-and sets its bit in `gc_seg_bits` (`:109`).
+and sets its bit in `gc_seg_bits` (`:110`).
 
 The write path reports `EINVAL` for either bound, `EFAULT` for no free page
 and for a failed read-for-overwrite, `ENOMEM` for a failed request
 allocation, and the backend's negated errno for a failed write. A backend
 that reports a non-negative short write is turned into `EIO`
-(`src/ftl/page_write.rs:320`, `:334`).
+(`src/ftl/page_write.rs:322`, `:336`).
 
 ## 5. The GC path
 
@@ -320,7 +320,7 @@ Ten sites acquire it. The operation sites hold it for a whole operation and
   and `page_ftl_ioctl_interface` (`src/ftl/page_interface.rs:97`, `:200`,
   `:297`), each for the entire multi-page transfer
 - the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:226`,
-  `src/ftl/page_write.rs:355`, `src/ftl/page_gc.rs:319`, `:340`)
+  `src/ftl/page_write.rs:357`, `src/ftl/page_gc.rs:319`, `:340`)
 - the dispatch entry point `ffi_page_ftl_submit_request`
   (`src/ftl/page_core.rs:862`)
 - one turn of the collector thread, taken around the whole pass
