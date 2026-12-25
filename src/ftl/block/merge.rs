@@ -1,26 +1,38 @@
 //! Synchronous log-block merges and the trim ioctl for the block FTL.
 
-use std::io;
+use anyhow::{bail, Result};
 
 use super::device_io;
 use crate::device::PADDR_EMPTY;
-use crate::ftl::block::{map, BlockFtl, SegmentKind};
+use crate::ftl::block::{map, os_error, BlockFtl, SegmentKind};
 use crate::{pr_debug, pr_err};
 
-/// Erase a merge target that never became live.
-fn rollback_target(ftl: &mut BlockFtl, target: u32) {
-    match device_io::erase_segment(ftl, target) {
-        Ok(()) => map::release_segment(ftl, target),
-        Err(err) => {
-            pr_err!(
-                "merge target segment {} cannot be erased after rollback ({})",
-                target,
-                err
-            );
-            map::quarantine_segment(ftl, target);
-            map::warn_quarantined(target);
-        }
-    }
+/// Merge every active log block in oldest-first order.
+///
+/// Each log block active when the trim starts is merged once. A failure on one
+/// block is remembered and the remaining active blocks are still attempted;
+/// the first error is returned after the pass.
+///
+/// # Errors
+/// Returns the first device or capacity error from a merge, including `ENOSPC`
+/// when quarantined segments leave no free target.
+pub fn trim_all(ftl: &mut BlockFtl) -> Result<()> {
+    let mut active: Vec<(u64, usize, usize)> = ftl
+        .log_blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.owner != PADDR_EMPTY)
+        .map(|(index, slot)| (slot.age, index, slot.owner as usize))
+        .collect();
+    active.sort_unstable_by_key(|(age, index, _)| (*age, *index));
+
+    active
+        .into_iter()
+        .fold(None, |first_error, (_, _, owner)| {
+            let error = merge_lbn(ftl, owner).err();
+            first_error.or(error)
+        })
+        .map_or(Ok(()), Err)
 }
 
 /// Merge `lbn`'s active log block and old data block into a fresh data block.
@@ -30,13 +42,13 @@ fn rollback_target(ftl: &mut BlockFtl, target: u32) {
 /// programmed. A failed read or program erases the target and leaves the old
 /// mapping and log slot intact. A failed erase of an old segment quarantines
 /// that segment after the mapping has already switched.
-pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> io::Result<()> {
+pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> Result<()> {
     if lbn >= ftl.logical_blocks {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        bail!(os_error(libc::EINVAL));
     }
     let Some(slot_index) = map::active_slot_for(ftl, lbn) else {
         pr_err!("no active log block for lbn {}", lbn);
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        bail!(os_error(libc::EINVAL));
     };
 
     let target = map::allocate_segment(ftl)?;
@@ -49,34 +61,9 @@ pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> io::Result<()> {
     debug_assert_ne!(old_log, target);
 
     let mut page = vec![0u8; page_size];
-    for offset in 0..pages {
-        if let Some((segment, source_page)) = map::lookup(ftl, lbn, offset) {
-            if let Err(err) = device_io::read_page(ftl, segment, source_page, &mut page) {
-                pr_err!(
-                    "merge read failed (lbn: {}, offset: {}, segment: {}, page: {})",
-                    lbn,
-                    offset,
-                    segment,
-                    source_page
-                );
-                rollback_target(ftl, target);
-                return Err(err);
-            }
-        } else {
-            page.fill(0);
-        }
-
-        if let Err(err) = device_io::write_page_ptr(ftl, target, offset as u32, page.as_ptr()) {
-            pr_err!(
-                "merge program failed (lbn: {}, target: {}, page: {})",
-                lbn,
-                target,
-                offset
-            );
-            rollback_target(ftl, target);
-            return Err(err);
-        }
-    }
+    (0..pages)
+        .try_for_each(|offset| copy_merge_page(ftl, lbn, target, offset, &mut page))
+        .inspect_err(|_| rollback_target(ftl, target))?;
 
     ftl.block_map[lbn] = target;
     ftl.segments[target as usize] = SegmentKind::Data;
@@ -90,74 +77,100 @@ pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> io::Result<()> {
         target
     );
 
-    let mut first_error = None;
-    for segment in [old_data, old_log] {
-        if segment == PADDR_EMPTY {
-            continue;
-        }
-        match device_io::erase_segment(ftl, segment) {
-            Ok(()) => map::release_segment(ftl, segment),
-            Err(err) => {
-                pr_err!(
-                    "merge erase failed (lbn: {}, segment: {}, new data: {})",
-                    lbn,
-                    segment,
-                    target
-                );
-                map::quarantine_segment(ftl, segment);
-                map::warn_quarantined(segment);
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-        }
-    }
-
-    match first_error {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    [old_data, old_log]
+        .into_iter()
+        .filter(|&segment| segment != PADDR_EMPTY)
+        .fold(None, |first_error, segment| {
+            let error = erase_old_segment(ftl, lbn, target, segment);
+            first_error.or(error)
+        })
+        .map_or(Ok(()), Err)
 }
 
 /// Merge the oldest active log block.
-pub(crate) fn merge_oldest(ftl: &mut BlockFtl) -> io::Result<()> {
+pub(crate) fn merge_oldest(ftl: &mut BlockFtl) -> Result<()> {
     let Some(slot_index) = map::oldest_active_slot(ftl) else {
         pr_err!("no active log block can be selected as a merge victim");
-        return Err(io::Error::from_raw_os_error(libc::EIO));
+        bail!(os_error(libc::EIO));
     };
     let lbn = ftl.log_blocks[slot_index].owner as usize;
     merge_lbn(ftl, lbn)
 }
 
-/// Merge every active log block in oldest-first order.
-///
-/// Each log block active when the trim starts is merged once. A failure on one
-/// block is remembered and the remaining active blocks are still attempted;
-/// the first error is returned after the pass.
-///
-/// # Errors
-/// Returns the first device or capacity error from a merge, including `ENOSPC`
-/// when quarantined segments leave no free target.
-pub fn trim_all(ftl: &mut BlockFtl) -> io::Result<()> {
-    let mut active: Vec<(u64, usize, usize)> = ftl
-        .log_blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, slot)| slot.owner != PADDR_EMPTY)
-        .map(|(index, slot)| (slot.age, index, slot.owner as usize))
-        .collect();
-    active.sort_unstable_by_key(|(age, index, _)| (*age, *index));
-
-    let mut first_error = None;
-    for (_, _, owner) in active {
-        if let Err(err) = merge_lbn(ftl, owner) {
-            if first_error.is_none() {
-                first_error = Some(err);
-            }
+/// Erase a merge target that never became live.
+fn rollback_target(ftl: &mut BlockFtl, target: u32) {
+    match device_io::erase_segment(ftl, target) {
+        Ok(()) => map::release_segment(ftl, target),
+        Err(err) => {
+            pr_err!(
+                "merge target segment {} cannot be erased after rollback ({:#})",
+                target,
+                err
+            );
+            map::quarantine_segment(ftl, target);
+            map::warn_quarantined(target);
         }
     }
-    match first_error {
-        Some(err) => Err(err),
-        None => Ok(()),
+}
+
+/// Copy one logical page into the merge target, zero filling if unmapped.
+fn copy_merge_page(
+    ftl: &BlockFtl,
+    lbn: usize,
+    target: u32,
+    offset: usize,
+    page: &mut [u8],
+) -> Result<()> {
+    match map::lookup(ftl, lbn, offset) {
+        Some((segment, source_page)) => {
+            device_io::read_page(ftl, segment, source_page, page).inspect_err(|err| {
+                pr_err!(
+                    "merge read failed (lbn: {}, offset: {}, segment: {}, page: {}): {:#}",
+                    lbn,
+                    offset,
+                    segment,
+                    source_page,
+                    err
+                );
+            })?;
+        }
+        None => page.fill(0),
+    }
+
+    device_io::write_page_ptr(ftl, target, offset as u32, page.as_ptr()).inspect_err(|err| {
+        pr_err!(
+            "merge program failed (lbn: {}, target: {}, page: {}): {:#}",
+            lbn,
+            target,
+            offset,
+            err
+        );
+    })
+}
+
+/// Release an erased old segment or quarantine it and return the failure.
+fn erase_old_segment(
+    ftl: &mut BlockFtl,
+    lbn: usize,
+    target: u32,
+    segment: u32,
+) -> Option<anyhow::Error> {
+    match device_io::erase_segment(ftl, segment) {
+        Ok(()) => {
+            map::release_segment(ftl, segment);
+            None
+        }
+        Err(err) => {
+            pr_err!(
+                "merge erase failed (lbn: {}, segment: {}, new data: {}): {:#}",
+                lbn,
+                segment,
+                target,
+                err
+            );
+            map::quarantine_segment(ftl, segment);
+            map::warn_quarantined(segment);
+            Some(err)
+        }
     }
 }

@@ -9,9 +9,9 @@
 use ::core::ffi::{c_char, c_int};
 use ::core::ptr;
 use ::core::slice;
+use anyhow::Result;
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::io;
 use std::sync::{Arc, Mutex};
 
 use crate::bits;
@@ -286,15 +286,15 @@ impl BlockFixture {
         unsafe { core::close(ptr::addr_of_mut!(*self.ftl)) }
     }
 
-    pub(crate) fn write_at(&mut self, offset: usize, data: &[u8]) -> io::Result<usize> {
+    pub(crate) fn write_at(&mut self, offset: usize, data: &[u8]) -> Result<usize> {
         write::write_range(&mut self.ftl, offset, data)
     }
 
-    pub(crate) fn read_at(&mut self, offset: usize, buffer: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn read_at(&mut self, offset: usize, buffer: &mut [u8]) -> Result<usize> {
         read::read_range(&mut self.ftl, offset, buffer)
     }
 
-    pub(crate) fn trim(&mut self) -> io::Result<()> {
+    pub(crate) fn trim(&mut self) -> Result<()> {
         merge::trim_all(&mut self.ftl)
     }
 

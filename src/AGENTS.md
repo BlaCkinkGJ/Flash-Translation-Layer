@@ -13,7 +13,8 @@ Build and test details live in
 
 - `src/lib.rs` is the crate root, built as `staticlib` (what C links) and
   `rlib` (what `tests/` link). Edition 2021. Dependencies: `log`, `env_logger`
-  (wrapped by `src/log.rs`) and `libc` for the C ABI types. `RUST_LOG` filters.
+  (wrapped by `src/log.rs`), `anyhow` for internal error context and `libc`
+  for the C ABI types. `RUST_LOG` filters.
 - `cargo clippy --all-targets -- -D warnings` is a build blocker and is the
   `-Werror` policy now that no C source is compiled here.
 - Every C-visible symbol sits in an `extern "C"` function beside the native code
@@ -65,6 +66,11 @@ Structure](https://kentcdodds.com/blog/newspaper-code-structure).
 - The lints in `[lints.rust]` and `[lints.clippy]` in `Cargo.toml` are part of
   `make cargo-clippy`. Fix the code when a lint fires. An unavoidable
   `#[allow]` carries a comment naming why.
+- Prefer functional Rust where it stays clear: iterator adapters, chained
+  expressions and pure helpers instead of mutable loops and temporary state.
+  Keep mutation local where a state machine or device side effect needs it.
+  New and refactored FTL paths return `anyhow::Result`. Convert errors to
+  errno only at the C ABI boundary.
 
 ## Adding a new device backend
 

@@ -8,7 +8,7 @@ use libc::{off_t, size_t, ssize_t};
 use crate::device::device;
 use crate::flash::{flash_device, flash_operations};
 use crate::ftl::block::{
-    core, map, merge, read, write, BlockFtl, BlockFtlLock, BLOCK_FTL_IOCTL_TRIM,
+    core, errno, map, merge, read, write, BlockFtl, BlockFtlLock, BLOCK_FTL_IOCTL_TRIM,
 };
 use crate::{pr_err, pr_info};
 
@@ -84,7 +84,7 @@ unsafe extern "C" fn block_ftl_read_interface(
         Err(_) => return -(libc::EINVAL as ssize_t),
     };
     if let Err(err) = map::checked_range(ftl, offset_usize, count) {
-        return -(err.raw_os_error().unwrap_or(libc::EINVAL) as ssize_t);
+        return -(errno(&err) as ssize_t);
     }
     let mut empty = [0u8; 0];
     let data: &mut [u8] = if count == 0 {
@@ -96,7 +96,7 @@ unsafe extern "C" fn block_ftl_read_interface(
     };
     match read::read_range(ftl, offset_usize, data) {
         Ok(len) => len as ssize_t,
-        Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as ssize_t),
+        Err(err) => -(errno(&err) as ssize_t),
     }
 }
 
@@ -137,7 +137,7 @@ unsafe extern "C" fn block_ftl_write_interface(
         Err(_) => return -(libc::EINVAL as ssize_t),
     };
     if let Err(err) = map::checked_range(ftl, offset_usize, count) {
-        return -(err.raw_os_error().unwrap_or(libc::EINVAL) as ssize_t);
+        return -(errno(&err) as ssize_t);
     }
     let data: &[u8] = if count == 0 {
         &[]
@@ -147,7 +147,7 @@ unsafe extern "C" fn block_ftl_write_interface(
     };
     match write::write_range(ftl, offset_usize, data) {
         Ok(len) => len as ssize_t,
-        Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as ssize_t),
+        Err(err) => -(errno(&err) as ssize_t),
     }
 }
 
@@ -180,7 +180,7 @@ unsafe extern "C" fn block_ftl_ioctl_interface(flash: *mut flash_device, request
     }
     match merge::trim_all(ftl) {
         Ok(()) => 0,
-        Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO)),
+        Err(err) => -errno(&err),
     }
 }
 

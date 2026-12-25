@@ -1,11 +1,11 @@
 //! Block FTL segment allocation, log slot lookup and range checks.
 
 use ::core::slice;
-use std::io;
+use anyhow::{bail, Result};
 
 use crate::bits;
 use crate::device::{device, PADDR_EMPTY};
-use crate::ftl::block::{BlockFtl, LogSlot, SegmentKind};
+use crate::ftl::block::{os_error, BlockFtl, LogSlot, SegmentKind};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// Whether `segment` is marked bad in the backing device's bitmap.
@@ -29,31 +29,31 @@ pub(crate) fn device_segment_is_bad(dev: &device, segment: u32) -> bool {
 ///
 /// The caller sets [`SegmentKind::Log`] or [`SegmentKind::Data`] when it
 /// commits the segment to a role.
-pub(crate) fn allocate_segment(ftl: &mut BlockFtl) -> io::Result<u32> {
+pub(crate) fn allocate_segment(ftl: &mut BlockFtl) -> Result<u32> {
     ftl.free_segments.pop_front().ok_or_else(|| {
         pr_err!("block FTL has no free segment");
-        io::Error::from_raw_os_error(libc::ENOSPC)
+        os_error(libc::ENOSPC)
     })
 }
 
 /// Return an erased segment to the free list.
 pub(crate) fn release_segment(ftl: &mut BlockFtl, segment: u32) {
-    if segment as usize >= ftl.segments.len() {
+    let Some(kind) = ftl.segments.get_mut(segment as usize) else {
         pr_err!("cannot release out-of-range segment {}", segment);
         return;
-    }
-    ftl.segments[segment as usize] = SegmentKind::Free;
+    };
+    *kind = SegmentKind::Free;
     ftl.free_segments.push_back(segment);
 }
 
 /// Retire a segment after an erase failure. It stays out of the free list and
 /// is recorded in the checkpoint's quarantine bitmap.
 pub(crate) fn quarantine_segment(ftl: &mut BlockFtl, segment: u32) {
-    if segment as usize >= ftl.segments.len() {
+    let Some(kind) = ftl.segments.get_mut(segment as usize) else {
         pr_err!("cannot quarantine out-of-range segment {}", segment);
         return;
-    }
-    ftl.segments[segment as usize] = SegmentKind::Quarantined;
+    };
+    *kind = SegmentKind::Quarantined;
     let word = segment as usize / bits::BITS_PER_UINT64;
     if word < ftl.quarantine.len() {
         bits::set_bit(&mut ftl.quarantine, segment as u64);
@@ -69,8 +69,10 @@ pub(crate) fn active_slot_for(ftl: &BlockFtl, lbn: usize) -> Option<usize> {
         return None;
     }
     let index = slot as usize;
-    let block = ftl.log_blocks.get(index)?;
-    (block.owner == lbn as u32 && block.pbn != PADDR_EMPTY).then_some(index)
+    ftl.log_blocks
+        .get(index)
+        .filter(|block| block.owner == lbn as u32 && block.pbn != PADDR_EMPTY)
+        .map(|_| index)
 }
 
 /// Find an inactive log slot.
@@ -98,23 +100,29 @@ pub(crate) fn lookup(ftl: &BlockFtl, lbn: usize, offset: usize) -> Option<(u32, 
     if lbn >= ftl.logical_blocks || offset >= ftl.pages_per_segment() {
         return None;
     }
-    if let Some(index) = active_slot_for(ftl, lbn) {
-        let slot = &ftl.log_blocks[index];
-        if let Some(&log_page) = slot.page_map.get(offset) {
-            if log_page != PADDR_EMPTY {
-                return Some((slot.pbn, log_page));
-            }
-        }
-    }
-    let data = *ftl.block_map.get(lbn)?;
-    (data != PADDR_EMPTY).then_some((data, offset as u32))
+    active_slot_for(ftl, lbn)
+        .and_then(|index| {
+            let slot = &ftl.log_blocks[index];
+            slot.page_map
+                .get(offset)
+                .copied()
+                .filter(|&page| page != PADDR_EMPTY)
+                .map(|page| (slot.pbn, page))
+        })
+        .or_else(|| {
+            ftl.block_map
+                .get(lbn)
+                .copied()
+                .filter(|&data| data != PADDR_EMPTY)
+                .map(|data| (data, offset as u32))
+        })
 }
 
 /// Validate `offset` and `len` against the FTL's logical capacity.
-pub(crate) fn checked_range(ftl: &BlockFtl, offset: usize, len: usize) -> io::Result<()> {
+pub(crate) fn checked_range(ftl: &BlockFtl, offset: usize, len: usize) -> Result<()> {
     if ftl.logical_blocks == 0 || ftl.block_map.len() != ftl.logical_blocks || ftl.capacity == 0 {
         pr_err!("block FTL is not open");
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        bail!(os_error(libc::EINVAL));
     }
     if offset > ftl.capacity || len > ftl.capacity - offset {
         pr_err!(
@@ -123,9 +131,51 @@ pub(crate) fn checked_range(ftl: &BlockFtl, offset: usize, len: usize) -> io::Re
             len,
             ftl.capacity
         );
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        bail!(os_error(libc::EINVAL));
     }
     Ok(())
+}
+
+/// One contiguous transfer slice that lies inside a single logical page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PageChunk {
+    /// Byte offset within the caller's transfer buffer.
+    pub(crate) start: usize,
+    /// Byte offset within the page that holds this slice.
+    pub(crate) in_page: usize,
+    /// Number of bytes in this slice.
+    pub(crate) len: usize,
+    /// Logical block number that owns the page.
+    pub(crate) lbn: usize,
+    /// Page offset inside the logical block.
+    pub(crate) page_offset: usize,
+}
+
+/// Split a logical byte range into page-bounded transfer slices.
+pub(crate) fn page_chunks(
+    offset: usize,
+    len: usize,
+    page_size: usize,
+    pages_per_segment: usize,
+) -> impl Iterator<Item = PageChunk> {
+    let last_lpn = (len != 0 && page_size != 0 && pages_per_segment != 0)
+        .then(|| (offset + len - 1) / page_size);
+    last_lpn.into_iter().flat_map(move |last_lpn| {
+        let first_lpn = offset / page_size;
+        let end = offset + len;
+        (first_lpn..=last_lpn).map(move |lpn| {
+            let page_start = lpn * page_size;
+            let start = offset.max(page_start);
+            let end_in_page = end.min(page_start.saturating_add(page_size));
+            PageChunk {
+                start: start - offset,
+                in_page: start - page_start,
+                len: end_in_page - start,
+                lbn: lpn / pages_per_segment,
+                page_offset: lpn % pages_per_segment,
+            }
+        })
+    })
 }
 
 /// Mark a slot active and initialize its owner, age, cursor and page map.

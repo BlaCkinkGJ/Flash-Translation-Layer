@@ -26,7 +26,9 @@
 
 use ::core::ffi::c_int;
 use ::core::ptr;
+use anyhow::Result;
 use std::collections::VecDeque;
+use std::io;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::device::device;
@@ -234,4 +236,70 @@ impl<'a> BlockFtlLock<'a> {
     pub fn get(&mut self) -> &mut BlockFtl {
         self.ftl
     }
+}
+
+/// Build an anyhow error that carries a raw OS error code.
+pub(crate) fn os_error(code: c_int) -> anyhow::Error {
+    io::Error::from_raw_os_error(code).into()
+}
+
+/// Extract a raw OS error code from an anyhow error chain.
+pub(crate) fn optional_errno(error: &anyhow::Error) -> Option<c_int> {
+    error
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::raw_os_error)
+}
+
+/// Extract a raw OS error code, defaulting to `EIO`.
+pub(crate) fn errno(error: &anyhow::Error) -> c_int {
+    optional_errno(error).unwrap_or(libc::EIO)
+}
+
+fn allocation_error() -> anyhow::Error {
+    os_error(libc::ENOMEM)
+}
+
+/// Collect an exact-size iterator into a pre-reserved vector.
+pub(crate) fn try_collect<T>(len: usize, iter: impl IntoIterator<Item = T>) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| allocation_error())?;
+    values.extend(iter);
+    Ok(values)
+}
+
+/// Collect fallible items into a pre-reserved vector.
+pub(crate) fn try_collect_results<T>(
+    len: usize,
+    iter: impl IntoIterator<Item = Result<T>>,
+) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| allocation_error())?;
+    iter.into_iter().try_fold(values, |mut values, value| {
+        values.push(value?);
+        Ok(values)
+    })
+}
+
+/// Collect an exact-size iterator into a pre-reserved deque.
+pub(crate) fn try_collect_deque<T>(
+    len: usize,
+    iter: impl IntoIterator<Item = T>,
+) -> Result<VecDeque<T>> {
+    let mut values = VecDeque::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| allocation_error())?;
+    iter.into_iter().try_fold(values, |mut values, value| {
+        values.push_back(value);
+        Ok(values)
+    })
+}
+
+/// Clone `value` into a pre-reserved vector of `len` entries.
+pub(crate) fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>> {
+    try_collect(len, std::iter::repeat_n(value, len))
 }

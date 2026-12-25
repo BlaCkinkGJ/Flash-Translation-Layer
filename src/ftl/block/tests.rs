@@ -8,10 +8,14 @@ use crate::device::PADDR_EMPTY;
 use crate::flash::{flash_device, flash_operations};
 use crate::ftl::block::interface::BLOCK_FOPS;
 use crate::ftl::block::test_support::{BlockFixture, TestConfig};
-use crate::ftl::block::{SegmentKind, BLOCK_FTL_IOCTL_TRIM};
+use crate::ftl::block::{optional_errno, SegmentKind, BLOCK_FTL_IOCTL_TRIM};
 use crate::module::{self, BLOCK_FTL_MODULE};
 
 const PAGE: usize = 64;
+
+fn errno(error: &anyhow::Error) -> Option<i32> {
+    optional_errno(error)
+}
 
 fn page(byte: u8) -> Vec<u8> {
     vec![byte; PAGE]
@@ -124,38 +128,23 @@ fn out_of_capacity_ranges_return_einval_before_any_device_write() {
 
     let mut one = [1u8; 1];
     assert_eq!(
-        fixture
-            .write_at(capacity + 1, &one)
-            .unwrap_err()
-            .raw_os_error(),
+        errno(&fixture.write_at(capacity + 1, &one).unwrap_err()),
         Some(libc::EINVAL)
     );
     assert_eq!(
-        fixture
-            .write_at(capacity - 1, &[1u8; 2])
-            .unwrap_err()
-            .raw_os_error(),
+        errno(&fixture.write_at(capacity - 1, &[1u8; 2]).unwrap_err()),
         Some(libc::EINVAL)
     );
     assert_eq!(
-        fixture
-            .write_at(usize::MAX, &one)
-            .unwrap_err()
-            .raw_os_error(),
+        errno(&fixture.write_at(usize::MAX, &one).unwrap_err()),
         Some(libc::EINVAL)
     );
     assert_eq!(
-        fixture
-            .read_at(capacity, &mut one)
-            .unwrap_err()
-            .raw_os_error(),
+        errno(&fixture.read_at(capacity, &mut one).unwrap_err()),
         Some(libc::EINVAL)
     );
     assert_eq!(
-        fixture
-            .read_at(capacity - 1, &mut [0u8; 2])
-            .unwrap_err()
-            .raw_os_error(),
+        errno(&fixture.read_at(capacity - 1, &mut [0u8; 2]).unwrap_err()),
         Some(libc::EINVAL)
     );
     assert_eq!(fixture.writes(), writes_before);
@@ -235,7 +224,7 @@ fn trim_continues_other_logs_after_an_erase_failure() {
 
     fixture.fail_erase_in(0);
     let err = fixture.trim().unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(errno(&err), Some(libc::EIO));
     assert_ne!(fixture.ftl.block_map[0], PADDR_EMPTY);
     assert_ne!(fixture.ftl.block_map[1], PADDR_EMPTY);
     assert!(fixture
@@ -284,7 +273,7 @@ fn log_program_failure_keeps_the_previous_log_mapping() {
 
     fixture.fail_write_in(0);
     let err = fixture.write_at(0, &page(0xB1)).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(errno(&err), Some(libc::EIO));
     assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
     assert_eq!(fixture.ftl.log_blocks[slot].page_map[0], 0);
     assert_eq!(fixture.writes(), 1);
@@ -299,7 +288,7 @@ fn retry_after_failed_log_program_appends_to_the_next_page() {
     let slot = fixture.ftl.log_of[0] as usize;
     fixture.fail_write_in(0);
     assert_eq!(
-        fixture.write_at(0, &page(0xB1)).unwrap_err().raw_os_error(),
+        errno(&fixture.write_at(0, &page(0xB1)).unwrap_err()),
         Some(libc::EIO)
     );
     assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
@@ -321,7 +310,7 @@ fn merge_program_failure_rolls_back_the_target_and_keeps_log_data() {
 
     fixture.fail_write_in(0);
     let err = fixture.write_at(0, &page(0xC1)).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(errno(&err), Some(libc::EIO));
     assert_eq!(fixture.ftl.block_map[0], PADDR_EMPTY);
     assert_eq!(fixture.ftl.log_of[0] as usize, slot);
     assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
@@ -348,7 +337,7 @@ fn data_erase_failure_quarantines_the_old_data_segment() {
 
     fixture.fail_erase_in(0);
     let err = fixture.write_at(0, &page(0xE1)).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(errno(&err), Some(libc::EIO));
     assert_ne!(fixture.ftl.block_map[0], PADDR_EMPTY);
     assert_ne!(fixture.ftl.block_map[0], old_data);
     assert_ne!(fixture.ftl.block_map[0], old_log);
@@ -373,7 +362,7 @@ fn log_erase_failure_quarantines_the_old_log_segment() {
 
     fixture.fail_erase_in(1);
     let err = fixture.write_at(0, &page(0xE1)).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(errno(&err), Some(libc::EIO));
     assert_eq!(fixture.ftl.segments[old_data as usize], SegmentKind::Free);
     assert_eq!(
         fixture.ftl.segments[old_log as usize],
@@ -417,7 +406,7 @@ fn exhausted_free_pool_after_quarantines_returns_enospc() {
     fixture.write_at(PAGE, &page(0x78)).unwrap();
     assert!(fixture.ftl.free_segments.is_empty());
     let err = fixture.write_at(0, &page(0x9A)).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+    assert_eq!(errno(&err), Some(libc::ENOSPC));
     assert_eq!(read_page(&mut fixture, 0, 0), page(0x56));
     assert_eq!(read_page(&mut fixture, 0, 1), page(0x78));
 }
