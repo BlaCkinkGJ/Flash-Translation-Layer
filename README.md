@@ -29,12 +29,17 @@ These documents cover the parts this README does not:
   owns what across the boundary, and how `make consumer-check` proves it.
 - [docs/guards.md](docs/guards.md): which header guard, cargo feature, `USE_*`
   switch and CI job guards what, and what breaks without it.
+- [docs/build-and-test.md](docs/build-and-test.md): the agent-facing build
+  matrix and the testing details, from the backend libraries to Loom and Miri.
+- [docs/permissions.md](docs/permissions.md): what an agent may do without
+  asking and what needs approval.
+- [docs/orchestrator.md](docs/orchestrator.md): the orchestrating agent's
+  workflow for landing pull requests.
 
-[AGENTS.md](AGENTS.md) is the machine-readable guide, and it holds the
-authoritative repository layout. Read it before sending a patch: it names the
-build and test targets and the conventions a change has to follow. The rules
-for the code beside them live in per-directory `AGENTS.md` files under `src/`,
-`include/` and `tools/`.
+[AGENTS.md](AGENTS.md) is the machine-readable guide for agents. It holds the
+project overview, the build and test targets, the permissions and the writing
+rules, and it points to the documents above and to the per-directory
+`AGENTS.md` files under `src/`, `include/` and `tools/`.
 
 The tree, in one table:
 
