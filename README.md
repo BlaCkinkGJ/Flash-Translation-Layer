@@ -53,6 +53,7 @@ flowchart TB
 | `tools/` | generator from `ftl.yaml` and its tests |
 | `tests/`, `example/` | cargo integration test and `rw_example` |
 | `benchmark.rs`, `integration-test.rs` | cargo bins at the crate root |
+| `nbd-ftl.rs` | NBD block device front end behind the `nbd` feature |
 | `Makefile` | authoritative targets and `USE_*` switches |
 | `docs/` | architecture, C ABI, guards, build matrix, permissions |
 
@@ -132,6 +133,35 @@ and block count:
 ./benchmark.out -m pgftl -d ramdisk -t write -j 4 -b 1048576 -n 100
 ```
 
+### NBD block device
+
+Linux systems with the `nbd` driver can expose the page FTL as `/dev/nbdN`,
+so standard filesystems and FIO can use it. Attaching needs root or access to
+the NBD device node. Build and attach it over the default ramdisk backend:
+
+```bash
+cargo build --features nbd --bin nbd-ftl
+sudo ./target/debug/nbd-ftl /dev/nbd0
+```
+
+The block device exposes four fifths of the FTL page store, with the rest kept
+for garbage collection and overwrite allocation, and uses 4096-byte logical
+blocks. Format and mount a kernel filesystem on it, or point FIO at
+`/dev/nbd0`:
+
+```bash
+sudo mkfs.ext4 /dev/nbd0
+sudo mount /dev/nbd0 /mnt
+```
+
+Send SIGINT or SIGTERM to `nbd-ftl` to disconnect the block device. `-d <device>`
+selects the FTL backend (`ramdisk`, `bluedbm`, `zone` or `raspberry`).
+`-n <name>` passes the FTL open name, which is also the `<name>.ckpt` checkpoint
+base. A zone backend needs its device node as that name, for example
+`-n /dev/nullb0`. The checkpoint stores the L2P mapping and segment counters,
+not page data. Recovery across runs needs a persistent backend such as zone,
+because ramdisk data is lost when the process exits.
+
 See [docs/architecture.md](docs/architecture.md) for the read, write and GC
 paths and [docs/c-abi.md](docs/c-abi.md) for the C surface and ownership.
 
@@ -145,9 +175,12 @@ make check
 make consumer-check
 make cargo-loom
 make cargo-miri
+cargo test --features nbd --bin nbd-ftl
 ```
 
 `make test` runs `cargo test --all-targets` with the selected feature flags.
+The NBD binary has unit tests behind the `nbd` feature, and its CI job attaches
+a Linux block device and mounts ext4 on it.
 `make check` runs cppcheck, flawfinder and lizard over `include/`. The
 [build and test guide](docs/build-and-test.md) lists every target and the
 backend build matrix.
