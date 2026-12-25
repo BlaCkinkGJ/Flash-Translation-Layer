@@ -263,7 +263,6 @@ mod tests {
         assert_eq!(third.block(), 2);
         assert_eq!(f.pgftl.alloc_segnum, 2);
 
-        // Every segment is full now.
         assert_eq!(get_free_page(&mut f.pgftl), None);
     }
 

@@ -105,8 +105,6 @@ pub fn find_first_zero_bit(bits: &[u64], size: u64, idx: u64) -> u64 {
     find_first_bit_matching(bits, size, idx, false)
 }
 
-// --- FFI wrappers --------------------------------------------------------
-//
 // Each wrapper requires the caller to uphold the safety contract (see
 // per-function docs). These wrappers do NOT null-check, matching the
 // C fail-loud contract.
@@ -164,11 +162,9 @@ pub unsafe extern "C" fn ffi_find_first_one_bit(bits: *const u64, size: u64, idx
 mod tests {
     use super::*;
 
-    // ---- safe API: set/get/reset ----
-
     #[test]
     fn set_get_reset_bit_round_trip() {
-        let mut bits = [0u64; 4]; // 256 bits
+        let mut bits = [0u64; 4];
         for i in 0u64..256 {
             assert!(!get_bit(&bits, i), "bit {i} should start cleared");
             set_bit(&mut bits, i);
@@ -188,7 +184,7 @@ mod tests {
         assert_eq!(bits[0], 1u64 << 5);
         set_bit(&mut bits, 63);
         assert_eq!(bits[0], (1u64 << 5) | (1u64 << 63));
-        set_bit(&mut bits, 64); // crosses into bits[1]
+        set_bit(&mut bits, 64);
         assert_eq!(bits[0], (1u64 << 5) | (1u64 << 63));
         assert_eq!(bits[1], 1u64);
     }
@@ -201,8 +197,6 @@ mod tests {
         assert_eq!(bits[0], u64::MAX - 1);
         assert_eq!(bits[1], u64::MAX - 1);
     }
-
-    // ---- safe API: find_first_one_bit ----
 
     #[test]
     fn find_first_one_bit_empty_map_returns_not_found() {
@@ -223,11 +217,8 @@ mod tests {
     fn find_first_one_bit_respects_unaligned_idx() {
         let mut bits = [0u64; 2];
         set_bit(&mut bits, 3);
-        // idx=3 finds bit 3
         assert_eq!(find_first_one_bit(&bits, 128, 3), 3);
-        // idx=2 finds bit 3
         assert_eq!(find_first_one_bit(&bits, 128, 2), 3);
-        // idx=4 must skip bit 3. Bucket 1 is empty, so not found
         assert_eq!(find_first_one_bit(&bits, 128, 4), BITS_NOT_FOUND);
     }
 
@@ -255,30 +246,19 @@ mod tests {
 
     #[test]
     fn find_first_one_bit_bucket_aligned_idx() {
-        // idx=64 is a 64-bit bucket boundary, so lo must be 0.
         let bits = [0u64, 1u64];
-        // idx=64: bit 64 is the first set bit >= 64 -> return 64
         assert_eq!(find_first_one_bit(&bits, 128, 64), 64);
-        // idx=65: the only set bit (64) is < 65 -> not found
         assert_eq!(find_first_one_bit(&bits, 128, 65), BITS_NOT_FOUND);
     }
 
     #[test]
     fn find_first_one_bit_size_not_multiple_of_64() {
-        // size=65, all-ones bitmap. Bucket 0 (bits 0..64) has set bits,
-        // but the only bit in [0,65) is bit 0, which is set.
         let bits = [u64::MAX, u64::MAX];
         assert_eq!(find_first_one_bit(&bits, 65, 0), 0);
-        // size=63: only bucket 0 matters. Bit 0 is set.
         assert_eq!(find_first_one_bit(&bits, 63, 0), 0);
-        // size=65, looking for first zero bit. Bucket 0 is all ones.
-        // No zero bits in [0,65) because bit 64 of bucket 1 is set.
-        // The only zero bits are at positions 65..128, outside the range.
         let bits = [u64::MAX, u64::MAX];
         assert_eq!(find_first_zero_bit(&bits, 65, 0), BITS_NOT_FOUND);
     }
-
-    // ---- safe API: find_first_zero_bit ----
 
     #[test]
     fn find_first_zero_bit_empty_map_returns_zero() {
@@ -288,7 +268,6 @@ mod tests {
 
     #[test]
     fn find_first_zero_bit_skips_full_buckets() {
-        // bucket 0 all ones, bucket 1 has zero at position 70 (= 64 + 6)
         let mut bits = [u64::MAX, u64::MAX];
         reset_bit(&mut bits, 70);
         assert_eq!(find_first_zero_bit(&bits, 128, 0), 70);
@@ -297,13 +276,9 @@ mod tests {
     #[test]
     fn find_first_zero_bit_respects_unaligned_idx() {
         let mut bits = [u64::MAX; 2];
-        // bits[1] = u64::MAX with bit 6 cleared (position 70)
         reset_bit(&mut bits, 70);
-        // idx=66 must find bit 70 in bucket 1
         assert_eq!(find_first_zero_bit(&bits, 128, 66), 70);
-        // idx=70 finds bit 70 immediately
         assert_eq!(find_first_zero_bit(&bits, 128, 70), 70);
-        // idx=71 must skip bit 70. No other zeros, so not found
         assert_eq!(find_first_zero_bit(&bits, 128, 71), BITS_NOT_FOUND);
     }
 
@@ -315,7 +290,6 @@ mod tests {
 
     #[test]
     fn find_first_zero_bit_bit_beyond_size() {
-        // size=100, all bits [0,100) are zero except... none set. Bit 200 set but out of range.
         let mut bits = [0u64; 4];
         set_bit(&mut bits, 200);
         assert_eq!(find_first_zero_bit(&bits, 100, 0), 0);
@@ -329,16 +303,11 @@ mod tests {
 
     #[test]
     fn find_first_zero_bit_size_not_multiple_of_64() {
-        // size=65, all-ones except bit 0 of bucket 1 (= position 64)
         let mut bits = [u64::MAX, u64::MAX];
         reset_bit(&mut bits, 64);
-        // bit 64 is in [0,65) and is zero -> return 64
         assert_eq!(find_first_zero_bit(&bits, 65, 0), 64);
-        // size=63: bucket 0 all ones, no zeros in [0,63)
         assert_eq!(find_first_zero_bit(&bits, 63, 0), BITS_NOT_FOUND);
     }
-
-    // ---- FFI wrappers ----
 
     #[test]
     fn ffi_set_get_reset_bit_round_trip() {
@@ -356,7 +325,6 @@ mod tests {
 
     #[test]
     fn ffi_find_first_one_bit_basic() {
-        // size=128 needs ceil(128/64) = 2 buckets
         let mut storage = [0u64; 2];
         let ptr = storage.as_mut_ptr();
         unsafe {
@@ -368,7 +336,6 @@ mod tests {
 
     #[test]
     fn ffi_find_first_zero_bit_basic() {
-        // size=128 needs ceil(128/64) = 2 buckets
         let storage = [u64::MAX, u64::MAX];
         let ptr = storage.as_ptr();
         let r = unsafe { ffi_find_first_zero_bit(ptr, 128, 0) };
@@ -377,26 +344,22 @@ mod tests {
 
     #[test]
     fn ffi_find_first_one_bit_unaligned_idx() {
-        // size=128 needs 2 buckets
         let mut storage = [0u64; 2];
         let ptr = storage.as_mut_ptr();
         unsafe {
             ffi_set_bit(ptr, 70);
         }
-        // idx=66 must find bit 70
         let r = unsafe { ffi_find_first_one_bit(ptr, 128, 66) };
         assert_eq!(r, 70);
     }
 
     #[test]
     fn ffi_find_first_zero_bit_unaligned_idx() {
-        // size=128 needs 2 buckets. bits[1] has bit 6 cleared (position 70)
         let mut storage = [u64::MAX, u64::MAX];
         let ptr = storage.as_mut_ptr();
         unsafe {
             ffi_reset_bit(ptr, 70);
         }
-        // idx=66 must find bit 70
         let r = unsafe { ffi_find_first_zero_bit(ptr, 128, 66) };
         assert_eq!(r, 70);
     }

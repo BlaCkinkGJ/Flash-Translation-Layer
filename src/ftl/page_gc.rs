@@ -623,7 +623,6 @@ mod tests {
         assert!(!f.gc_bit(0));
         assert_eq!(f.gc_list_len(), 0);
 
-        // Nothing left to collect.
         assert_eq!(gc_from_list(&mut f.pgftl, &mut request, 1.0).unwrap(), 0);
     }
 
