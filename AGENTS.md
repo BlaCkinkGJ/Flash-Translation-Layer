@@ -77,6 +77,20 @@ C headers follow [include/AGENTS.md](include/AGENTS.md), everything under
 file wins over this one where the two speak. The recipes for a new device
 backend, a new FTL policy and mixing Rust live in [src/AGENTS.md](src/AGENTS.md).
 
+Rust follows a functional-first style:
+
+- Prefer immutability. Avoid `let mut` and use shadowing or expression-based
+  transforms instead.
+- Iterate declaratively. Replace `for` and `while` loops with iterator chains
+  (`iter()`, `into_iter()`, `map`, `filter`, `fold`, `try_fold`, `collect`).
+- Compose with combinators. Use `Option` and `Result` methods (`and_then`,
+  `or_else`, `map_err`, `unwrap_or_else`, `transpose`) in place of nested
+  `match` or `if let` chains.
+- Keep functions pure. Separate business logic from side effects such as I/O
+  and state mutation, and keep functions deterministic.
+- Write expressions. Return values from `if/else` and `match` instead of
+  declaring mutable variables for conditional branches.
+
 No semicolons and no em dashes in prose, comments or commit messages. Run the
 `humanizer` skill over the prose you write before committing it: commit
 messages, issue bodies, pull request descriptions, pull request and issue
