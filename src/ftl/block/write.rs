@@ -84,7 +84,7 @@ fn append_page(ftl: &mut BlockFtl, lbn: usize, offset: usize, data: &[u8]) -> Re
         (slot.pbn, slot.next_page)
     };
 
-    let result = device_io::write_page_ptr(ftl, pbn, log_page, data.as_ptr());
+    let result = device_io::write_page(ftl, pbn, log_page, data);
     let slot = &mut ftl.log_blocks[slot_index];
     slot.next_page = log_page + 1;
     result

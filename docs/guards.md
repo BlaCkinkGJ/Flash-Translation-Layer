@@ -266,7 +266,7 @@ or erase.
 `page::page_core::open_without_collector` is the one test-only variant of a
 production entry point. It runs the same setup as `open` and leaves the
 collector unspawned, for the tests that call the internals directly and so
-could not share the FTL with a live thread (`src/ftl/page/page_core.rs:679`).
+could not share the FTL with a live thread (`src/ftl/page/page_core.rs:641`).
 
 These compile only with `cargo test`, and the `#[cfg(test)]` attribute is what
 keeps a fake out of the release archive. Verified by `make test` and, for the

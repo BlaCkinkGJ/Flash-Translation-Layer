@@ -117,14 +117,22 @@ pub(crate) fn read_page(ftl: &BlockFtl, segment: u32, page: u32, buffer: &mut [u
 }
 
 /// Program one whole physical page from `data`.
-pub(crate) fn write_page_ptr(
-    ftl: &BlockFtl,
-    segment: u32,
-    page: u32,
-    data: *const u8,
-) -> Result<()> {
+pub(crate) fn write_page(ftl: &BlockFtl, segment: u32, page: u32, data: &[u8]) -> Result<()> {
+    if data.len() != ftl.page_size() {
+        pr_err!(
+            "write page buffer length {} does not match page size {}",
+            data.len(),
+            ftl.page_size()
+        );
+        bail!(os_error(libc::EINVAL));
+    }
     let address = checked_physical_address(ftl, segment, page)?;
-    submit_page(ftl, DeviceDirection::Write, address, data as *mut u8)
+    submit_page(
+        ftl,
+        DeviceDirection::Write,
+        address,
+        data.as_ptr().cast_mut(),
+    )
 }
 
 /// Erase one physical segment and wait for its completion callback.

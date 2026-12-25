@@ -12,7 +12,7 @@
 //! marked bad in `dev.badseg_bitmap`. The logical capacity is
 //! `L = N - M - 1` logical blocks, leaving one segment reserved so a merge
 //! target is always available while every log slot is active. Quarantined
-//! segments still count in `N`; they stay out of the free list and can make a
+//! segments still count in `N`. They stay out of the free list and can make a
 //! later merge return `ENOSPC`.
 //!
 //! Every physical page is programmed once between erases, in increasing page
@@ -80,18 +80,6 @@ pub struct LogSlot {
 }
 
 impl LogSlot {
-    /// An inactive slot with a clear `page_map` of `pages_per_segment` entries.
-    #[must_use]
-    pub fn new(pages_per_segment: usize) -> Self {
-        Self {
-            pbn: crate::device::PADDR_EMPTY,
-            owner: crate::device::PADDR_EMPTY,
-            age: 0,
-            next_page: 0,
-            page_map: vec![crate::device::PADDR_EMPTY; pages_per_segment],
-        }
-    }
-
     /// Reset this slot after its log block has been merged and erased.
     pub fn reset(&mut self) {
         self.pbn = crate::device::PADDR_EMPTY;

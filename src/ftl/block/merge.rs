@@ -10,8 +10,8 @@ use crate::{pr_debug, pr_err};
 /// Merge every active log block in oldest-first order.
 ///
 /// Each log block active when the trim starts is merged once. A failure on one
-/// block is remembered and the remaining active blocks are still attempted;
-/// the first error is returned after the pass.
+/// block is remembered and the remaining active blocks are still attempted.
+/// The first error is returned after the pass.
 ///
 /// # Errors
 /// Returns the first device or capacity error from a merge, including `ENOSPC`
@@ -137,7 +137,7 @@ fn copy_merge_page(
         None => page.fill(0),
     }
 
-    device_io::write_page_ptr(ftl, target, offset as u32, page.as_ptr()).inspect_err(|err| {
+    device_io::write_page(ftl, target, offset as u32, page).inspect_err(|err| {
         pr_err!(
             "merge program failed (lbn: {}, target: {}, page: {}): {:#}",
             lbn,
