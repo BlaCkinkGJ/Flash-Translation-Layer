@@ -25,11 +25,9 @@ typedef struct list_node {
 } list_node_t;
 
 /*
- * Guard the shared layout: `src/list.rs` declares the same struct as
- * `#[repr(C)]` and asserts these exact numbers in its
- * `node_layout_matches_c` test. Both sides pin the same numbers, so a
- * drift in either definition breaks a build instead of corrupting nodes
- * at runtime.
+ * Guard the shared layout: `src/list.rs` declares the same struct and asserts
+ * these numbers in `node_layout_matches_c`. A drift on either side breaks a
+ * build instead of corrupting nodes at runtime.
  */
 #if defined(__cplusplus)
 #define LIST_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
@@ -49,9 +47,8 @@ LIST_STATIC_ASSERT(sizeof(list_node_t) == 3 * sizeof(void *),
 #undef LIST_STATIC_ASSERT
 
 /*
- * Task 16a: `util/list.c` is gone, so the `list_*` prototypes went with it.
- * `src/list.rs` is the only implementation now, and these are the entry points
- * the callers use.
+ * Task 16a: `util/list.c` is gone. `src/list.rs` is the only implementation,
+ * and these are the entry points callers use.
  */
 list_node_t *ffi_list_prepend(list_node_t *list, void *data);
 list_node_t *ffi_list_remove(list_node_t *list, void *data);

@@ -1,30 +1,21 @@
 //! Page FTL garbage collection, ported from `ftl/page/page-gc.c`.
 //!
-//! C's `page_ftl_do_gc` is [`do_gc`]. It picks the queued segment with the
-//! fewest valid pages, copies those pages into free pages elsewhere, erases the
-//! segment, and reinitializes its metadata. C's `page_ftl_gc_from_list` is
-//! [`gc_from_list`], the loop that runs `do_gc` up to `gc_ratio * nr_segments`
-//! times. The file's static helpers are `erase_end_rq`, `pick_gc_target`,
-//! `segment_erase`, `read_valid_page`, `write_valid_page` and
-//! `valid_page_copy`. The C-ABI entry points are [`ffi_page_ftl_do_gc`] and
-//! [`ffi_page_ftl_gc_from_list`].
+//! [`do_gc`] is C's `page_ftl_do_gc`, [`gc_from_list`] its
+//! `page_ftl_gc_from_list`, and the statics are `erase_end_rq`,
+//! `pick_gc_target`, `segment_erase`, `read_valid_page`, `write_valid_page` and
+//! `valid_page_copy`. The entry points are [`ffi_page_ftl_do_gc`] and
+//! [`ffi_page_ftl_gc_from_list`]. C's `page_ftl_gc_list_cmp` is the sort key
+//! `pick_gc_target` uses, the request dispatch is
+//! [`crate::ftl::page_core::submit_request`], and the segment reset is
+//! [`crate::ftl::page_core::segment_data_init`].
 //!
-//! C's `page_ftl_gc_list_cmp`, which `page_ftl_pick_gc_target` sorted the queue
-//! with, becomes the sort key that `pick_gc_target` uses instead.
+//! Flow matches C: sort the GC list by valid page count, take its head, pin
+//! the victim's free page count to 0 so the copy cannot allocate back into it,
+//! rewrite every LPN (the write invalidates the old mapping, draining the
+//! list), erase through `d_op->erase`, then reset segment metadata and the
+//! `gc_seg_bits` bit.
 //!
-//! The loop's request dispatch is [`crate::ftl::page_core::submit_request`],
-//! C's `page_ftl_submit_request`, which lives in `page-core.c`. The segment
-//! reset the erase step runs is [`crate::ftl::page_core::segment_data_init`],
-//! for the same reason.
-//!
-//! The flow matches C's. Sort the GC list by valid page count and take its
-//! head. Zero the victim's free page count, so the copy cannot allocate back
-//! into it. Read every LPN on the victim's list from its current page and
-//! rewrite it. That is what moves the mapping and drains the list, since the
-//! write path invalidates the old mapping. Erase the segment through
-//! `d_op->erase`, then reset the segment metadata and its `gc_seg_bits` bit.
-//!
-//! Deliberate deviations from C are listed in the [`crate::ftl`] module docs.
+//! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
@@ -40,9 +31,8 @@ use crate::ftl::page_write;
 use crate::ftl::{PageFtl, PageFtlLock};
 use crate::{pr_debug, pr_err};
 
-/// C's `page_ftl_erase_end_rq`: release the request the erase was submitted
-/// with. Runs on the device's completion path, so it only touches the request
-/// pointer it is handed.
+/// C's `page_ftl_erase_end_rq`: free the erase request. Runs on the device's
+/// completion path, so it touches only the request pointer it is handed.
 ///
 /// # Safety
 /// `request` came from [`device::ffi_device_alloc_request`] and is not used afterwards.
@@ -50,14 +40,12 @@ unsafe extern "C" fn erase_end_rq(request: *mut device_request) {
     device::ffi_device_free_request(request);
 }
 
-/// C's `page_ftl_pick_gc_target`: sort the GC list, take its head and unlink
-/// it, then pin the victim's free page count to 0 so the copy that follows
-/// cannot allocate a page inside the segment it is draining.
+/// C's `page_ftl_pick_gc_target`: sort the GC list, unlink its head and pin the
+/// victim's free page count to 0 so the copy cannot allocate back into it.
 ///
-/// Returns the index of the victim segment, or `None` when the list is empty.
-/// C's list holds a pointer to the segment and orders the nodes by
-/// `page_ftl_gc_list_cmp`, a stable ascending comparison over the valid page
-/// count. `sort_by_key` here is that sort, and the head is the best victim.
+/// Returns the victim index, or `None` when the list is empty. C orders the
+/// list by `page_ftl_gc_list_cmp`, a stable ascending sort over the valid page
+/// count. `sort_by_key` is that sort, so the head is the best victim.
 fn pick_gc_target(pgftl: &mut PageFtl) -> Option<usize> {
     if pgftl.gc_list.is_empty() {
         return None;
@@ -85,10 +73,9 @@ fn pick_gc_target(pgftl: &mut PageFtl) -> Option<usize> {
 /// C's `page_ftl_segment_erase`: hand an erase request for `paddr` to the
 /// device.
 ///
-/// Once the backend accepts the request, its completion callback `erase_end_rq`
-/// owns it. A backend that fails without running the callback leaves the
-/// request to this function, which is why the failure path releases it. C leaks
-/// it there.
+/// On accept, the completion callback `erase_end_rq` owns it. A backend that
+/// fails without running the callback leaves it here, so the failure path
+/// releases it. C leaks it there.
 fn segment_erase(pgftl: &PageFtl, paddr: device_address) -> io::Result<()> {
     let dev = pgftl.dev;
 
@@ -125,16 +112,14 @@ fn segment_erase(pgftl: &PageFtl, paddr: device_address) -> io::Result<()> {
     Ok(())
 }
 
-/// Read the whole page `lpn` is mapped to. C's `page_ftl_read_valid_page` does
-/// the same.
+/// Read the whole page `lpn` is mapped to, C's `page_ftl_read_valid_page`.
 ///
-/// The buffer is zeroed first, because the read path only fills the whole page
-/// when the LPN is mapped. The copy then writes whatever it got back.
+/// The buffer is zeroed first, because the read path fills the whole page only
+/// when the LPN is mapped. The copy writes back whatever it got.
 ///
 /// # Errors
-/// `ENOMEM` when the read request cannot be allocated. `EFAULT` for every
-/// failure of the read itself, and for a short read, which is the collapse C
-/// makes.
+/// `ENOMEM` when the read request cannot be allocated. `EFAULT` for any read
+/// failure and for a short read, the collapse C makes.
 fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     let page_size = pgftl.dev().page_size();
     let mut buffer = vec![0u8; page_size];
@@ -168,13 +153,12 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
 /// C's `page_ftl_write_valid_page`: write `buffer` to a fresh page as `lpn`.
 ///
 /// The write path allocates the page, remaps `lpn` to it and invalidates the
-/// old mapping. That makes this the step that both moves the payload and
-/// unlinks `lpn` from the victim segment's list.
+/// old mapping, so this both moves the payload and unlinks `lpn` from the
+/// victim's list.
 ///
 /// # Errors
-/// `ENOMEM` when the write request cannot be allocated. `EFAULT` for every
-/// failure of the write itself, and for a short write, which is the collapse C
-/// makes.
+/// `ENOMEM` when the write request cannot be allocated. `EFAULT` for any write
+/// failure and for a short write, the collapse C makes.
 fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
     let data = &mut buffer[..page_size];
@@ -208,16 +192,14 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
 /// C's `page_ftl_valid_page_copy`: move every valid page of `segment` to a free
 /// page elsewhere.
 ///
-/// The walk reads the head of the LPN list each turn. The copy's write path
-/// invalidates the mapping it replaces, and that unlinks the LPN the walk is
-/// sitting on (`ftl/page/page-write.c:40-41`), so the entry that follows it
-/// becomes the head. C captures the next node before each copy to the same
-/// effect. The entry only stays when the write failed, and that path returns
-/// below.
+/// The walk reads the head of the LPN list each turn. The copy's write
+/// invalidates the mapping it replaces, unlinking the LPN the walk sits on
+/// (`ftl/page/page-write.c:40-41`), so the next entry becomes the head. C
+/// captures the next node first, to the same effect. The entry stays only when
+/// the write failed, and that path returns below.
 ///
 /// # Errors
-/// Propagates the first read or write failure, which stops the walk where it
-/// is.
+/// Propagates the first read or write failure, stopping the walk where it is.
 fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     while let Some(&lpn) = pgftl.segments[segnum].lpn_list.last() {
         let mut buffer = match read_valid_page(pgftl, lpn) {
@@ -231,9 +213,9 @@ fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
             pr_err!("write valid page failed");
             return Err(err);
         }
-        // The copy unlinked `lpn` from the victim. Should a later change stop
-        // that, the walk would spin on the same LPN instead, which is worth a
-        // test failure rather than a hang.
+        // The copy unlinked `lpn` from the victim. If a later change stops
+        // that, the walk would spin on the same LPN, worth a test failure
+        // rather than a hang.
         debug_assert!(!pgftl.segments[segnum].lpn_list.contains(&lpn));
     }
     Ok(())
@@ -242,14 +224,13 @@ fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
 /// C's `page_ftl_do_gc`: garbage collect one segment.
 ///
 /// Picks the queued segment with the fewest valid pages, copies its valid pages
-/// elsewhere, erases it, reinitializes its metadata and clears its bit in
-/// `gc_seg_bits`. An empty GC list is not an error: C logs and returns 0.
+/// elsewhere, erases it, reinitializes its metadata and clears its
+/// `gc_seg_bits` bit. An empty GC list is not an error: C logs and returns 0.
 ///
 /// # Errors
-/// The copy's error when a valid page cannot be relocated. The erase's error
-/// when the device fails, which is C's order. Both leave the victim unlinked
-/// from the GC list and its `gc_seg_bits` bit set, as C does, because the bit
-/// is only cleared after the erase.
+/// The copy's error when a valid page cannot be relocated, then the erase's
+/// error, C's order. Both leave the victim unlinked and its `gc_seg_bits` bit
+/// set, as C does, because the bit clears only after the erase.
 pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
     let Some(segnum) = pick_gc_target(pgftl) else {
         pr_debug!("gc target segment doesn't exist");
@@ -276,19 +257,17 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
 }
 
 /// C's `page_ftl_gc_from_list`: garbage collect up to `gc_ratio * nr_segments`
-/// segments, stopping early once the GC list is empty.
+/// segments, stopping once the GC list is empty.
 ///
-/// The return value is C's. It has two quirks worth naming, because the tests
-/// pin them:
+/// The return value is C's, with two quirks the tests pin:
 ///
-/// - The loop `break`s as soon as the list is empty, *before* the counter
+/// - The loop `break`s as soon as the list empties, *before* the counter
 ///   increments (`ftl/page/page-gc.c:317-321`), so a call that drains the list
 ///   reports one fewer segment than it erased. The count is right when the
 ///   ratio bound stops the loop instead.
 /// - A request the dispatch hands to the read or write path reports that
-///   path's byte count, and the loop returns it as if it were the segment
-///   count (`ftl/page/page-gc.c:312-316`). Every caller in the tree passes
-///   `DEVICE_ERASE`.
+///   path's byte count, returned as if it were the segment count
+///   (`ftl/page/page-gc.c:312-316`). Every caller passes `DEVICE_ERASE`.
 ///
 /// # Errors
 /// The failing dispatch's error, unchanged.
@@ -414,9 +393,8 @@ mod tests {
 
     /// A fixture with segments 0 and 1 full, both on the GC list.
     ///
-    /// Segment 1 ends up with one valid page and segment 0 with three, and the
-    /// list head is segment 0, so the greedy sort has to reorder the list
-    /// before it can pick the right victim.
+    /// Segment 1 ends with one valid page, segment 0 with three, and the list
+    /// head is segment 0, so the greedy sort must reorder before picking.
     fn two_queued_victims() -> Fixture {
         let mut f = Fixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
 
@@ -457,10 +435,9 @@ mod tests {
         f
     }
 
-    /// Put `segnum` on the GC list even though it still has free pages and
-    /// valid pages to relocate. `invalidate` only queues a segment with no free
-    /// page left, so this is the state a segment reaches through any other
-    /// producer of the list.
+    /// Queue `segnum` even though it still has free pages. `invalidate` queues
+    /// only a segment with no free page left, so this is the state any other
+    /// list producer reaches.
     fn queue_segment(f: &mut Fixture, segnum: usize) {
         f.pgftl.gc_list.insert(0, segnum);
         bits::set_bit(&mut f.pgftl.gc_seg_bits, segnum as u64);
@@ -475,8 +452,8 @@ mod tests {
         request
     }
 
-    /// Call the C ABI entry point for [`do_gc`] on the fixture's FTL, so a test
-    /// that swaps a device operation can hand a plain function to the fixture.
+    /// Call the [`do_gc`] C ABI entry point on the fixture, so a test that
+    /// swaps a device operation can hand a plain function to the fixture.
     fn do_gc_abi(f: &mut Fixture) -> isize {
         unsafe { ffi_page_ftl_do_gc(f.pgftl.as_mut()) }
     }

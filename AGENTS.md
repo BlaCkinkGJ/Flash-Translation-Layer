@@ -61,6 +61,9 @@ messages, issue bodies, pull request descriptions, pull request and issue
 comments, the parts of `docs/**`, `README.md` and the `AGENTS.md` files you
 change, and the prose blocks of code comments.
 
+Write English plainly and keep only the essential point. Use short, direct
+sentences and cut filler, repeated context, and detail the reader already has.
+
 ## Permissions
 
 Never: commit secrets or user-specific paths, commit build artifacts (`*.o`,

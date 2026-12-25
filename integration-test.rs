@@ -1,58 +1,41 @@
-//! End to end test of the C ABI over the ramdisk backend. It is the Rust port
-//! of `integration-test.c`.
+//! End to end test of the C ABI over the ramdisk, the Rust port of
+//! `integration-test.c`.
 //!
-//! C brings the ramdisk and the page FTL up with
+//! C brings the ramdisk and page FTL up with
 //! `ffi_module_init(PAGE_FTL_MODULE, &flash, RAMDISK_MODULE)`
-//! (`integration-test.c:184-190`), then opens the device with
-//! `O_CREAT | O_RDWR` (`:192`). It runs two writers, two readers, one
-//! overwriter and one forced erase thread over that one handle (`:193-235`). It
-//! closes the handle and tears the module down (`:237-238`), then reports on
-//! the blocks the readers got back (`:240-252`). This program keeps that
-//! scenario in that order.
+//! (`integration-test.c:184-190`), opens the device (`:192`), runs two writers,
+//! two readers, one overwriter and one forced erase thread over one handle
+//! (`:193-235`), closes and tears down (`:237-238`), then reports the blocks
+//! the readers got back (`:240-252`). This program keeps that order.
 //!
 //! The point of a binary is the consumer side of the exported symbols.
 //! `tests/integration.rs` drives the same entry points from inside the crate,
 //! while `make integration-test` links this program against the crate the way a
-//! C consumer does and runs it. The entry points are `ffi_module_init` and
-//! `ffi_module_exit` for the module pair, and `ffi_flash_read` and
-//! `ffi_flash_write` for the data path. The `flash->f_op` slots cover `open`,
-//! `ioctl` and `close`, which have no `ffi_` wrapper. C spells the data path
-//! `flash->f_op->read` (`:58`) and `flash->f_op->write` (`:95`) rather than the
-//! wrapper pair. That is the one place this port calls a different symbol to
-//! reach the same operation.
+//! C consumer does. The entry points are `ffi_module_init` / `ffi_module_exit`
+//! and `ffi_flash_read` / `ffi_flash_write`. `open`, `ioctl` and `close` go
+//! through `flash->f_op`. C spells the data path `flash->f_op->read` / `->write`
+//! rather than the wrapper pair, the one place this port calls a different
+//! symbol to reach the same operation.
 //!
-//! Deliberate deviations from `integration-test.c`:
-//!
-//! - The compile time device selection is gone. C picks `ZONE_MODULE`,
-//!   `BLUEDBM_MODULE` or `RASPBERRY_MODULE` out of `DEVICE_USE_*`
-//!   (`integration-test.c:183-190`) and halves `WRITE_SIZE` for the raspberry.
-//!   This program is the ramdisk one the `make integration-test` target and CI
-//!   run, so it passes `DeviceModule::Ramdisk` alone. That is also the only
-//!   backend an in-repo run can use.
-//! - The `USE_DEBUG_PRINT` and `USE_FORCE_ERASE` blocks are gone with the
-//!   switches. The debug prints were commented in, so they never printed. The
-//!   erase step they guarded is kept.
-//! - The pthread plumbing is `std::thread`. C reports a failed
-//!   `pthread_create` with `perror` and `exit(errno)` (`:193-228`). `std`
-//!   panics from inside `spawn` instead, which still ends the program non zero.
-//! - The wait jitter is deterministic. C seeds `srand()` from `time(NULL)`
-//!   inside every loop (`:55`, `:91`, `:129`) and then draws `rand() % 500` for
-//!   a 100, 1000 or 500 microsecond base (`:74`, `:107`, `:145`). Each worker
-//!   here owns a fixed stream seeded from a constant and draws the same ranges.
-//!   The workers still drift apart the way C's wall clock seeds made them,
-//!   without depending on the clock. Nothing outside those sleeps is random and
-//!   no verification depends on them.
+//! Deviations from `integration-test.c`:
+//! - The compile time device selection is gone: this is the ramdisk build the
+//!   `make integration-test` target and CI run, so it passes
+//!   `DeviceModule::Ramdisk` alone (the only backend an in-repo run can use).
+//! - The `USE_DEBUG_PRINT` and `USE_FORCE_ERASE` blocks are gone with their
+//!   switches. The debug prints were commented in and never printed. The erase
+//!   step is kept.
+//! - `std::thread` replaces the pthread plumbing. C exits non zero on a failed
+//!   `pthread_create`. `spawn` panics instead, which also ends the program non
+//!   zero.
+//! - The wait jitter is deterministic: each worker owns a fixed xorshift stream
+//!   seeded from a constant and draws the same ranges as C's `rand() % 500`.
 //! - A reader gives up after `READ_DEADLINE` on one offset. C spins forever
-//!   (`:60-65`), which for a CI step means a job that hangs until it times out.
-//!   A healthy offset advances in milliseconds, so the deadline only fires on
-//!   real data loss. It then fails the target instead of stalling it.
-//! - A block value outside the swept range is rejected. C indexes `is_check`
-//!   with whatever the device returned (`:71`), which is out of bounds for a
-//!   stray one.
+//!   (`:60-65`), which would hang a CI job. A healthy offset advances in
+//!   milliseconds, so the deadline only fires on real data loss.
+//! - A block value outside the swept range is rejected (C indexes `is_check`
+//!   with whatever the device returned, out of bounds for a stray value).
 //! - A missing block fails the program. C prints every unread offset and
-//!   returns `0` either way (`:240-252`), so the CI step that runs
-//!   `make integration-test` cannot fail on data the FTL lost. The report and
-//!   the `all data exist => FINISH` success line stay as C wrote them.
+//!   returns 0 (`:240-252`), so its CI step cannot fail on lost data.
 
 use core::ffi::{c_char, c_int, c_uint};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,10 +53,8 @@ use libc::{off_t, ssize_t};
 /// (`integration-test.c:37`).
 const BLOCK_SIZE: usize = 4 * 1024;
 
-/// C's `WRITE_SIZE`, the range the writers and readers sweep
-/// (`integration-test.c:33`). It stays at 128 MiB, an eighth of the ramdisk's
-/// 1 GiB store, so the run needs the garbage collector the same way the C
-/// program does.
+/// C's `WRITE_SIZE` (`integration-test.c:33`). 128 MiB, an eighth of the
+/// ramdisk's 1 GiB store, so the run needs the GC like C's.
 const WRITE_SIZE: usize = 128 * 1024 * 1024;
 
 /// One entry per block, C's `is_check` (`integration-test.c:42`).
@@ -93,9 +74,9 @@ const DEVICE_PATH: &[u8] = b"/dev/nvme0n2\0";
 /// The open flags of `integration-test.c:192`.
 const OPEN_FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
 
-/// One stream per worker, so the two readers and the two writers do not run in
-/// lockstep with each other. C's wall clock seeds did the de-correlating
-/// (`integration-test.c:55`, `:91`, `:129`).
+/// One stream per worker, so the readers and writers do not run in lockstep.
+/// C's wall-clock seeds did the de-correlating (`integration-test.c:55`,
+/// `:91`, `:129`).
 const SEED_WRITE_0: u64 = 0x5f37_5678_9abc_def1;
 const SEED_WRITE_1: u64 = 0x5f37_5678_9abc_def2;
 const SEED_READ_0: u64 = 0x5f37_5678_9abc_def3;
@@ -110,24 +91,19 @@ static IS_CHECK: [AtomicBool; NR_BLOCKS] = [const { AtomicBool::new(false) }; NR
 /// thread (`integration-test.c:113`, `:124`, `:157`).
 static IS_OVERWRITE: AtomicBool = AtomicBool::new(false);
 
-/// The flash handle every worker shares, the Rust form of the `void *data` C
-/// hands to `pthread_create`.
-///
-/// The page FTL hooks take `pgftl->mutex` for the whole transfer. One handle is
-/// therefore callable from every thread, which is the contract C relies on when
-/// six threads share one `struct flash_device *`.
+/// The flash handle every worker shares (C's `void *data` to `pthread_create`).
+/// The page FTL hooks take `pgftl->mutex` for the whole transfer, so one handle
+/// is callable from every thread.
 #[derive(Clone, Copy)]
 struct SharedFlash(*mut flash_device);
 
-// Safety: every worker reaches the handle through the page FTL's hooks, and
-// each of those holds `pgftl->mutex` across the whole operation. No worker
-// reads or writes the handle itself, and each spawn closure captures its own
-// copy, so only `Send` is needed.
+// Safety: every worker reaches the handle through the page FTL's hooks, which
+// hold `pgftl->mutex` across the whole operation. No worker touches the handle
+// itself, and each closure captures its own copy, so only `Send` is needed.
 unsafe impl Send for SharedFlash {}
 
-/// A fixed stream standing in for C's `srand(time(NULL) * offset)` + `rand()`
-/// (`integration-test.c:55`, `:91`, `:129`). xorshift64 draws are cheap and
-/// repeat run to run.
+/// A fixed stream standing in for C's `srand(time(NULL) * offset)` + `rand()`.
+/// xorshift64 draws are cheap and repeat run to run.
 struct Rng(u64);
 
 impl Rng {
@@ -152,10 +128,8 @@ impl Rng {
 }
 
 /// Record the block a reader read back, C's `is_check[buffer[0] / BLOCK_SIZE]
-/// = 1` (`integration-test.c:71`).
-///
-/// Returns `false` when the value names no block of the swept range, which C
-/// would index out of bounds.
+/// = 1` (`integration-test.c:71`). Returns `false` for a value that names no
+/// block of the swept range, which C would index out of bounds.
 fn record_block(value: i64) -> bool {
     match usize::try_from(value) {
         Ok(value) if value / BLOCK_SIZE < NR_BLOCKS => {
@@ -206,8 +180,8 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         };
         let first = i64::from_ne_bytes(buffer[..8].try_into().expect("8 bytes"));
 
-        // C retries the same offset on a device error, and on a zero first word
-        // past offset 0. That retry is how a reader waits for a writer
+        // C retries the same offset on a device error or a zero first word past
+        // offset 0, which is how a reader waits for a writer
         // (`integration-test.c:60-62`).
         if ret < 0 || (offset > 0 && first == 0) {
             assert!(
@@ -369,8 +343,8 @@ fn main() {
     );
 
     if !report_missing_blocks() {
-        // C exits `0` here as well, which is the one behaviour of the C program
-        // a CI step cannot use. See the deviations at the top.
+        // C exits 0 here too, which a CI step cannot use. See the deviations
+        // at the top.
         std::process::exit(1);
     }
     println!("all data exist => FINISH");

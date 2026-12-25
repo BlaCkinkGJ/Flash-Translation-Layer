@@ -1,18 +1,17 @@
 //! Page FTL read path, ported from `ftl/page/page-read.c`.
 //!
-//! [`read_page`] mirrors C's `page_ftl_read` and `read_end_rq` mirrors its
-//! static `page_ftl_read_end_rq` completion callback. The C-ABI entry point is
+//! [`read_page`] mirrors C's `page_ftl_read` and `read_end_rq` its static
+//! `page_ftl_read_end_rq` completion callback. The C-ABI entry point is
 //! [`ffi_page_ftl_read`].
 //!
-//! The flow matches C's. Resolve the logical page and the in-page offset, then
-//! look the physical address up in the L2P table. An unmapped page is served
-//! with zeros, and a read that runs past the page is rejected. A mapped read
-//! reads the whole page through the device layer into the caller's buffer, or
-//! into a scratch buffer when the request covers only part of the page, then
-//! waits on the request's condition variable. The completion callback copies
-//! the requested subrange out only in the scratch case.
+//! The flow matches C's: resolve the logical page and in-page offset, look the
+//! physical address up in the L2P table, serve an unmapped page with zeros and
+//! reject a read running past the page. A mapped read reads the whole page
+//! through the device layer into the caller's buffer, or into a scratch buffer
+//! for a partial page, then waits on the request's condition variable. The
+//! completion callback copies the subrange out only in the scratch case.
 //!
-//! Deliberate deviations from C are listed in the [`crate::ftl`] module docs.
+//! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -36,9 +35,9 @@ use crate::{pr_err, pr_warn};
 /// allocation failure path can use this too.
 ///
 /// # Safety
-/// `page_ptr` came from a `Vec<u8>` of `page_size` bytes that was forgotten
-/// unless `staged` is false, in which case it is the caller's own buffer, and
-/// `read_rq` is either `NULL` or came from [`crate::device::ffi_device_alloc_request`].
+/// `page_ptr` came from a forgotten `Vec<u8>` of `page_size` bytes unless
+/// `staged` is false, when it is the caller's own buffer, `read_rq` is `NULL`
+/// or came from [`crate::device::ffi_device_alloc_request`].
 unsafe fn reclaim_scratch(
     page_ptr: *mut u8,
     page_size: usize,
@@ -51,14 +50,14 @@ unsafe fn reclaim_scratch(
     crate::device::ffi_device_free_request(read_rq);
 }
 
-/// C's `page_ftl_read_end_rq`: copy the requested subrange out of a finished
-/// staged page read, release what it owns and the internal request, then signal
-/// the caller's request finished. A whole-page read already filled the caller's
+/// C's `page_ftl_read_end_rq`: copy the subrange out of a finished staged page
+/// read, release what it owns and the internal request, then signal the
+/// caller's request finished. A whole-page read already filled the caller's
 /// buffer, so it copies nothing and frees no staging page.
 ///
 /// The device's completion path runs this while [`read_page`] still holds its
-/// borrows, so it works entirely through raw pointers. It never forms a second
-/// reference to the page FTL or to the caller's request.
+/// borrows, so it works entirely through raw pointers and never forms a second
+/// reference to the page FTL or the caller's request.
 ///
 /// # Safety
 /// `read_rq` is a live request produced by [`read_page`]. Its `data` is either
@@ -103,13 +102,12 @@ unsafe extern "C" fn read_end_rq(read_rq: *mut device_request) {
     completion::finish(&RawCompletion(request));
 }
 
-/// Read `request.data_len` bytes at `request.sector`. C calls this
-/// `page_ftl_read`.
+/// Read `request.data_len` bytes at `request.sector`, C's `page_ftl_read`.
 ///
-/// An unmapped logical page is served by zero filling `request.data`, which is
-/// what C does at `ftl/page/page-read.c:80-86`.
+/// An unmapped logical page is served by zero filling `request.data`, as C does
+/// at `ftl/page/page-read.c:80-86`.
 ///
-/// A request that covers the whole page lets the device fill `request.data`
+/// A request covering the whole page lets the device fill `request.data`
 /// directly, so no staging page is allocated and nothing is copied afterwards.
 ///
 /// The request is borrowed, not consumed. Its `data` must point at
@@ -130,8 +128,8 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
     // C reads `trans_map[lpn]` with no bound at all
     // (`ftl/page/page-read.c:71-78`), so a sector past the L2P table reads one
     // entry past its end. The port refuses it with the bound `update_map`
-    // already applies. The C ABI mirror reports the same `-EINVAL`. See the
-    // deviations in `crate::ftl`.
+    // already applies, and the C ABI mirror reports the same `-EINVAL`. See
+    // `crate::ftl`.
     let map_entries = pgftl.map_entries();
     if lpn >= map_entries {
         pr_err!("invalid lpn detected (lpn: {}, max: {})", lpn, map_entries);
@@ -162,10 +160,9 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
 
-    // A request that covers the whole page needs no staging buffer. The device
-    // moves whole pages only, so the caller's bytes can be its target, and the
-    // completion callback then has nothing to copy. A partial read still stages
-    // a page.
+    // A whole-page request needs no staging buffer: the device moves whole
+    // pages only, so the caller's bytes can be its target and the completion
+    // callback has nothing to copy. A partial read still stages a page.
     let staged = !(offset == 0 && request.data_len == page_size && !request.data.is_null());
     let page_ptr = if staged {
         let mut page = vec![0u8; page_size];
@@ -176,10 +173,10 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
         request.data as *mut u8
     };
 
-    // The native API borrows the request, so a request reused across reads can
-    // still carry the previous completion. C frees the request on the zero fill
-    // and success paths and never sets the flag on its error paths, so it can
-    // never observe a stale one.
+    // The native API borrows the request, so a reused request can still carry
+    // the previous completion. C frees it on the zero fill and success paths
+    // and never sets the flag on error paths, so it can never observe a stale
+    // one.
     // SAFETY: `is_finish` lives in the live request and C touches it
     // atomically.
     unsafe {
@@ -563,9 +560,9 @@ mod tests {
             assert_eq!(err.raw_os_error(), Some(libc::EIO));
             assert!(whole.iter().all(|byte| *byte == 0));
 
-            // The scratch page buffer and the internal read request are
-            // reclaimed at the single `reclaim_scratch` site before the error
-            // returns, so the allocator and the request pool stay usable.
+            // The scratch page and internal read request are reclaimed at the
+            // single `reclaim_scratch` site before the error returns, so the
+            // allocator and request pool stay usable.
             let probe = Request::new().expect("allocator still healthy");
             drop(probe);
 

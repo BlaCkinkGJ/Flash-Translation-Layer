@@ -1,34 +1,27 @@
-//! Module dispatch ported from `interface/module.c`, which was deleted in
-//! Task 16, plus the `include/module.h` that still declares the C surface.
+//! Module dispatch ported from `interface/module.c` (deleted in Task 16), plus
+//! the `include/module.h` that still declares the C surface.
 //!
-//! [`ffi_module_init`] is the library's public entry point: it builds the flash
-//! handle, then hands it to the submodule selected by `modnum`. In this repo
-//! the flag word doubles as the device module number, because
-//! `page_ftl_module_init` reads the NAND backend out of `flags` (`RAMDISK_MODULE`
-//! in `integration-test.c`). The flash layer does not look at it.
+//! [`ffi_module_init`] builds the flash handle and hands it to the submodule
+//! `modnum` selects. The flag word doubles as the device module number, because
+//! `page_ftl_module_init` reads the backend out of `flags` (`RAMDISK_MODULE` in
+//! `integration-test.c`). The flash layer ignores it.
 //!
-//! The submodule table has C's single entry (`PAGE_FTL_MODULE = 0`), filled
-//! with `crate::ftl::page_interface::ffi_page_ftl_module_init`, the bridge
-//! ported from `ftl/page/page-interface.c`. The C table went with
-//! `interface/module.c`, so this one is the only dispatcher left.
+//! The submodule table holds C's single entry (`PAGE_FTL_MODULE = 0`), the
+//! `ffi_page_ftl_module_init` bridge ported from `ftl/page/page-interface.c`.
+//! The C table went with `interface/module.c`, so this is the only dispatcher.
+//! The `ffi_` prefix marks the crate's C ABI surface.
 //!
-//! Symbols carry the `ffi_` prefix because this module is the crate's C ABI
-//! surface.
-//!
-//! Deliberate deviations from the C original:
-//!
-//! - An out of range `modnum` returns `-EINVAL`. C indexes `submodule_init[]`
-//!   unchecked, so it reads a pointer off the table.
-//! - A module number with no submodule returns `-ENODEV`. C calls the `NULL`
-//!   entry.
-//! - A `NULL` flash output pointer returns `-EINVAL`. C dereferences it.
-//!   A `NULL` flash handle to [`ffi_module_exit`] is a logged no-op returning
-//!   `0`, as [`crate::flash::ffi_flash_module_exit`] and C's
-//!   `flash_module_exit` do. C's `module_exit` dereferences it.
-//! - A failing submodule init releases the flash handle and clears the output
-//!   pointer. C returns the error and leaks the handle.
-//! - The `modnum` range check happens before the flash handle is allocated, so
-//!   a bad module number costs no allocation.
+//! Deviations from C:
+//! - An out of range `modnum` returns `-EINVAL` (C indexes `submodule_init[]`
+//!   unchecked and reads off the table). A missing submodule returns `-ENODEV`
+//!   (C calls the `NULL` entry).
+//! - A `NULL` flash output returns `-EINVAL` (C dereferences it). A `NULL`
+//!   handle to [`ffi_module_exit`] is a logged no-op returning `0`. C's
+//!   `module_exit` dereferences it.
+//! - A failing submodule init releases the handle and clears the output (C
+//!   returns the error and leaks it).
+//! - The `modnum` range check runs before allocation, so a bad module number
+//!   costs nothing.
 
 use core::ffi::c_int;
 use core::ptr;
@@ -51,14 +44,12 @@ pub type SubmoduleInitFn = unsafe extern "C" fn(*mut flash_device, u64) -> c_int
 static SUBMODULE_INIT: [Option<SubmoduleInitFn>; MODULE_COUNT] =
     [Some(crate::ftl::page_interface::ffi_page_ftl_module_init)];
 
-/// Dispatch through `table`, the body of [`ffi_module_init`].
-///
-/// The table is a parameter so the dispatch can be exercised against a mock
-/// submodule as well as the shipped one.
+/// Dispatch through `table`, the body of [`ffi_module_init`]. The table is a
+/// parameter so tests can inject a mock submodule.
 ///
 /// # Safety
-/// `flash` is `NULL` or a writable pointer, and the table's entries follow the
-/// submodule init contract of C's `submodule_init[]`.
+/// `flash` is `NULL` or writable, and the table's entries follow the submodule
+/// init contract of C's `submodule_init[]`.
 unsafe fn module_init_with(
     table: &[Option<SubmoduleInitFn>],
     modnum: c_int,
@@ -128,10 +119,9 @@ pub unsafe extern "C" fn ffi_module_init(
 
 /// Free the module's resources, mirroring C's `module_exit`.
 ///
-/// The submodule teardown runs first and a failure there stops the sequence, so
-/// the caller keeps a usable flash handle to retry with, exactly as in C. A
-/// `NULL` handle is a logged no-op that returns `0`, as [`flash::ffi_flash_module_exit`]
-/// and `ffi_device_module_exit` do. C dereferences it.
+/// Submodule teardown runs first and a failure stops there, keeping the handle
+/// usable for a retry, exactly as in C. A `NULL` handle is a logged no-op
+/// returning `0` (C dereferences it).
 ///
 /// # Safety
 /// `flash` is `NULL` or came from [`ffi_module_init`].
@@ -169,8 +159,8 @@ mod tests {
 
     const MARKER: usize = 0x5a5a;
 
-    /// Per test mock state. Each test below takes its own slot, so the parallel
-    /// test harness cannot let one test observe another one's calls or errors.
+    /// Per-test mock state, one slot each, so parallel tests cannot observe
+    /// each other.
     struct Mock {
         calls: AtomicUsize,
         exits: AtomicUsize,

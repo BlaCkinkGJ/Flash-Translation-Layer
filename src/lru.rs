@@ -1,57 +1,43 @@
 //! LRU cache ported from `include/lru.h` + `util/lru.c`.
 //!
-//! The C ABI is preserved. `lru_node` / `lru_cache` are `#[repr(C)]` mirrors of
-//! the C structs, and the `nil` sentinel is embedded in the cache exactly as in
-//! C, so `head` points *inside* the cache allocation. C reads
-//! `cache->capacity` / `cache->size` directly through the `lru_get_evict_size`
-//! inline in the header, so those offsets are the contract. They are pinned on
-//! both sides by `layout_matches_c` here and the `LRU_STATIC_ASSERT`s in
-//! `include/lru.h`.
+//! `lru_node` / `lru_cache` are `#[repr(C)]` mirrors, with the `nil` sentinel
+//! embedded so `head` points inside the cache allocation, exactly as in C.
+//! `cache->capacity` / `cache->size` offsets are the contract, pinned by
+//! `layout_matches_c` and the `LRU_STATIC_ASSERT`s in `include/lru.h`.
+//! `util/lru.c` is gone (Task 16a). `include/lru.h` keeps the structs, layout
+//! assertions and prototypes.
 //!
-//! Symbols carry the `ffi_` prefix because they are the C ABI this module
-//! exports. `util/lru.c` is gone (Task 16a), and `include/lru.h` keeps the
-//! structs, their layout assertions and these prototypes.
-//!
-//! Deliberate deviations from the C original:
-//!
+//! Deviations from C:
 //! - `ffi_lru_init` / `ffi_lru_put` cannot fail with `NULL` / `-ENOMEM`:
 //!   `Box` aborts on OOM, as in `src/list.rs`.
-//! - Eviction stops and logs when the list is empty while `size` still says
-//!   otherwise. C unlinks the sentinel there, hands it to the dealloc callback
-//!   and `free()`s it, which corrupts the heap. Both implementations reach that
-//!   state the same way: a failing dealloc callback returns early and skips the
-//!   `size` decrement. See
+//! - Eviction stops and logs when the list is empty while `size` says
+//!   otherwise. C unlinks the sentinel there and `free()`s it, corrupting the
+//!   heap. Both reach that state the same way: a failing dealloc callback
+//!   returns early and skips the `size` decrement. See
 //!   `eviction_on_desynced_size_does_not_free_the_sentinel`.
-//! - `ffi_lru_free` frees the cache structure even when the dealloc callback
-//!   fails (C returns early and leaks both the structure and the remaining
-//!   nodes). The remaining nodes still leak, matching C.
-//! - The issue's `LruCache<K, V>` generic is not provided: the C ABI pins a
-//!   concrete `u64 -> uintptr_t` shape (raw `uintptr_t` values, sentinel node,
-//!   C-visible fields) and no Rust consumer exists yet. Revisit alongside the
-//!   `page_write.rs` / `page_gc.rs` ports (Tasks 10-11), as in `src/list.rs`.
-//! - `get` is O(1) via a `HashMap` index keyed on the newest node, the issue's
-//!   requested improvement over C's linear scan. It is equivalent: eviction
-//!   takes the tail (oldest) first, so of two nodes sharing a key the newer
-//!   one (the one the index points at, and the one the C scan would return)
-//!   always outlives the older one.
-//! - The cache is only ever read and written through its `*mut lru_cache`. A
-//!   reference to the whole cache conflicts with the node pointers that live
-//!   inside the same allocation, which Tree Borrows rejects. Only Miri sees
-//!   that, so `make cargo-miri` is the gate for it.
-//! - The eviction policy is C's, not a standard evict-one: a `put` into a full
-//!   cache evicts `capacity` entries, i.e. drains it. Pinned by
-//!   `eviction_drains_whole_cache_when_full`. The issue raised this as an open
-//!   question. The port keeps C's behaviour, not a standard evict-one.
+//! - `ffi_lru_free` frees the cache even when the dealloc callback fails (C
+//!   returns early and leaks it). The remaining nodes still leak, matching C.
+//! - No `LruCache<K, V>` generic: the C ABI pins a `u64 -> uintptr_t` shape and
+//!   no Rust consumer exists yet. Revisit with the `page_write.rs` /
+//!   `page_gc.rs` ports (Tasks 10-11).
+//! - `get` is O(1) via a `HashMap` index keyed on the newest node, replacing
+//!   C's linear scan. Equivalent: eviction takes the tail (oldest) first, so of
+//!   two nodes sharing a key the newer one outlives the older.
+//! - Read and write the cache only through its `*mut lru_cache`: a whole-cache
+//!   reference conflicts with the node pointers inside the allocation, which
+//!   Tree Borrows rejects. `make cargo-miri` is the gate.
+//! - Eviction is C's, not evict-one: a `put` into a full cache evicts
+//!   `capacity` entries, i.e. drains it. Pinned by
+//!   `eviction_drains_whole_cache_when_full`.
 
 use crate::{pr_debug, pr_err};
 use std::collections::HashMap;
 use std::os::raw::c_int;
 use std::ptr;
 
-/// Callback invoked once per evicted / freed entry. Mirrors `lru_dealloc_fn`
-/// in `include/lru.h` (renamed for Rust's `non_camel_case_types`, same ABI as
-/// the nullable function pointer). `0` means the entry was released
-/// successfully.
+/// Callback for each evicted or freed entry. Mirrors `lru_dealloc_fn` in
+/// `include/lru.h` (renamed for Rust's `non_camel_case_types`, same ABI).
+/// `0` means success.
 pub type LruDeallocFn = Option<unsafe extern "C" fn(u64, usize) -> c_int>;
 
 /// Mirrors `struct lru_node` in `include/lru.h`. Layout is the C contract.
@@ -68,15 +54,14 @@ pub struct lru_node {
     pub prev: *mut lru_node,
 }
 
-/// Mirrors `struct lru_cache` in `include/lru.h`, plus a Rust-only index tail.
+/// Mirrors `struct lru_cache`, plus a Rust-only index tail.
 ///
 /// `index` sits after the C fields, so the C-visible prefix keeps its offsets
-/// while `sizeof(struct lru_cache)` no longer matches. C must therefore not
-/// size-allocate it. `util/lru.c`'s `malloc` was the only caller that did, and
-/// it went with the C source in Task 16a.
+/// while `sizeof` no longer matches. C must not size-allocate it (only
+/// `util/lru.c`'s `malloc` did, gone in Task 16a).
 ///
-/// The embedded `nil` is self-referential: never move an `lru_cache` by value
-/// after `ffi_lru_init`, or `head` / `nil.next` / `nil.prev` go stale.
+/// `nil` is self-referential: never move an `lru_cache` by value after
+/// `ffi_lru_init`, or `head` / `nil.next` / `nil.prev` go stale.
 #[repr(C)]
 pub struct lru_cache {
     /// Total number of entries before a `put` triggers eviction.
@@ -149,9 +134,8 @@ unsafe fn evict(cache: *mut lru_cache, nr_evict: usize) -> c_int {
     for _ in 0..nr_evict {
         let head = (*cache).head;
         if (*head).next == head {
-            // C would target the sentinel here, call the dealloc callback with
-            // it and free() it. Stop instead. The accounting stays as C left
-            // it (see the module docs).
+            // C would free the sentinel here. Stop instead. The accounting
+            // stays as C left it (see the module docs).
             pr_debug!("eviction skipped: list is empty (size: {})", (*cache).size);
             break;
         }
@@ -190,10 +174,9 @@ pub unsafe extern "C" fn ffi_lru_init(capacity: usize, deallocate: LruDeallocFn)
         index: HashMap::new(),
     }));
 
-    // The Box allocation keeps `nil`'s address stable, so the sentinel can
-    // point at itself exactly like C's `&cache->nil`. The pointer comes from
-    // the raw allocation, so the writes below do not disable the tag that an
-    // `&mut cache.nil` borrow would have given it.
+    // `Box` pins `nil`'s address, so the sentinel points at itself like C's
+    // `&cache->nil`. Writing through the raw pointer keeps the tag an
+    // `&mut cache.nil` borrow would have disabled.
     let nil = ptr::addr_of_mut!((*cache).nil);
     (*cache).head = nil;
     (*cache).nil.next = nil;
@@ -293,10 +276,9 @@ mod tests {
     /// `-EINVAL` as `include/errno.h` (and `util/lru.c`) use it.
     const EINVAL: c_int = 22;
 
-    /// Each recording callback owns its statics: `cargo test` runs tests in
-    /// parallel, so sharing them across tests would race. Keys land in a
-    /// fixed-size atomic slot array rather than a locked `Vec` to keep the
-    /// callback allocation- and lock-free.
+    /// Per-test statics: parallel `cargo test` would race on shared ones. Keys
+    /// land in a fixed-size atomic array, not a locked `Vec`, keeping the
+    /// callback lock-free.
     const MAX_RECORDED: usize = 8;
     static DRAIN_CALLS: AtomicUsize = AtomicUsize::new(0);
     static DRAIN_KEYS: [AtomicU64; MAX_RECORDED] = [const { AtomicU64::new(0) }; MAX_RECORDED];
@@ -478,9 +460,8 @@ mod tests {
     #[test]
     fn duplicate_keys_keep_c_behaviour() {
         // C inserts a second node for a repeated key. `get` returns the newest
-        // one (its scan starts at the head, and the index points at the same
-        // node), and eviction still takes the older node first. No dealloc
-        // callback here, so this test shares no state with the recording one.
+        // and eviction takes the older first. No dealloc callback, so no shared
+        // state with the recording test.
         unsafe {
             let cache = ffi_lru_init(3, None);
             assert_eq!(ffi_lru_put(cache, 7, 10), 0);
@@ -502,10 +483,9 @@ mod tests {
 
     #[test]
     fn eviction_on_desynced_size_does_not_free_the_sentinel() {
-        // Two failing callbacks leave `size` ahead of the list, exactly as C's
-        // early return does. The next full `put` then runs out of real nodes
-        // mid-eviction. C's `__lru_do_evict` would unlink the sentinel, call
-        // the callback with it and free() it. The port must stop instead.
+        // Two failing callbacks leave `size` ahead of the list, as C's early
+        // return does. The next full `put` runs out of real nodes. C would
+        // unlink and free the sentinel, so the port stops instead.
         FAILURE_CALLS.store(0, Ordering::SeqCst);
         FAILURE_SENTINELS.store(0, Ordering::SeqCst);
         FAILURE_FIRST.store(2, Ordering::SeqCst);

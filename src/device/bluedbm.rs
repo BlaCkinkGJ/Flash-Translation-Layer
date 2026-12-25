@@ -1,23 +1,15 @@
 //! `BlueDBM` backend, the Rust port of `device/bluedbm/bluedbm.c`.
 //!
 //! [`Bluedbm`] drives a Flash Board Tester through libmemio, kept one to one
-//! with the C. The geometry, the order of operations, the DMA buffer ownership
-//! and free ordering, the return values and the error codes match, apart from
-//! the deviations listed below.
-//! The C ABI layer keeps the C entry points with the `ffi_` prefix
-//! (`ffi_bluedbm_device_init` / `ffi_bluedbm_device_exit` /
-//! `ffi_bluedbm_close`). `src/device/mod.rs` installs the backend through the
-//! init and exit pair. `ffi_bluedbm_close` is the C close entry, reachable as
-//! before and dispatched through `dev->d_op` like the ramdisk's.
-//! `device/bluedbm/bluedbm.c` is gone.
+//! with C: geometry, operation order, DMA buffer ownership and free ordering,
+//! return values and error codes match, apart from the deviations below. The
+//! C entry points keep the `ffi_` prefix and are installed through
+//! [`crate::device`]. `device/bluedbm/bluedbm.c` is gone.
 //!
-//! libmemio is bound by hand below with `extern "C"` plus
-//! `#[link(name = "memio")]`, as the issue asks. It must be
-//! `pnuoslab/Flash-Board-Tester` at `afb9e5a` or later, where `memio_trim`
-//! takes a context argument for the erase callback. The library is not
-//! installed in this repository's build environment, so the cargo commands
-//! that link it cannot be observed here. See the module tests and the issue
-//! notes.
+//! libmemio is bound by hand below (`extern "C"` plus `#[link(name = "memio")]`).
+//! It must be `pnuoslab/Flash-Board-Tester` at `afb9e5a` or later, where
+//! `memio_trim` takes a context argument for the erase callback. The library is
+//! not installed here, so the commands that link it are unobservable.
 //!
 //! C to Rust table (C line, C symbol, Rust item):
 //!
@@ -40,66 +32,52 @@
 //! | 13 | `bluedbm_dma_t` | [`BluedbmDma`] |
 //! | 20 | `struct bluedbm` | [`Bluedbm`] |
 //!
-//! Deliberate deviations from the C original, each idiomatic rather than
-//! literal:
+//! Deviations from C, each idiomatic rather than literal:
 //!
-//! - The geometry is the `bluedbm` section of `ftl.yaml`, generated into
-//!   `src/ftl_config.rs` and `include/ftl-config.h`: bus 3 bits, chip 3 bits,
-//!   page 7 bits, block 19 bits and 8192 byte pages. The bus, chip and page
-//!   run puts the segment field of a `device_address` at bit 13.
-//! - `struct bluedbm`'s fields become `Cell`s behind `&self`, because
-//!   [`DeviceOperations`] hands out `&self` and `open` / `close` mutate the
-//!   handle in place. C mutates `dev->d_private` the same way. `o_flags` stays,
-//!   because C reads it in the `O_CREAT` check. `size` is dropped. C stores
-//!   `device_get_total_size` in it and never reads it back, and neither does
-//!   the port.
-//! - C reaches `struct bluedbm` by casting `dev->d_private`. The port holds it
-//!   as `self`, the backend the vtable was built from, so the type behind the
-//!   vtable can never disagree with it.
+//! - Geometry is the `bluedbm` section of `ftl.yaml` (generated into
+//!   `src/ftl_config.rs` and `include/ftl-config.h`): bus 3 bits, chip 3 bits,
+//!   page 7 bits, block 19 bits, 8192 byte pages, segment field at bit 13.
+//! - Fields are `Cell`s behind `&self` because [`DeviceOperations`] hands out
+//!   `&self` and `open`/`close` mutate in place, as C mutates `dev->d_private`.
+//!   `o_flags` stays for C's `O_CREAT` check, `size` is dropped (C stores
+//!   `device_get_total_size` and never reads it back).
+//! - The port holds `self` instead of casting `dev->d_private`, so the vtable's
+//!   type can never disagree.
 //! - The two counters are one [`EraseCounters`] allocation reached through the
-//!   `ctx` that `memio_trim` hands back, where C has process globals (`gint *`
-//!   sized by `calloc`). The allocation is never freed, because libmemio can
-//!   deliver a trim completion after `memio_close` returns, and the callback
-//!   must not land on freed memory. C had the same window and covered it by
-//!   nulling the globals. The bound the callback checks is the vector's
-//!   length, and the `g_atomic_int_*` calls become the matching [`AtomicI32`]
-//!   operations. C indexed its arrays unchecked (issue #16).
-//! - `erase` refuses a segment at or past the board with `-EINVAL` before it
-//!   trims. C computes the segment and hands the address to `memio_trim`, which
-//!   checks alignment only and returns the byte count it enqueued, so nothing
-//!   below answers for an address outside the board. The FTL trims whole
-//!   segments whose index is below `nr_segments`, so this never fires on its
-//!   path.
+//!   `ctx` `memio_trim` hands back, where C has process globals. It is never
+//!   freed: libmemio can deliver a trim completion after `memio_close` returns,
+//!   and the callback must not land on freed memory (C nulled its globals). The
+//!   callback checks the vector length, `g_atomic_int_*` become [`AtomicI32`],
+//!   and C indexed unchecked (issue #16).
+//! - `erase` refuses a segment at or past the board with `-EINVAL` before
+//!   trimming. C's `memio_trim` checks alignment only and returns the enqueued
+//!   byte count, so nothing answered for an out-of-board address. The FTL trims
+//!   whole segments below `nr_segments`, so this never fires there.
 //! - `wait_erase_finish` returns when its range runs past the counters or
-//!   overflows. C would read the array out of range and then block.
-//! - The seven libmemio calls go through [`MemioApi`], a struct of function
-//!   pointers filled from the `extern "C"` block, where C names the symbols
-//!   directly. That is the same seam `raspberry` uses, and without it no test
-//!   can drive `clear` or `erase`, because libmemio is absent from every machine
-//!   here. The signatures and the call order are C's. The completion callback
-//!   has no backend to ask, so the DMA structure carries the one entry point it
-//!   needs. A test build drops the `#[link]` and defines the seven symbols in
-//!   the test module, so the suite links without the library.
-//! - `bluedbm_open` is split at the `memio_open` call. [`Bluedbm::open`] fills
-//!   the geometry and opens the handle. [`Bluedbm::open_storage`] takes the
-//!   handle and allocates the bitmap and the two counters. The split lets the
-//!   unit tests drive the allocation and the `O_CREAT` check with a non-null
-//!   handle and no libmemio, without changing the order of operations.
-//! - The `malloc` of the small DMA and request structures cannot fail in Rust:
-//!   `Box` aborts on OOM, as in [`crate::device::ramdisk`]. C's `-errno`
-//!   (write) and `-ENOMEM` (read) returns for that allocation go with it.
-//! - On a re-open, C overwrites `dev->badseg_bitmap` and the two counter
-//!   globals and leaks the old buffers. The port frees the bitmap and clears
-//!   the counters in place, so the two paths cannot disagree.
-//! - A failed `memio_alloc_dma` returns `-ENOMEM` from `write` and `read`. C
-//!   carries on and copies through the `NULL` buffer it was handed.
-//! - When `memio_write` / `memio_read` returns a negative value, C returns it
-//!   and leaks the DMA and request structures. The port does the same: libmemio
-//!   may have run `end_rw_request` before returning, so freeing them here could
-//!   double free.
-//! - [`Bluedbm::erase`] calls `request->end_rq` before the trim, as C does,
-//!   and C's `(uint32_t)` cast of `device_get_pages_per_segment` is kept for
-//!   the `erase_size` product.
+//!   overflows. C would read out of range and block.
+//! - The seven libmemio calls go through [`MemioApi`] (function pointers) where
+//!   C names symbols directly, the same seam `raspberry` uses. Without it no
+//!   test can drive `clear` or `erase`, since libmemio is absent everywhere
+//!   here. Signatures and call order are C's. The completion callback has no
+//!   backend to ask, so the DMA structure carries the one entry point it needs.
+//!   A test build drops the `#[link]` and defines the seven symbols, so the
+//!   suite links without the library.
+//! - `bluedbm_open` is split at `memio_open`: [`Bluedbm::open`] fills geometry
+//!   and opens the handle, [`Bluedbm::open_storage`] allocates the bitmap and
+//!   counters. The split lets tests drive the allocation and the `O_CREAT`
+//!   check without libmemio, keeping C's operation order.
+//! - The small DMA and request allocations cannot fail: `Box` aborts on OOM, as
+//!   in [`crate::device::ramdisk`]. C's `-errno`/`-ENOMEM` returns for them go.
+//! - On re-open the port frees the bitmap and clears the counters in place, C
+//!   overwrites and leaks both, so the paths cannot disagree.
+//! - A failed `memio_alloc_dma` returns `-ENOMEM` from `write`/`read`, C
+//!   carries on and copies through the `NULL` buffer.
+//! - On a negative `memio_write`/`memio_read`, C returns it and leaks the DMA
+//!   and request. The port does the same: libmemio may have run
+//!   `end_rw_request` already, so freeing here could double free.
+//! - [`Bluedbm::erase`] calls `request->end_rq` before the trim, as C does, and
+//!   keeps C's `(uint32_t)` cast of `device_get_pages_per_segment` for the
+//!   `erase_size` product.
 
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
@@ -109,9 +87,8 @@ use core::slice;
 use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::bits;
-// The geometry is the shared, generated `ftl.yaml` bluedbm section, not a
-// private copy, so this backend and the rest of the crate pack the same
-// address.
+// The shared, generated `ftl.yaml` bluedbm section, not a private copy, so the
+// whole crate packs the same address.
 use crate::device::{
     device, device_request, DeviceOperations, DEVICE_NR_BUS_BITS as BLUEDBM_NR_BUS_BITS,
     DEVICE_NR_CHIPS_BITS as BLUEDBM_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS as BLUEDBM_NR_PAGES_BITS,
@@ -122,7 +99,7 @@ use crate::{pr_err, pr_warn};
 /// C's `BLUEDBM_NR_BLOCKS`: the number of blocks (segments) in the board.
 const BLUEDBM_NR_BLOCKS: usize = 4096;
 
-/// Width of the bus/chip/page run below the segment field (C's
+/// Bus/chip/page run width below the segment field (C's
 /// `DEVICE_NR_PAGES_BITS + DEVICE_NR_CHIPS_BITS + DEVICE_NR_BUS_BITS`).
 const BLUEDBM_BLOCK_SHIFT: u32 =
     BLUEDBM_NR_BUS_BITS + BLUEDBM_NR_CHIPS_BITS + BLUEDBM_NR_PAGES_BITS;
@@ -136,26 +113,24 @@ const REQTYPE_IO_WRITE: u32 = 0x000004;
 const DMA_WRITE_BUF: c_int = 1;
 const DMA_READ_BUF: c_int = 2;
 
-/// `memio_t` from `libmemio.h`, opaque here. C only ever holds a pointer to it
-/// (the header defines it in C++ terms with a `std::queue` member), and so does
-/// the port. Its layout is never read, so an opaque zero-sized type is enough.
+/// `memio_t` from `libmemio.h`, opaque here. C only holds a pointer to it (its
+/// header defines it in C++ terms with a `std::queue` member), and so does the
+/// port, so a zero-sized opaque type is enough.
 #[repr(C)]
 struct memio_t {
     _private: [u8; 0],
 }
 
-/// The per request bookkeeping `bluedbm.c` keeps in `bluedbm_dma_t`.
+/// The per-request bookkeeping `bluedbm.c` keeps in `bluedbm_dma_t`.
 ///
-/// The first three fields are C's. The fourth is the port's: the completion
-/// callback runs without a backend to ask, so the entry point it needs travels
-/// with the request. Nothing outside this module reads the structure, so it
-/// carries no `repr(C)`.
+/// The first three fields are C's, the fourth is the port's: the completion
+/// callback has no backend to ask, so the entry point it needs travels with the
+/// request. Nothing outside the module reads it, so it carries no `repr(C)`.
 struct BluedbmDma {
     tag: u32,
     data: *mut c_char,
     d_private: *mut c_void,
-    /// The completion callback has no backend to ask, so the one entry point it
-    /// needs travels with the request.
+    /// Entry point for the completion callback, which has no backend to ask.
     free_dma: unsafe extern "C" fn(c_int, c_int),
 }
 
@@ -170,9 +145,9 @@ type RwEndReqFn = unsafe extern "C" fn(rw_req: *mut AsyncBdbmReq);
 
 /// Mirrors `async_bdbm_req` in `libmemio.h`.
 ///
-/// The C++ header declares it as plain C data, so this is its exact layout:
-/// `type`, `end_req`, `private_data`. `type` is renamed `type_` because `type`
-/// is a Rust keyword. The names are not part of the ABI, only the order is.
+/// Plain C data in the C++ header, so this is its exact layout: `type`,
+/// `end_req`, `private_data`. `type` is renamed `type_` (a Rust keyword). Only
+/// the order is ABI, not the names.
 #[repr(C)]
 struct AsyncBdbmReq {
     type_: u32,
@@ -180,13 +155,12 @@ struct AsyncBdbmReq {
     private_data: *mut c_void,
 }
 
-// libmemio, bound by hand. The C ABI names are the ones `bluedbm.c` calls.
+// libmemio, bound by hand: the names are the ones `bluedbm.c` calls.
 //
-// The upstream `libmemio.cpp` declares none of these `extern "C"` and its
-// header is C++ (`std::queue`, `bool`). If an installed build mangles the
-// names, this `extern "C"` block will not link. A narrow C++ wrapper compiled
-// with `g++` would be needed instead. The library is not installed here, so
-// that could not be observed. See the module docs.
+// `libmemio.cpp` declares none of these `extern "C"` and its header is C++. If
+// an installed build mangles the names, this block will not link and a narrow
+// C++ wrapper would be needed. The library is not installed here, so that could
+// not be observed.
 macro_rules! memio_symbols {
     ($(#[$attribute:meta])*) => {
         $(#[$attribute])*
@@ -224,9 +198,8 @@ macro_rules! memio_symbols {
     };
 }
 
-// A real build asks the linker for the library. A test build supplies the
-// symbols itself, so `cargo test --lib --features bluedbm` links on a machine
-// where libmemio is not installed.
+// A real build links the library. A test build supplies the symbols itself, so
+// `cargo test --lib --features bluedbm` links without libmemio installed.
 #[cfg(not(test))]
 memio_symbols!(#[link(name = "memio")]);
 #[cfg(test)]
@@ -236,8 +209,8 @@ memio_symbols!();
 /// pointers.
 ///
 /// C names the symbols directly. The port routes them through this struct so a
-/// unit test can stand in for the board, the way [`crate::device::raspberry`]
-/// does with its `NandApi`. The signatures and the call order are C's.
+/// unit test can stand in for the board, as [`crate::device::raspberry`] does.
+/// Signatures and call order are C's.
 #[derive(Clone, Copy)]
 struct MemioApi {
     open: unsafe extern "C" fn() -> *mut memio_t,
@@ -267,25 +240,23 @@ impl MemioApi {
 
 /// Erase bookkeeping for one board, one counter per segment.
 ///
-/// C kept both arrays in process globals, because `memio_trim`'s callback
-/// carried no context. The callback now receives the address of this
-/// structure, so its length is the bound the callback checks.
+/// C kept both arrays in process globals, the callback now receives this
+/// structure's address, so its length is the bound the callback checks.
 struct EraseCounters {
     /// Blocks erased per segment since the counter was last cleared.
     erase: Vec<AtomicI32>,
     /// Non-zero once the segment is reported bad.
     badseg: Vec<AtomicI32>,
-    /// Updates the callback had to drop, and the last segment number behind
-    /// them. The callback may not log, so it records and the FTL thread
-    /// reports.
+    /// Dropped updates and the last segment behind them, recorded here because
+    /// the callback may not log.
     dropped: AtomicUsize,
     last_dropped: AtomicU64,
 }
 
 impl EraseCounters {
-    /// Zeroed counters for `nr_segments` segments, or `None` when an
-    /// allocation fails. Both buffers are reserved before they grow, so the
-    /// caller can report `-ENOMEM` the way the `calloc` it replaced did.
+    /// Zeroed counters for `nr_segments` segments, or `None` on allocation
+    /// failure, so the caller reports `-ENOMEM` as the `calloc` it replaced
+    /// did.
     fn try_new(nr_segments: usize) -> Option<Self> {
         let mut erase = Vec::new();
         let mut badseg = Vec::new();
@@ -301,9 +272,9 @@ impl EraseCounters {
         })
     }
 
-    /// Allocate the structure itself, so a failed allocation reports `-ENOMEM`
-    /// like the two vectors do instead of aborting. The caller owns the pointer
-    /// and never frees it.
+    /// Allocate the structure itself, so an allocation failure reports
+    /// `-ENOMEM` instead of aborting. The caller owns and never frees the
+    /// pointer.
     ///
     /// # Safety
     /// The returned pointer is written once and then only read through the
@@ -318,8 +289,8 @@ impl EraseCounters {
         Some(raw)
     }
 
-    /// Clear every counter without moving the buffers, so a callback that is
-    /// still indexing them keeps reading a live allocation.
+    /// Clear every counter without moving the buffers, so a callback still
+    /// indexing them keeps a live allocation.
     fn reset(&self) {
         for counter in self.erase.iter().chain(self.badseg.iter()) {
             counter.store(0, Ordering::SeqCst);
@@ -328,11 +299,9 @@ impl EraseCounters {
         self.last_dropped.store(0, Ordering::SeqCst);
     }
 
-    /// Report the updates the callback had to drop.
-    ///
-    /// The callback cannot report them itself: libmemio runs it on the device
-    /// manager's thread and forbids blocking or allocating there, which logging
-    /// does both. The FTL thread calls this after a trim instead.
+    /// Report the updates the callback had to drop. The callback cannot: it
+    /// runs on libmemio's device manager thread, which forbids blocking or
+    /// allocating (logging does both). The FTL thread calls this after a trim.
     fn report_dropped(&self) {
         let dropped = self.dropped.swap(0, Ordering::SeqCst);
         if dropped != 0 {
@@ -347,8 +316,8 @@ impl EraseCounters {
 
 /// `BlueDBM` backend, the Rust form of C's `struct bluedbm`.
 ///
-/// The fields are `Cell`s because [`DeviceOperations`] hands out `&self` and
-/// `open` / `close` mutate the handle in place. There is no lock, matching C.
+/// Fields are `Cell`s because [`DeviceOperations`] hands out `&self` and
+/// `open`/`close` mutate in place. No lock, matching C.
 pub struct Bluedbm {
     mio: Cell<*mut memio_t>,
     o_flags: Cell<c_int>,
@@ -357,25 +326,22 @@ pub struct Bluedbm {
     counters: Cell<*mut EraseCounters>,
 }
 
-// The backend contract in [`DeviceOperations`] says an implementation is
-// callable from any thread and the caller must not issue overlapping requests,
-// which is the deal C's `bluedbm` makes. `Cell` is what would otherwise make
-// this `!Sync`.
+// [`DeviceOperations`] makes this callable from any thread, with the caller not
+// issuing overlapping requests, as C's `bluedbm` does. `Cell` would otherwise
+// make this `!Sync`.
 //
-// The counters are the one piece of state two threads reach at once: libmemio's
-// device manager thread runs [`erase_end_request`] while the FTL thread runs
-// [`Bluedbm::wait_erase_finish`]. Both sides touch only the atomic elements of
-// that allocation, the callback with `fetch_add` and `store` and the wait with
-// `load`, `store` and `swap`, so neither can observe a torn value and no
-// non-atomic field is written. The allocation itself is never freed, so the
+// The counters are the one state two threads reach at once: libmemio's device
+// manager thread runs [`erase_end_request`] while the FTL thread runs
+// [`Bluedbm::wait_erase_finish`]. Both touch only the atomic elements of that
+// allocation (the callback `fetch_add`/`store`, the wait `load`/`store`/`swap`),
+// so neither observes a torn value. The allocation is never freed, so the
 // callback cannot outlive it.
 // SAFETY: shared state is limited to the atomic erase counters described above.
 unsafe impl Sync for Bluedbm {}
 
-/// Fill the flash geometry, the first block of C's `bluedbm_open`: the bus and
-/// chip counts, the block count, the pages per block and the page size.
-///
-/// Factored out so the unit tests check the geometry without opening memio.
+/// Fill the flash geometry, the first block of C's `bluedbm_open`: bus and
+/// chip counts, block count, pages per block and page size. Factored out so
+/// unit tests check it without opening memio.
 ///
 /// # Safety
 /// `dev` is the device this backend was installed into.
@@ -408,26 +374,21 @@ impl Bluedbm {
     /// The context handed to `memio_trim`, which is how the erase callback
     /// reaches this board's counters.
     ///
-    /// It points at the counters, and those are never freed. `memio_close` does
-    /// not drain the erase requests it issued (its wait tests
-    /// `mio->rr[i].done`, which is never initialised), so a trim completion can
-    /// land after [`Bluedbm::close`] returns and after the backend itself is
-    /// uninstalled, and a board whose geometry changes between two opens keeps
-    /// the previous allocation for the same reason. One allocation per size is
-    /// the price of a callback that cannot land on freed memory. Before the
-    /// first open the pointer is null, and the callback drops the update, which
-    /// is what C's null check did.
+    /// The counters are never freed: `memio_close` does not drain the erases it
+    /// issued (it waits on `mio->rr[i].done`, never initialised), so a trim
+    /// completion can land after [`Bluedbm::close`] returns and after the
+    /// backend is uninstalled. A geometry change between opens keeps the
+    /// previous allocation for the same reason. Before the first open the
+    /// pointer is null and the callback drops the update, as C's null check
+    /// did.
     fn context(&self) -> *mut c_void {
         self.counters.get().cast::<c_void>()
     }
 
-    /// The body of C's `bluedbm_open` after `memio_open` succeeds. Record the
-    /// handle and the flags, allocate the bad segment bitmap and the two
-    /// counters, and clear the board when `O_CREAT` is set.
-    ///
-    /// Split out of [`DeviceOperations::open`] so the unit tests can drive it
-    /// with a non-null handle and no `O_CREAT`, without libmemio. The order of
-    /// operations matches C.
+    /// The body of C's `bluedbm_open` after `memio_open` succeeds: record the
+    /// handle and flags, allocate the bitmap and the two counters, and clear
+    /// the board when `O_CREAT` is set. Split out so unit tests drive it with
+    /// a non-null handle and no libmemio, keeping C's order.
     ///
     /// # Safety
     /// `dev` is the device this backend was installed into.
@@ -438,8 +399,7 @@ impl Bluedbm {
 
         let nr_segments = (*dev).nr_segments();
 
-        // C leaves the previous bitmap in place and leaks it. Release it the
-        // way `close` does.
+        // C leaks the previous bitmap here. Release it the way `close` does.
         if !(*dev).badseg_bitmap.is_null() {
             libc::free((*dev).badseg_bitmap as *mut c_void);
             (*dev).badseg_bitmap = ptr::null_mut();
@@ -454,9 +414,8 @@ impl Bluedbm {
         }
         (*dev).badseg_bitmap = badseg;
 
-        // One counter per segment, cleared rather than reallocated on a
-        // re-open so a callback that is still indexing them keeps a live
-        // buffer.
+        // Cleared rather than reallocated on re-open, so a callback still
+        // indexing the counters keeps a live buffer.
         let installed = self.counters.get();
         if installed.is_null() {
             let Some(fresh) = EraseCounters::allocate(nr_segments) else {
@@ -467,9 +426,8 @@ impl Bluedbm {
         } else if (*installed).erase.len() == nr_segments {
             (*installed).reset();
         } else {
-            // The geometry changed, so the old arrays are too small. They are
-            // left alone rather than freed, for the same reason as in
-            // `context`.
+            // The geometry changed, so the old arrays are too small. Leave
+            // them, for the same reason as in `context`.
             let Some(fresh) = EraseCounters::allocate(nr_segments) else {
                 pr_err!("memory allocation failed");
                 return -libc::ENOMEM;
@@ -515,24 +473,22 @@ impl Bluedbm {
     }
 
     /// Wait for the erase of `nr_segments` segments starting at `segnum` to
-    /// finish. Mirrors C's `bluedbm_wait_erase_finish`. A segment is marked bad
-    /// when its bad counter is non-zero, and its erase counter is cleared once
-    /// every block in the segment has been erased. Sleeps one second between
-    /// polls, as C does.
+    /// finish, mirroring C's `bluedbm_wait_erase_finish`. A segment is bad when
+    /// its bad counter is non-zero, and its erase counter clears once every
+    /// block in it is erased. Sleeps one second between polls, as C does.
     ///
     /// # Safety
     /// `dev` is the device this backend was installed into, and
-    /// `(*dev).badseg_bitmap` is a live allocation of
-    /// `nr_segments.div_ceil(64)` u64s when a segment can be reported bad. The
-    /// counters may be missing or shorter than the range asked for, in which
-    /// case this returns without polling.
+    /// `(*dev).badseg_bitmap` is a live `nr_segments.div_ceil(64)` u64
+    /// allocation when a segment can be bad. Missing or too-short counters
+    /// return without polling.
     unsafe fn wait_erase_finish(&self, dev: *mut device, segnum: usize, nr_segments: usize) {
         let Some(counters) = self.counters.get().as_ref() else {
             pr_err!("erase wait has no counters (segnum: {})", segnum);
             return;
         };
-        // `open_storage` sizes the counters and the bad segment bitmap from the
-        // same `nr_segments`, so the smaller of the two is the range both take.
+        // The counters and bitmap are sized from the same `nr_segments`, so the
+        // smaller of the two is the range both take.
         let len = (*dev).nr_segments().min(counters.erase.len());
         let Some(end_segment) = segnum.checked_add(nr_segments) else {
             pr_err!(
@@ -551,8 +507,7 @@ impl Bluedbm {
             );
             return;
         }
-        // Report what an earlier callback had to drop, then what this one
-        // drops while the loop polls.
+        // Report drops from earlier callbacks, then any the poll drops.
         counters.report_dropped();
         let blocks_per_segment = (*dev).blocks_per_segment();
         let mut segnum = segnum;
@@ -677,8 +632,7 @@ impl DeviceOperations for Bluedbm {
             (*dma).tag as c_int,
         );
         // C returns the value and leaks both structures. libmemio may have run
-        // `end_rw_request` before returning a negative value, so freeing them
-        // here could double free.
+        // `end_rw_request` already, so freeing here could double free.
         ret as isize
     }
 
@@ -753,8 +707,7 @@ impl DeviceOperations for Bluedbm {
             (*dma).tag as c_int,
         );
         // C returns the value and leaks both structures. libmemio may have run
-        // `end_rw_request` before returning a negative value, so freeing them
-        // here could double free.
+        // `end_rw_request` already, so freeing here could double free.
         ret as isize
     }
 
@@ -825,23 +778,20 @@ impl DeviceOperations for Bluedbm {
             libc::free((*dev).badseg_bitmap as *mut c_void);
             (*dev).badseg_bitmap = ptr::null_mut();
         }
-        // The counters stay allocated, here and at uninstall. The wait leaves a
+        // The counters stay allocated here and at uninstall: the wait leaves a
         // segment as soon as one block reports bad, so up to
-        // `blocks_per_segment - 1` callbacks for it can still be in flight, and
-        // they index these vectors.
+        // `blocks_per_segment - 1` callbacks can still index these vectors.
         0
     }
 }
 
 /// The `memio_trim` erase callback, mirroring C's `bluedbm_erase_end_request`.
 ///
-/// It counts one erase for `segnum` and, when `is_bad`, one bad detection.
-/// `ctx` is the [`EraseCounters`] the trim was issued with, which is what lets
-/// this reach them without a process global.
-///
-/// It touches atomics only. libmemio runs it on the device manager's thread and
-/// its header forbids blocking or allocating here, so a rejected segment is
-/// recorded with [`EraseCounters::report_dropped`] left to report it.
+/// Counts one erase for `segnum` and, when `is_bad`, one bad detection. `ctx`
+/// is the [`EraseCounters`] the trim was issued with. Atomics only: libmemio
+/// runs this on the device manager's thread, which forbids blocking or
+/// allocating, so a rejected segment is recorded and
+/// [`EraseCounters::report_dropped`] reports it.
 ///
 /// # Safety
 /// `ctx` is a live [`EraseCounters`] or null, and it outlives the call.
@@ -849,12 +799,11 @@ unsafe extern "C" fn erase_end_request(segnum: u64, is_bad: u8, ctx: *mut c_void
     let Some(counters) = ctx.cast::<EraseCounters>().as_ref() else {
         return;
     };
-    // Compared in `u64` so a 32 bit target cannot truncate a segment far
-    // outside the board into a small in range one. The index below is safe
-    // because this check bounds it.
+    // Compared in `u64` so a 32 bit target cannot truncate a far-out segment
+    // into an in-range one. This check bounds the index below.
     if segnum >= counters.erase.len() as u64 {
-        // The number goes first, so a count the FTL thread reads always has the
-        // segment behind it already recorded.
+        // The segment is stored first, so a count the FTL thread reads always
+        // has it behind it.
         counters.last_dropped.store(segnum, Ordering::SeqCst);
         counters.dropped.fetch_add(1, Ordering::SeqCst);
         return;
@@ -868,9 +817,9 @@ unsafe extern "C" fn erase_end_request(segnum: u64, is_bad: u8, ctx: *mut c_void
 
 /// The read/write completion callback, mirroring C's `bluedbm_end_rw_request`.
 ///
-/// A write frees its DMA write buffer. A read copies the DMA buffer back into
-/// the user request first, then frees its DMA read buffer. Both then free the
-/// DMA and request structures and run the user's `end_rq`.
+/// A write frees its DMA buffer. A read copies the DMA buffer into the user
+/// request, then frees its DMA buffer. Both then free the DMA and request
+/// structures and run the user's `end_rq`.
 unsafe extern "C" fn end_rw_request(rw_req: *mut AsyncBdbmReq) {
     if rw_req.is_null() {
         pr_warn!("NULL rw_req detected");
@@ -921,9 +870,9 @@ pub unsafe extern "C" fn ffi_bluedbm_close(dev: *mut device) -> c_int {
     }
 }
 
-/// Initialize the `BlueDBM` backend, mirroring C's `bluedbm_device_init`. C
-/// allocates the `struct bluedbm`, zeroes it, and installs the vtable. The
-/// init ignores `flags` and does not open the board, and neither does this.
+/// Initialize the `BlueDBM` backend, mirroring C's `bluedbm_device_init`: C
+/// allocates and zeroes `struct bluedbm` and installs the vtable, ignoring
+/// `flags` and not opening the board, and neither does this.
 ///
 /// # Safety
 /// `dev` is `NULL` or a live device with no backend installed yet.
@@ -965,18 +914,17 @@ mod tests {
         unsafe { MaybeUninit::<device>::zeroed().assume_init() }
     }
 
-    /// A backend with a non-null but never dereferenced memio handle, so the
-    /// argument checks of write / read / erase can be reached without the
-    /// library.
+    /// A backend with a non-null, never dereferenced handle, so write/read/
+    /// erase argument checks run without the library.
     fn backend_with_handle() -> Bluedbm {
         let backend = Bluedbm::new();
         backend.mio.set(NonNull::<memio_t>::dangling().as_ptr());
         backend
     }
 
-    // The symbols the declaration block names. A test build drops the
-    // `#[link]`, so these stand in for the library and the suite links without
-    // it. No test calls them: the tests that reach memio use [`MemioApi`].
+    // Stand-ins for the symbols the declaration block names, so a test build
+    // (which drops the `#[link]`) links without the library. No test calls
+    // them. Tests that reach memio use [`MemioApi`].
     #[no_mangle]
     unsafe extern "C" fn memio_open() -> *mut memio_t {
         NonNull::<memio_t>::dangling().as_ptr()
@@ -1024,8 +972,8 @@ mod tests {
     #[no_mangle]
     unsafe extern "C" fn memio_free_dma(_type_: c_int, _dma_tag: c_int) {}
 
-    // Counts the trims the backend issued, per test thread, because libtest
-    // runs the unit tests in parallel inside one binary.
+    // Trims issued, per test thread, because libtest runs unit tests in
+    // parallel in one binary.
     thread_local! {
         static TRIMS: Cell<usize> = const { Cell::new(0) };
     }
@@ -1034,8 +982,8 @@ mod tests {
         TRIMS.with(Cell::get)
     }
 
-    /// Hands out a page sized buffer the test leaks, so the read path can
-    /// reach the library call it wraps.
+    /// Hands out a page-sized buffer the test leaks, so the read path can reach
+    /// the library call it wraps.
     unsafe extern "C" fn fake_alloc_dma(_type_: c_int, buf: *mut *mut c_char) -> c_int {
         let page = Box::into_raw(vec![0u8; DEVICE_PAGE_SIZE].into_boxed_slice());
         *buf = page as *mut c_char;
@@ -1059,9 +1007,8 @@ mod tests {
         -1
     }
 
-    /// Report the erase of every block in the segment, the way the device
-    /// manager does from its own thread. `nr_punits` is 64, the value
-    /// libmemio reports for this board.
+    /// Report every block of the segment erased, as the device manager does on
+    /// its own thread. `nr_punits` is 64, the value libmemio reports.
     unsafe extern "C" fn fake_trim(
         _mio: *mut memio_t,
         lba: u32,
@@ -1096,8 +1043,8 @@ mod tests {
         backend
     }
 
-    /// A backend carrying `nr_segments` counters, the state
-    /// [`Bluedbm::open_storage`] installs without libmemio.
+    /// A backend with `nr_segments` counters, as [`Bluedbm::open_storage`]
+    /// installs without libmemio.
     fn backend_with_counters(nr_segments: usize) -> Bluedbm {
         let backend = Bluedbm::new();
         let counters = unsafe { EraseCounters::allocate(nr_segments) }.expect("allocate counters");
@@ -1244,8 +1191,8 @@ mod tests {
             request.paddr = device_address::from(PADDR_EMPTY);
             assert_eq!(backend.erase(&mut dev, request.as_ptr()), -libc::EINVAL);
 
-            // A segment past the board would trim nothing and wait for a count
-            // the callback drops, so `erase` refuses it.
+            // A segment past the board would trim nothing and wait on a dropped
+            // count, so `erase` refuses it.
             let past_the_board = ((dev.nr_segments() as u64) << BLUEDBM_BLOCK_SHIFT) as u32;
             request.paddr = device_address::from(past_the_board);
             assert_eq!(backend.erase(&mut dev, request.as_ptr()), -libc::EINVAL);
@@ -1272,16 +1219,16 @@ mod tests {
             assert_eq!(counters.erase.len(), dev.nr_segments());
             assert_eq!(counters.badseg.len(), dev.nr_segments());
 
-            // A count from before a second open is gone afterwards, so the
-            // counters are replaced rather than reused.
+            // A count from before a second open is gone afterwards: the
+            // counters are replaced, not reused.
             counters.erase[7].store(3, Ordering::SeqCst);
             assert_eq!(backend.open_storage(&mut dev, handle, 0), 0);
             let reinstalled = &*backend.counters.get();
             assert_eq!(reinstalled.erase[7].load(Ordering::SeqCst), 0);
 
-            // Clear the handle so close never hands the dangling pointer to
-            // memio_close, then close releases the bitmap. The counters stay,
-            // because a block erase of a bad segment can still complete.
+            // Clear the handle so close never passes the dangling pointer to
+            // memio_close. Close releases the bitmap. The counters stay because
+            // a bad segment's block erases can still complete.
             backend.mio.set(ptr::null_mut());
             assert_eq!(backend.close(&mut dev), 0);
             assert!(dev.badseg_bitmap.is_null());
@@ -1302,7 +1249,7 @@ mod tests {
             assert_eq!(counters.badseg[2].load(Ordering::SeqCst), 1);
             assert_eq!(counters.badseg[0].load(Ordering::SeqCst), 0);
 
-            // A callback with no counters behind the context does nothing, and
+            // A callback with no counters behind the context does nothing and
             // cannot even record it.
             erase_end_request(0, 1, ptr::null_mut());
         }
@@ -1354,9 +1301,9 @@ mod tests {
             backend.mio.set(ptr::null_mut());
             assert_eq!(backend.close(&mut dev), 0);
 
-            // The wait leaves a bad segment while its other blocks are still
-            // in flight, so a callback can arrive after close. It must find the
-            // arrays it indexed before.
+            // The wait leaves a bad segment while its other blocks are in
+            // flight, so a callback can arrive after close and must find the
+            // arrays it indexed.
             let counters = &*backend.counters.get();
             assert_eq!(counters.erase.len(), nr_segments);
             erase_end_request(0, 0, backend.context());
@@ -1389,9 +1336,8 @@ mod tests {
             backend.wait_erase_finish(&mut dev, 3, 1);
             assert_eq!(counters.erase[3].load(Ordering::SeqCst), 0);
 
-            // A range past the counters returns instead of polling for an
-            // update the callback drops, and a range that cannot be counted
-            // returns instead of overflowing.
+            // A range past the counters, or one that cannot be counted, returns
+            // without polling or overflowing.
             backend.wait_erase_finish(&mut dev, nr_segments, 1);
             backend.wait_erase_finish(&mut dev, usize::MAX, 1);
 
@@ -1415,9 +1361,8 @@ mod tests {
                 ),
                 0
             );
-            // `TRIMS` counts the whole test binary, so this is a delta.
-            // `clear` trims every segment, and the wait clears each counter
-            // once its blocks are reported.
+            // `TRIMS` counts the whole test binary, so this is a delta. `clear`
+            // trims every segment. The wait clears each counter once reported.
             assert_eq!(trims() - before, dev.nr_segments());
             let counters = &*backend.counters.get();
             assert!(counters
@@ -1478,8 +1423,8 @@ mod tests {
         let backend = Bluedbm::new();
 
         unsafe {
-            // The stub behind `memio_open` hands back a non-null handle, so the
-            // open and close paths run without a board.
+            // The `memio_open` stub hands back a non-null handle, so open and
+            // close run without a board.
             assert_eq!(backend.open(&mut dev, ptr::null(), 0), 0);
             assert!(!backend.mio.get().is_null());
             assert_eq!(backend.close(&mut dev), 0);

@@ -1,26 +1,17 @@
-//! Doubly-linked list ported from `include/list.h` and from `util/list.c`,
-//! deleted in Task 16a.
+//! Doubly-linked list ported from `include/list.h` and `util/list.c` (deleted
+//! in Task 16a).
 //!
-//! The C ABI is preserved verbatim. `list_node_t` is `#[repr(C)]` with the same
-//! three pointers, `ffi_list_prepend` heap-allocates nodes, and only
-//! `ffi_list_remove` / `ffi_list_free` release them. The tests below walk
-//! `->next` and read `->data` directly, so the node layout is part of the
-//! contract.
+//! `list_node_t` is a `#[repr(C)]` mirror with the same three pointers, so the
+//! node layout is the contract. Only `ffi_list_remove` / `ffi_list_free`
+//! release nodes.
 //!
-//! Symbols carry the `ffi_` prefix because they are the C ABI this module
-//! exports. `include/list.h` keeps the struct, its layout assertions and these
-//! prototypes, which is all of the C surface left.
-//!
-//! Deliberate deviations from the C original:
-//!
-//! - `ffi_list_prepend` cannot return the original list on allocation
-//!   failure: `Box` aborts on OOM instead of returning `NULL`.
-//! - `ffi_list_sort` with a `NULL` comparator returns the list unchanged
-//!   instead of dereferencing `NULL`.
-//! - `ffi_list_sort` re-stitches a scratch `Vec<*mut list_node_t>` with
-//!   `sort_by`. That sort is stable, like C's merge sort, so equal elements
-//!   keep their order. ponytail: O(n) transient memory on the GC-time sort
-//!   only, swap for an in-place merge if the sort ever lands on the write path.
+//! Deviations from C:
+//! - `ffi_list_prepend` cannot return `NULL` on allocation failure: `Box`
+//!   aborts on OOM.
+//! - `ffi_list_sort` with a `NULL` comparator returns the list unchanged.
+//! - `ffi_list_sort` sorts a scratch `Vec<*mut list_node_t>` with `sort_by`,
+//!   stable like C's merge sort. ponytail: O(n) transient memory on the
+//!   GC-time sort only, swap for an in-place merge if it lands on the write path.
 
 use std::os::raw::{c_int, c_void};
 
@@ -186,8 +177,7 @@ mod tests {
         *(a as *const i32) - *(b as *const i32)
     }
 
-    /// Prepends `values` in reverse so the head is `values[0]`, matching the
-    /// `make_int_list` helper below.
+    /// Prepends `values` in reverse so the head is `values[0]`.
     unsafe fn make_int_list(values: &mut [i32]) -> *mut list_node_t {
         let mut list = std::ptr::null_mut();
         for v in values.iter_mut().rev() {

@@ -1,8 +1,6 @@
-//! CRC32 checksum over a byte buffer, matching C's `include/crc32.h`.
+//! CRC32 over a byte buffer, matching C's `include/crc32.h`.
 //!
-//! [`crc32`] is the one exported symbol in this module and keeps its C name
-//! from before the migration. The safe callers this crate has pass slices that
-//! stay alive for the call.
+//! [`crc32`] is the module's one exported symbol and keeps its C name.
 
 use std::os::raw::c_void;
 use std::sync::OnceLock;
@@ -14,9 +12,8 @@ use std::sync::OnceLock;
 /// A null `buf` returns `initial ^ 0xFFFFFFFF`.
 ///
 /// # Incremental Calculation
-/// For incremental CRC32, XOR the previous result with `0xFFFFFFFF` and pass
-/// it as the next `initial`. The function XORs its output with `0xFFFFFFFF`, so
-/// chaining calls means reverting that final XOR on the way in.
+/// XOR the previous result with `0xFFFFFFFF` before passing it as `initial`,
+/// undoing the final XOR on the way in.
 #[no_mangle]
 pub unsafe extern "C" fn crc32(buf: *const c_void, size: usize, initial: u32) -> u32 {
     if buf.is_null() || size == 0 {

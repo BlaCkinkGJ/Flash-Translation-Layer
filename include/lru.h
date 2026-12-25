@@ -51,14 +51,12 @@ struct lru_cache {
 };
 
 /*
- * Guard the shared layout: `src/lru.rs` declares both structs as
- * `#[repr(C)]` and asserts these numbers in its `layout_matches_c` test.
- * `lru_get_evict_size` below reads `capacity` / `size` straight out of the
- * struct, so the offsets are part of the ABI.
+ * Guard the shared layout: `src/lru.rs` declares both structs and asserts these
+ * numbers in `layout_matches_c`. `lru_get_evict_size` reads `capacity` / `size`
+ * out of the struct, so the offsets are ABI.
  *
  * The Rust `lru_cache` carries a Rust-only field after `nil`, so its size is
- * larger than this one: never `sizeof(struct lru_cache)` for allocation, only
- * `ffi_lru_init` does.
+ * larger: never `sizeof(struct lru_cache)`, only `ffi_lru_init` allocates.
  */
 #if defined(__cplusplus)
 #define LRU_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
@@ -95,9 +93,8 @@ LRU_STATIC_ASSERT(offsetof(struct lru_cache, nil) == 4 * sizeof(size_t),
 #undef LRU_STATIC_ASSERT
 
 /*
- * Task 16a: `util/lru.c` is gone, so the `lru_*` prototypes went with it.
- * `src/lru.rs` is the only implementation now, and these are the entry points
- * the callers use.
+ * Task 16a: `util/lru.c` is gone. `src/lru.rs` is the only implementation, and
+ * these are the entry points callers use.
  */
 struct lru_cache *ffi_lru_init(const size_t capacity,
 			       lru_dealloc_fn deallocate);

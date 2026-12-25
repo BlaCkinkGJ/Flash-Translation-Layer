@@ -1,23 +1,12 @@
-//! Bitmap utilities ported from `include/bits.h`.
+//! Bitmap helpers ported from `include/bits.h`.
 //!
-//! Two layers:
-//! 1. Pure-Rust safe API on `&mut [u64]` / `&[u64]`.
-//! 2. `unsafe extern "C"` FFI wrappers (`ffi_*`) on raw pointers for C interop.
+//! Safe Rust API on slices, plus `ffi_*` wrappers for C interop. The `ffi_`
+//! prefix avoids the `static inline` symbols the header still exposes. The
+//! wrappers do not null-check, matching C.
 //!
-//! The `ffi_` prefix keeps the C-ABI functions from colliding with the
-//! `static inline` symbols that `include/bits.h` still exposes to other C
-//! translation units. The FFI wrappers do **not** null-check. Passing `null`
-//! is undefined behaviour, matching the C contract.
-//!
-//! ## Differences from the C original
-//!
-//! The Rust port fixes two latent bugs in the C inlines in `include/bits.h`:
-//!
-//! - `find_first_*_bit` no longer returns a position `>= size`. The C version
-//!   can return `idx + diff` where `diff` is large enough to overshoot `size`.
-//! - `find_first_*_bit` honours `idx` values that are not multiples of 64. The
-//!   C version scans every bucket from bit 0 and can return a position strictly
-//!   less than `idx`.
+//! The Rust port fixes two C bugs: `find_first_*_bit` stays in `[idx, size)`,
+//! where C can return a position `>= size`, and honours an `idx` that is not a
+//! multiple of 64, where C can return a position `< idx`.
 
 use std::os::raw::c_int;
 
@@ -45,12 +34,10 @@ pub fn reset_bit(bits: &mut [u64], index: u64) {
     bits[index as usize / BITS_PER_UINT64] &= !(1u64 << (index % BITS_PER_UINT64 as u64) as u32);
 }
 
-/// Find the position of the first bit matching `want` (set or clear) at
-/// or after `idx`, within `[idx, size)`. Returns `BITS_NOT_FOUND` if no
-/// such bit exists or if the candidate position falls outside `[0, size)`.
-///
-/// `bits` must have at least `size.div_ceil(BITS_PER_UINT64 as u64)`
-/// elements (callers using the C `BITS_TO_UINT64_ALIGN` macro satisfy this).
+/// First bit equal to `want` at or after `idx`, within `[idx, size)`, or
+/// `BITS_NOT_FOUND` when none exists. `bits` must hold at least
+/// `size.div_ceil(BITS_PER_UINT64 as u64)` elements (C's `BITS_TO_UINT64_ALIGN`
+/// macro covers this).
 fn find_first_bit_matching(bits: &[u64], size: u64, idx: u64, want: bool) -> u64 {
     if idx >= size {
         return BITS_NOT_FOUND;
@@ -59,8 +46,7 @@ fn find_first_bit_matching(bits: &[u64], size: u64, idx: u64, want: bool) -> u64
     while start < size {
         let bucket_idx = start as usize / BITS_PER_UINT64;
         let bucket = bits[bucket_idx];
-        // Bits strictly below `idx` (in the first iteration) are
-        // masked off so the returned position is always `>= idx`.
+        // Mask off bits below `idx` so the result is never `< idx`.
         let lo = if start == idx {
             (start % BITS_PER_UINT64 as u64) as u32
         } else {
@@ -81,33 +67,21 @@ fn find_first_bit_matching(bits: &[u64], size: u64, idx: u64, want: bool) -> u64
     BITS_NOT_FOUND
 }
 
-/// Find the position of the first `1` bit at or after `idx`.
-///
-/// `size` is the number of bits in the bitmap. Returns `BITS_NOT_FOUND` when no
-/// such bit exists within `[idx, size)`, and never a position `>= size`. The C
-/// inline in `include/bits.h` can return one.
-///
-/// `bits` must have at least `size.div_ceil(BITS_PER_UINT64 as u64)` elements.
+/// First `1` bit at or after `idx`. Returns `BITS_NOT_FOUND` when none, and
+/// never a position `>= size` (C's inline can). `bits` must hold
+/// `size.div_ceil(BITS_PER_UINT64 as u64)` elements.
 #[must_use]
 pub fn find_first_one_bit(bits: &[u64], size: u64, idx: u64) -> u64 {
     find_first_bit_matching(bits, size, idx, true)
 }
 
-/// Find the position of the first `0` bit at or after `idx`.
-///
-/// `size` is the number of bits in the bitmap. Returns `BITS_NOT_FOUND` when
-/// every bit in `[idx, size)` is `1`, and never a position `>= size`. The C
-/// inline in `include/bits.h` can return one.
-///
-/// `bits` must have at least `size.div_ceil(BITS_PER_UINT64 as u64)` elements.
+/// First `0` bit at or after `idx`. Returns `BITS_NOT_FOUND` when none, and
+/// never a position `>= size` (C's inline can). `bits` must hold
+/// `size.div_ceil(BITS_PER_UINT64 as u64)` elements.
 #[must_use]
 pub fn find_first_zero_bit(bits: &[u64], size: u64, idx: u64) -> u64 {
     find_first_bit_matching(bits, size, idx, false)
 }
-
-// Each wrapper requires the caller to uphold the safety contract (see
-// per-function docs). These wrappers do NOT null-check, matching the
-// C fail-loud contract.
 
 /// # Safety
 /// `bits` must be non-null and point to at least `index / BITS_PER_UINT64 + 1`
@@ -231,8 +205,7 @@ mod tests {
 
     #[test]
     fn find_first_one_bit_bit_beyond_size_returns_not_found() {
-        // bit 200 is set, but size=100. A bit set outside [0,size) must
-        // never be returned. Only bits within the requested range count.
+        // A bit set outside [0,size) must not be returned.
         let mut bits = [0u64; 4];
         set_bit(&mut bits, 200);
         assert_eq!(find_first_one_bit(&bits, 100, 0), BITS_NOT_FOUND);
@@ -366,8 +339,7 @@ mod tests {
 
     #[test]
     fn ffi_find_first_one_bit_size_zero() {
-        // size=0: slice is empty, function returns BITS_NOT_FOUND.
-        // `NonNull::dangling` is a valid non-null pointer that we never deref.
+        // `NonNull::dangling` is a valid pointer we never deref, since size is 0.
         let ptr = std::ptr::NonNull::<u64>::dangling().as_ptr();
         let r = unsafe { ffi_find_first_one_bit(ptr, 0, 0) };
         assert_eq!(r, BITS_NOT_FOUND);

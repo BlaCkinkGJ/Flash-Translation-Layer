@@ -1,68 +1,43 @@
 //! Device abstraction layer ported from `include/device.h` + `device/device.c`.
 //!
-//! The C ABI is preserved. Every struct is a `#[repr(C)]` mirror of its C
-//! counterpart, and `device` / `device_request` keep the exact field offsets C
-//! reads and writes (`dev->d_op`, `dev->info`, `dev->badseg_bitmap`,
-//! `dev->d_private`, `dev->d_submodule_exit`, `request->mutex`,
-//! `request->cond`, ...). Those offsets are the contract, pinned on both sides
-//! by `layout_matches_c` here and the `DEVICE_STATIC_ASSERT`s in
-//! `include/device.h`.
+//! The C ABI is preserved: every struct is a `#[repr(C)]` mirror, and `device`
+//! / `device_request` keep the exact field offsets C reads and writes. Those
+//! offsets are the contract, pinned by `layout_matches_c` here and the
+//! `DEVICE_STATIC_ASSERT`s in `include/device.h`.
 //!
-//! `device_operations` stays the C-visible vtable that a backend installs into
-//! `dev->d_op`. Rust backends implement [`DeviceOperations`], and
-//! [`device::install_backend`] stores the backend plus the vtable built from it
-//! in one slot. C therefore keeps dispatching through `dev->d_op` unchanged,
-//! and the vtable can never disagree with the type behind it. The C-named
-//! structs keep their C names (a `#[repr(C)]` type is not subject to
-//! `non_camel_case_types`). Type aliases are camel-cased as in `src/lru.rs`.
+//! `device_operations` is the C-visible vtable a backend installs into
+//! `dev->d_op`. Rust backends implement [`DeviceOperations`].
+//! [`device::install_backend`] stores the backend and its vtable in one slot,
+//! so the vtable can never disagree with the type behind it. The C ABI layer
+//! (the `#[repr(C)]` mirrors, `ffi_*` entry points, vtable) is what C calls,
+//! the native layer ([`device_address`], [`DeviceDirection`], [`Request`] and
+//! the accessors) is what Rust callers use. Symbols carry the `ffi_` prefix
+//! because they are this module's C ABI: the C source is deleted, so this is
+//! the only implementation.
 //!
-//! Two layers live here. The C ABI layer (the `#[repr(C)]` mirrors, the `ffi_*`
-//! entry points and the vtable) is what C calls. The native layer
-//! ([`device_address`] helpers, [`DeviceDirection`], [`Request`] and the
-//! accessors on [`device_request`] and [`device`]) is what Rust callers use.
-//! The FTL port (Tasks 8-13) therefore does not hand-roll raw pointers,
-//! `errno` or atomics.
-//!
-//! Symbols carry the `ffi_` prefix because they are the C ABI this module
-//! exports. The C original (`device/device.c`) went with the last C source in
-//! the cutover, so this module is the only implementation. `SUBMODULE_INIT`
-//! installs every backend, and `ffi_device_module_init` /
-//! `ffi_device_module_exit` are the live pair every caller uses.
-//!
-//! Deliberate deviations from the C original. That source is deleted, so the
-//! bullets below describe what it did:
+//! Deliberate deviations from the deleted C original:
 //!
 //! - `ffi_device_module_init` rejects an out-of-range `modnum` with `-EINVAL`
-//!   and a module with no backend with `-ENODEV`. C indexes
-//!   `submodule_init[modnum]` unchecked and calls a `NULL` entry. Both are wild
-//!   calls there.
-//! - `ffi_device_module_init` and `ffi_device_free_request` accept `NULL`
-//!   (`-EINVAL` / no-op). C dereferences it, and `device_module_exit` asserts.
-//! - A failing `pthread_mutex_init` / `pthread_cond_init` releases the
-//!   partially built structure. C leaks the request (mutex failure) or the
-//!   mutex (cond failure), and ignores the mutex failure in
-//!   `device_module_init` entirely.
+//!   and a missing backend with `-ENODEV`. C indexes `submodule_init[modnum]`
+//!   unchecked and calls a `NULL` entry.
+//! - `ffi_device_module_init` / `ffi_device_free_request` accept `NULL`
+//!   (`-EINVAL` / no-op). C dereferences it.
+//! - A failing `pthread_mutex_init` / `pthread_cond_init` releases the partial
+//!   structure. C leaks it and ignores the mutex failure.
 //! - `ffi_device_module_init` cannot fail with `-ENOMEM`: `Box` aborts on OOM,
 //!   as in `src/list.rs`.
-//! - Geometry lives on [`device`] as safe methods instead of the header's
-//!   `static inline`s. The C inlines in `include/device.h` stay, so no C-ABI
-//!   symbol is exported for them.
-//! - The bit counts and `DEVICE_PAGE_SIZE` come from `ftl.yaml` through
-//!   [`crate::ftl_config`], so the Rust build and the Makefile's
-//!   `DEVICE_INFO` cannot disagree. A zoned build is `3/3/5/21`, bluedbm is
-//!   `3/3/7/19`, raspberry is `1/1/4/24` with a 2048 byte page, and the build
-//!   with no backend feature is the ramdisk `2/2/7/19`. The bluedbm and
-//!   raspberry backends still need their hardware, but their geometry no
-//!   longer waits for it.
-//! - The `raspberry` address view from C is not ported. It only means something
-//!   under the raspberry build's bit counts, and the Pi NAND path is out of
-//!   scope. It lands with the raspberry hardware port, rather than carry a
-//!   constant that is wrong for its own target. See [`device_address`].
-//! - `ffi_device_module_init` dispatches through a backend table. The ramdisk
-//!   entry is wired (Task 6), the zone entry carries the ported zoned backend
-//!   (#108), and the two remaining slots are wired behind their Cargo features
-//!   (Task 7). C's table indexed the backend pointers unchecked, and the C
-//!   entry points that read it are deleted.
+//! - Geometry lives on [`device`] as safe methods, not the header's
+//!   `static inline`s, so no C-ABI symbol is exported for them.
+//! - The bit counts and `DEVICE_PAGE_SIZE` come from `ftl.yaml` via
+//!   [`crate::ftl_config`], matching the Makefile's `DEVICE_INFO`. `zone` is
+//!   `3/3/5/21`, `bluedbm` is `3/3/7/19`, `raspberry` is `1/1/4/24` with a
+//!   2048 byte page, and the no-feature build is the ramdisk `2/2/7/19`.
+//! - The `raspberry` address view from C is not ported: it only means something
+//!   under the raspberry build's bit counts, and lands with that hardware port.
+//!   See [`device_address`].
+//! - `ffi_device_module_init` dispatches through a backend table (ramdisk wired
+//!   by Task 6, zone by #108, the rest behind their Cargo features). C indexed
+//!   the table unchecked.
 
 pub mod ramdisk;
 
@@ -86,19 +61,13 @@ pub const PADDR_EMPTY: u32 = u32::MAX;
 /// C's `DEVICE_DEFAULT_REQUEST`: the only request allocation flag defined.
 pub const DEVICE_DEFAULT_REQUEST: u64 = 0;
 
-/// `DEVICE_NR_BUS_BITS` / `DEVICE_NR_CHIPS_BITS` / `DEVICE_NR_PAGES_BITS` /
-/// `DEVICE_NR_BLOCKS_BITS` and `DEVICE_PAGE_SIZE`, generated from `ftl.yaml`
-/// by `tools/gen_config.py`.
+/// `DEVICE_NR_*_BITS` and `DEVICE_PAGE_SIZE`, generated from `ftl.yaml` by
+/// `tools/gen_config.py`.
 ///
-/// The geometry has to stay compile-time: the address shifts and masks below,
-/// `pages_per_segment` and the `#[repr(C)]` layout all derive from it, and C
-/// sees the same numbers through `include/ftl-config.h`. The cargo feature
-/// matches the `USE_*_DEVICE` switch: `zone` is 3/3/5/21, `bluedbm` is
-/// 3/3/7/19 and `raspberry` is 1/1/4/24 with a 2048 byte page. The build with
-/// no backend feature is the ramdisk set, 2/2/7/19.
-///
-/// `make config` regenerates the values and `make check-config` fails when
-/// they are stale.
+/// Geometry stays compile-time: the address shifts/masks, `pages_per_segment`
+/// and the `#[repr(C)]` layout derive from it, and C sees the same numbers via
+/// `include/ftl-config.h`. The cargo feature matches the `USE_*_DEVICE` switch.
+/// `make config` regenerates them. `make check-config` fails when stale.
 pub use crate::ftl_config::{
     DEVICE_NR_BLOCKS_BITS, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS,
     DEVICE_PAGE_SIZE,
@@ -179,21 +148,16 @@ impl From<DeviceDirection> for c_uint {
     }
 }
 
-/// Mirrors `struct device_address` in `include/device.h`.
+/// Mirrors `struct device_address` in `include/device.h`, C's union of bitfield
+/// views over one `uint32_t`.
 ///
-/// C declares it as a union of bitfield views over one `uint32_t`. Rust keeps
-/// the `lpn` word and reproduces the views with shifts, so the bit order is
-/// explicit instead of compiler-defined. On a little-endian target, C's
-/// bitfield order puts the first declared field in the least significant bits.
-/// The shifts below encode that order.
-///
-/// The third C view, `raspberry`, folds the whole bus/chip/page run into one
-/// `page` field for the Pi NAND API (`device/raspberry/raspberry.c` reads
-/// `addr.raspberry.page` and `.block`). It only means something under the
-/// raspberry build's bit counts, which this port does not express. It lands
-/// with the raspberry hardware port (the Task 7 work shipped stubs only, so
-/// nothing landed there yet). The `raspberry_converter` view is a
-/// field-by-field copy of `format` and needs no helper here.
+/// Rust keeps the `lpn` word and reproduces the views with shifts, so the bit
+/// order is explicit instead of compiler-defined (on little-endian the first
+/// declared field is the least significant bits). C's third view, `raspberry`,
+/// folds bus/chip/page into one `page` field for the Pi NAND API, it only means
+/// something under the raspberry build's bit counts, so it is not expressed
+/// here (see the module docs). `raspberry_converter` is a copy of `format` and
+/// needs no helper.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct device_address {
@@ -297,10 +261,10 @@ pub type DeviceEndReqFn = Option<unsafe extern "C" fn(*mut device_request)>;
 
 /// Mirrors `struct device_request` in `include/device.h`.
 ///
-/// `mutex` / `cond` guard `is_finish`. The FTL allocates a request per I/O and
-/// waits on `cond` until the backend's `end_rq` callback signals it. C reads
-/// `flag`, `paddr`, `data`, `end_rq` and locks `mutex` directly, so every field
-/// keeps its C offset (see `layout_matches_c`).
+/// `mutex` / `cond` guard `is_finish`, the FTL allocates one request per I/O
+/// and waits on `cond` until the backend's `end_rq` signals it. C reads
+/// `flag`, `paddr`, `data`, `end_rq` and locks `mutex` directly, so fields
+/// keep their C offsets (see `layout_matches_c`).
 #[repr(C)]
 pub struct device_request {
     /// Direction word, see [`device_request::direction`].
@@ -492,20 +456,17 @@ pub struct device_operations {
     pub close: Option<unsafe extern "C" fn(*mut device) -> c_int>,
 }
 
-/// Rust-side device backend interface, the trait-based form of the
+/// Rust-side device backend interface, the trait form of the
 /// `device_operations` vtable.
 ///
-/// [`device::install_backend`] stores the backend and the vtable built from it
-/// in one slot, and points [`device::d_op`] at that vtable. C calling
-/// `dev->d_op->read(...)` therefore reaches this implementation, and the type
-/// the shims recover can never disagree with the vtable they are called
-/// through.
+/// [`device::install_backend`] stores the backend and its vtable in one slot
+/// and points [`device::d_op`] at that vtable, so the type the shims recover
+/// can never disagree with the vtable.
 ///
 /// # Safety
 ///
 /// Every method is called by C with the device the backend was installed into.
-/// Implementations must tolerate being called from any thread and must not
-/// move themselves.
+/// Implementations must tolerate any thread and must not move themselves.
 pub trait DeviceOperations {
     /// Open the backend (C's `device_operations.open`).
     ///
@@ -541,11 +502,9 @@ pub trait DeviceOperations {
     unsafe fn close(&self, dev: *mut device) -> c_int;
 }
 
-/// A Rust backend together with the C-visible vtable built from it.
-///
-/// [`device::d_private`] points at the slot, so the vtable [`device::d_op`]
-/// points at and the type the shims recover are built from the same `B` and
-/// cannot disagree.
+/// A Rust backend together with the C-visible vtable built from it, so the
+/// vtable [`device::d_op`] points at and the type the shims recover are built
+/// from the same `B`.
 struct BackendSlot<B: DeviceOperations> {
     ops: device_operations,
     backend: B,
@@ -661,12 +620,9 @@ const RASPBERRY_INIT: Option<SubmoduleInitFn> = Some(raspberry::ffi_raspberry_de
 #[cfg(not(feature = "raspberry"))]
 const RASPBERRY_INIT: Option<SubmoduleInitFn> = None;
 
-/// C's `submodule_init[]`, indexed by [`DeviceModule`].
-///
-/// Task 6 wired the ramdisk entry, #108 replaced the zone stub with the ported
-/// zoned backend, and Task 7 wired the bluedbm and raspberry stub slots. Each
-/// non-default entry is enabled by its Cargo feature. With the C table deleted,
-/// this is the only backend table.
+/// C's `submodule_init[]`, indexed by [`DeviceModule`]. Each non-default entry
+/// is enabled by its Cargo feature. With the C table deleted this is the only
+/// backend table.
 static SUBMODULE_INIT: [Option<SubmoduleInitFn>; DEVICE_MODULE_COUNT] = [
     Some(ramdisk::ffi_ramdisk_device_init),
     BLUEDBM_INIT,
@@ -674,10 +630,9 @@ static SUBMODULE_INIT: [Option<SubmoduleInitFn>; DEVICE_MODULE_COUNT] = [
     RASPBERRY_INIT,
 ];
 
-/// Set `errno`, the way C's failure paths do before returning a negative value.
-///
-/// C stores the pthread return code in `errno` so callers can read it after
-/// `NULL`. `libc` exposes the location per target.
+/// Set `errno` as C's failure paths do before returning a negative value, so a
+/// caller can read the pthread return code after `NULL`, `libc` exposes the
+/// location per target.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn set_errno(value: c_int) {
     *libc::__errno_location() = value;
@@ -826,14 +781,12 @@ unsafe fn destroy_device(dev: *mut device) -> c_int {
     0
 }
 
-/// Dispatch through `table`, the body of [`ffi_device_module_init`].
-///
-/// The table is a parameter so the dispatch can be exercised against a mock
-/// backend while the real table is still empty (see the module docs).
+/// Dispatch through `table`, the body of [`ffi_device_module_init`]. The table
+/// is a parameter so a mock backend can drive the dispatch (see the tests).
 ///
 /// # Safety
-/// `out` is `NULL` or a writable pointer. The table's entries follow the
-/// backend init contract of C's `submodule_init[]`.
+/// `out` is `NULL` or a writable pointer, table entries follow the backend init
+/// contract of C's `submodule_init[]`.
 unsafe fn module_init_with(
     table: &[Option<SubmoduleInitFn>],
     modnum: u64,
@@ -1170,9 +1123,9 @@ mod tests {
 
     /// The calls a mock backend received, in a slot the test owns.
     ///
-    /// [`mock_init`] finds the slot through the init word, which
-    /// [`module_init_with`] hands to the backend untouched. A process-wide
-    /// counter here let two tests interleave and broke the deltas (#124).
+    /// [`mock_init`] finds the slot through the init word [`module_init_with`]
+    /// passes to the backend. A process-wide counter broke the deltas when
+    /// tests interleaved (#124), so it lives here.
     #[derive(Default)]
     struct MockCalls {
         opens: Cell<c_int>,
@@ -1229,8 +1182,7 @@ mod tests {
     }
 
     unsafe extern "C" fn mock_exit(dev: *mut device) -> c_int {
-        // `destroy_device` runs this hook while the device and the test's slot
-        // are both live, and clears `d_submodule_exit` after the call, so an
+        // `destroy_device` clears `d_submodule_exit` after this hook, so an
         // uninstalled backend here means the hook ran twice.
         assert!(
             !(*dev).d_private.is_null(),
@@ -1325,8 +1277,7 @@ mod tests {
             assert!(!dev.d_private.is_null());
 
             // The vtable lives in the same allocation as the backend, so the
-            // pointer C calls through and the type the shim recovers cannot
-            // disagree.
+            // pointer C calls through and the recovered type cannot disagree.
             let ops = &*dev.d_op;
             assert_eq!((ops.open.unwrap())(&mut dev, ptr::null(), 0), 0);
             assert_eq!(calls.opens.get(), 1);
@@ -1344,9 +1295,8 @@ mod tests {
     fn module_init_rejects_a_table_that_is_too_short() {
         let calls = MockCalls::default();
         unsafe {
-            // Tasks 6/7 grow the backend list one entry at a time, so a list
-            // shorter than the module list must report -ENODEV instead of
-            // indexing past its end.
+            // A list shorter than the module list must report -ENODEV, not
+            // index past its end.
             let table = [Some(mock_init as SubmoduleInitFn)];
 
             let flags = mock_flags(&calls);
@@ -1370,9 +1320,7 @@ mod tests {
 
     #[test]
     fn exported_module_init_reports_each_backend() {
-        // Task 6 wired the ramdisk entry, #108 wired the zoned entry to the
-        // ported backend, and Task 7 wires the remaining stub slots behind
-        // their Cargo features, so only the slots still empty report -ENODEV.
+        // Only the slots still empty report -ENODEV.
         unsafe {
             let mut dev: *mut device = ptr::null_mut();
             assert_eq!(
@@ -1406,9 +1354,8 @@ mod tests {
                     "{module:?} should install its backend"
                 );
                 assert!(!dev.is_null());
-                // The operations are not driven here. Each backend's own
-                // module covers them. Driving `open` would touch hardware for
-                // a ported backend, and the stub would answer -ENOSYS.
+                // Driving `open` here would touch hardware, each backend's own
+                // tests cover it.
                 assert!((*(*dev).d_op).open.is_some());
                 assert_eq!(ffi_device_module_exit(dev), 0);
             }

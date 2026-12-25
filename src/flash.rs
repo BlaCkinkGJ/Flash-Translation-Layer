@@ -1,31 +1,19 @@
 //! Flash control layer ported from `include/flash.h` + `interface/flash.c`.
 //!
-//! `flash_device` is the handle `module_init` hands to a caller. It carries the
-//! vtable of the submodule that took over the flash (`f_op`), that submodule's
-//! private data (`f_private`) and its teardown (`f_submodule_exit`). The struct
-//! is a `#[repr(C)]` mirror, so the field order and offsets are the contract.
-//! They are pinned here by `layout_matches_c` and on the C side by the
-//! `FLASH_STATIC_ASSERT`s in `include/flash.h`.
+//! [`flash_device`] is the handle `module_init` hands out: the submodule vtable
+//! (`f_op`), private data (`f_private`) and teardown (`f_submodule_exit`). It is
+//! a `#[repr(C)]` mirror, so field offsets are the contract, pinned by
+//! `layout_matches_c` and the `FLASH_STATIC_ASSERT`s in `include/flash.h`. The
+//! page FTL installs its vtable through `f_op` (C's `__page_fops`).
 //!
-//! The page FTL installs its own vtable through `f_op` (C's `__page_fops` in
-//! `ftl/page/page-interface.c`), so this module owns the struct, the allocation
-//! pair and the accessors. `crate::ftl::page_interface::ffi_page_ftl_module_init`
-//! is the installed bridge.
+//! `interface/flash.c` is gone (Task 16), so this module is the only place a
+//! handle is allocated and freed. The `ffi_` prefix marks the crate's C ABI.
 //!
-//! Symbols carry the `ffi_` prefix because this module is the crate's C ABI
-//! surface. `interface/flash.c` is gone (Task 16), so the pair below is the
-//! only place a flash handle is allocated and freed, and C reaches the struct
-//! through the installed header alone.
-//!
-//! Deliberate deviations from the C original:
-//!
-//! - `ffi_flash_module_init` rejects a `NULL` output pointer with `-EINVAL`. C
-//!   dereferences it.
-//! - `ffi_flash_module_init` cannot fail with `-ENOMEM`: `Box` aborts on OOM, as
-//!   in `src/list.rs` and `src/device/mod.rs`. C's failure path would call
-//!   `flash_module_exit(NULL)`, which is a logged no-op.
-//! - `flags` is accepted and ignored, as C's `(void)flags` documents. The flag
-//!   word is consumed by the submodule, not by the flash layer.
+//! Deviations from C:
+//! - `ffi_flash_module_init` rejects a `NULL` output with `-EINVAL` (C
+//!   dereferences it) and cannot fail with `-ENOMEM` (`Box` aborts).
+//! - `flags` is ignored, as C's `(void)flags` documents. The submodule consumes
+//!   the flag word.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
@@ -36,10 +24,8 @@ use crate::pr_err;
 /// C's `FLASH_DEFAULT_FLAG`, the only flag the header defines.
 pub const FLASH_DEFAULT_FLAG: u64 = 0;
 
-/// Mirrors `struct flash_device`.
-///
-/// A `NULL` `f_op` means no submodule has installed itself yet, which is the
-/// state `flash_module_init` leaves behind.
+/// Mirrors `struct flash_device`. A `NULL` `f_op` means no submodule is
+/// installed yet, the state `flash_module_init` leaves behind.
 #[repr(C)]
 pub struct flash_device {
     /// Installed operations table, C's `f_op`.
@@ -50,21 +36,13 @@ pub struct flash_device {
     pub f_submodule_exit: Option<unsafe extern "C" fn(*mut flash_device) -> c_int>,
 }
 
-/// Mirrors `struct flash_operations`, the vtable a submodule installs into
-/// [`flash_device::f_op`].
+/// Mirrors `struct flash_operations`, the vtable a submodule installs.
 ///
-/// `open` / `write` / `read` / `close` are the byte oriented interface the
-/// examples and `integration-test.rs` drive. The C header declares `ioctl`
-/// variadic (`include/flash.h:59-60`) and the page FTL implements it for
-/// `PAGE_FTL_IOCTL_TRIM`, but no call site in this repository passes a variadic
-/// argument: `integration-test.rs:322` and `example/rw_example.rs:97` both pass
-/// the request alone.
-///
-/// Stable Rust cannot define a variadic function, so the slot is narrowed to
-/// that one shape. The narrowing keeps C's pointer sized field in place
-/// (`layout_matches_c`) and lets the Rust page FTL implement `ioctl` like the
-/// other four. C built tables keep their variadic pointer and the C callers
-/// keep reaching it, since only Rust defines the type.
+/// C declares `ioctl` variadic (`include/flash.h:59-60`) but no call site in
+/// this repo passes an extra argument (`integration-test.rs:322`,
+/// `example/rw_example.rs:97`). Stable Rust cannot define a variadic function,
+/// so the slot is narrowed to the request alone, keeping C's pointer-sized
+/// field (`layout_matches_c`) while C tables keep their variadic pointer.
 #[repr(C)]
 pub struct flash_operations {
     /// Open the submodule, C's `open`.
@@ -116,12 +94,8 @@ impl flash_device {
 
 /// Initialize the flash layer, mirroring C's `flash_module_init`.
 ///
-/// Allocates the flash handle and leaves `f_op`, `f_private` and
-/// `f_submodule_exit` empty for the submodule to fill. `flags` is ignored, as
-/// in C.
-///
-/// Returns `0` on success and a negative value on failure, in which case
-/// `*flash` is left untouched.
+/// Allocates the handle and leaves its three fields empty for the submodule.
+/// Returns `0` on success, or a negative value with `*flash` untouched.
 ///
 /// # Safety
 /// `flash` is `NULL` or points to a writable `*mut flash_device`.
@@ -147,8 +121,8 @@ pub unsafe extern "C" fn ffi_flash_module_init(
 
 /// Release the flash handle, mirroring C's `flash_module_exit`.
 ///
-/// A `NULL` handle is a logged no-op that returns `0`, exactly as in C. The
-/// submodule's own teardown is C's `module_exit` job, not this function's.
+/// A `NULL` handle is a logged no-op returning `0`. The submodule's own
+/// teardown is `module_exit`'s job.
 ///
 /// # Safety
 /// `flash` came from [`ffi_flash_module_init`] and no submodule is using it.
