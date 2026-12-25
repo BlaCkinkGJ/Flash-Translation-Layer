@@ -73,13 +73,13 @@ derived feature flags). The page FTL unit tests run over the ramdisk and the
 in-memory fault backend in `src/device/test_flash.rs`, which checks every
 journal, write and GC boundary. The feature-gated file backend adds
 `cargo test --features file` coverage for its own persistence and for Page FTL
-journal/checkpoint recovery over the file. `tests/power_loss.rs` keeps flash contents in a
-formatted file across processes and kills real child processes with `SIGKILL`
-at every mutating device operation, then reopens the file in a verifier child
-and checks every acknowledged page. `make consumer-check` is the C ABI gate:
-it installs into a staging prefix, compiles a consumer against the installed
-headers with `-Wall -Wextra -Werror`, links the archive and runs it over the
-ramdisk.
+journal and checkpoint recovery over the file. `tests/power_loss.rs` keeps
+flash contents in a formatted file across processes and kills real child
+processes with `SIGKILL` at every mutating device operation, then reopens the
+file in a verifier child and checks every acknowledged page.
+`make consumer-check` is the C ABI gate: it installs into a staging prefix,
+compiles a consumer against the installed headers with
+`-Wall -Wextra -Werror`, links the archive and runs it over the ramdisk.
 
 `make cargo-loom` puts Loom in place of the thread scheduler and explores the
 interleavings of `completion::finish` and `completion::wait`, where a lost

@@ -129,13 +129,14 @@ does not need.
 | `raspberry` | libnand backend | `cargo test --features raspberry` |
 | `zone` | libzbd backend | `make zone-smoke`, `cargo test --features zone` |
 
-The features are declared in `Cargo.toml`'s `[features]` section. The `silent` feature is the Rust side of `-DENABLE_LOG_SILENT` and
-swaps `pr_info!`, `pr_warn!` and `pr_err!` for no-ops (`src/log.rs:50-87`),
-which CI builds with `make clean && make test USE_LOG_SILENT=1`
+The features are declared in `Cargo.toml`'s `[features]` section. The `silent`
+feature is the Rust side of `-DENABLE_LOG_SILENT` and swaps `pr_info!`,
+`pr_warn!` and `pr_err!` for no-ops (`src/log.rs:50-87`), which CI builds with
+`make clean && make test USE_LOG_SILENT=1`
 (`.github/workflows/build.yml:73-74`). `legacy-random` drops the `getentropy`
-seed (`benchmark.rs:555`). The three backend features are what select a
-backend module into the tree: `#[cfg(feature = "zone")] mod zone;` and the
-matching entry in the device table (`src/device/mod.rs:597-629`).
+seed (`benchmark.rs:555`). The four backend features are what select a backend
+module into the tree: `#[cfg(feature = "zone")] mod zone;` and the matching
+entry in the device table (`src/device/mod.rs:597-629`).
 
 ## Makefile switches
 
