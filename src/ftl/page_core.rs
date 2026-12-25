@@ -31,7 +31,8 @@ use crate::ftl::page_gc;
 use crate::ftl::page_read;
 use crate::ftl::page_write;
 use crate::ftl::{
-    PageFtl, PageFtlLock, PageFtlSegment, FTL_CACHE_PAGES, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+    PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_RATIO,
+    PAGE_FTL_GC_THRESHOLD,
 };
 use crate::{pr_debug, pr_err, pr_warn};
 
@@ -212,7 +213,9 @@ pub fn submit_request(pgftl: &mut PageFtl, request: &mut device_request) -> io::
         Some(DeviceDirection::Write) => {
             page_write::write_page(pgftl, request).map(|len| len as isize)
         }
-        Some(DeviceDirection::Read) => page_read::read_page(pgftl, request).map(|len| len as isize),
+        Some(DeviceDirection::Read) => {
+            page_read::read_page(pgftl, request, true).map(|len| len as isize)
+        }
         Some(DeviceDirection::Erase) => page_gc::do_gc(pgftl).map(|()| 0),
         None => {
             pr_err!("invalid flag detected: {}", request.flag);
@@ -744,7 +747,7 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
     pgftl.gc_seg_bits = gc_seg_bits;
 
     pgftl.o_flags = flags;
-    let cache_pages = FTL_CACHE_PAGES.min(pgftl.map_entries().saturating_sub(1));
+    let cache_pages = PAGE_FTL_CACHE_PAGES.min(pgftl.map_entries().saturating_sub(1));
     let Some(cache) = PageCache::try_new(cache_pages, pgftl.dev().page_size()) else {
         pr_err!("page cache allocation failed");
         return -libc::ENOMEM;
@@ -1037,7 +1040,7 @@ mod tests {
             assert_eq!(pgftl.o_flags, FLAGS);
             assert_eq!(
                 pgftl.cache.capacity(),
-                FTL_CACHE_PAGES.min(NR_SEGMENTS * PAGES_PER_SEGMENT)
+                PAGE_FTL_CACHE_PAGES.min(NR_SEGMENTS * PAGES_PER_SEGMENT)
             );
             assert!(pgftl.cache.is_empty());
             assert!(pgftl.gc_thread.is_some(), "the GC thread is running");

@@ -178,11 +178,11 @@ unsafe extern "C" fn page_ftl_write_interface(
 /// The buffer is split the same way the write path splits it, one request per
 /// page with a partial first and last request.
 ///
-/// C stages every chunk through a page sized `malloc` and copies out of it
+/// C copies every chunk through a page-sized `malloc` buffer
 /// (`ftl/page/page-interface.c:200-205`, `:241`). The port hands the caller's
 /// buffer to the read path directly, because
-/// [`crate::ftl::page_read::read_page`] already stages the device read in its
-/// own scratch page and copies the subrange into the request's buffer.
+/// [`crate::ftl::page_read::read_page`] uses a separate page buffer only for a
+/// partial read and copies the subrange into the request's buffer.
 ///
 /// Reports `-ENOMEM` when the per chunk request cannot be allocated
 /// (`ftl/page/page-interface.c:222-227`). Every other failure reports

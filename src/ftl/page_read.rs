@@ -7,9 +7,10 @@
 //! The flow matches C's: resolve the logical page and in-page offset, look the
 //! physical address up in the L2P table, serve an unmapped page with zeros and
 //! reject a read running past the page. A mapped read reads the whole page
-//! through the device layer into the caller's buffer, or into a scratch buffer
-//! for a partial page, then waits on the request's condition variable. The
-//! completion callback copies the subrange out only in the scratch case.
+//! through the device layer into the caller's buffer, or into a separate page
+//! buffer for a partial page, then waits on the request's condition variable.
+//! The completion callback copies the subrange out only when the read used a
+//! separate page buffer.
 //!
 //! Deviations from C are in the [`crate::ftl`] module docs.
 
@@ -25,38 +26,38 @@ use crate::device::{
 use crate::ftl::{PageFtl, PageFtlLock};
 use crate::{pr_err, pr_warn};
 
-/// Release the staging page, when the read owned one, and the internal read
-/// request, both handed to the device but never completed.
+/// Release the separate page buffer, when the read owned one, and the internal
+/// read request, both handed to the device but never completed.
 ///
 /// C nulls both locals before its cleanup label on a negative `d_op->read`
-/// (`ftl/page/page-read.c:121-127`) and leaks them. Keeping the reclaim here
+/// (`ftl/page/page-read.c:121-127`) and leaks them. Keeping the release here
 /// keeps the `(page_ptr, page_size, page_size)` invariant in one place. A
-/// `NULL` request is a no-op in [`crate::device::ffi_device_free_request`], so the request
-/// allocation failure path can use this too.
+/// `NULL` request is a no-op in [`crate::device::ffi_device_free_request`], so
+/// the request allocation failure path can use this too.
 ///
 /// # Safety
 /// `page_ptr` came from a forgotten `Vec<u8>` of `page_size` bytes unless
-/// `staged` is false, when it is the caller's own buffer, `read_rq` is `NULL`
-/// or came from [`crate::device::ffi_device_alloc_request`].
-unsafe fn reclaim_scratch(
+/// `uses_page_buffer` is false, when it is the caller's own buffer, `read_rq`
+/// is `NULL` or came from [`crate::device::ffi_device_alloc_request`].
+unsafe fn release_page_buffer_and_request(
     page_ptr: *mut u8,
     page_size: usize,
     read_rq: *mut device_request,
-    staged: bool,
+    uses_page_buffer: bool,
 ) {
-    if staged {
+    if uses_page_buffer {
         drop(Vec::from_raw_parts(page_ptr, page_size, page_size));
     }
     crate::device::ffi_device_free_request(read_rq);
 }
 
-/// C's `page_ftl_read_end_rq`: copy the subrange out of a finished staged page
-/// read, release the internal request, then signal the caller's request
-/// finished. A whole-page read already filled the caller's buffer, so it copies
-/// nothing.
+/// C's `page_ftl_read_end_rq`: copy the subrange out of a finished read that
+/// used a separate page buffer, release the internal request, then signal the
+/// caller's request finished. A whole-page read already filled the caller's
+/// buffer, so it copies nothing.
 ///
-/// The staging page stays owned by [`read_page`], which inserts it into the
-/// cache or drops it after the wait. The device's completion path runs this
+/// The separate page buffer stays owned by [`read_page`], which inserts it into
+/// the cache or drops it after the wait. The device's completion path runs this
 /// while [`read_page`] still holds its borrows, so it works entirely through
 /// raw pointers and never forms a second reference to the page FTL or the
 /// caller's request.
@@ -64,7 +65,7 @@ unsafe fn reclaim_scratch(
 /// # Safety
 /// `read_rq` is a live request produced by [`read_page`]. Its `data` is either
 /// the caller's buffer, when the request covered the whole page, or a forgotten
-/// `Vec<u8>` of `data_len` bytes that stays valid until [`read_page`] reclaims
+/// `Vec<u8>` of `data_len` bytes that stays valid until [`read_page`] releases
 /// it. `rq_private` holds the live caller request, whose `data` points at its
 /// own `data_len` writable bytes and stays valid until this returns.
 unsafe extern "C" fn read_end_rq(read_rq: *mut device_request) {
@@ -96,12 +97,14 @@ unsafe extern "C" fn read_end_rq(read_rq: *mut device_request) {
 /// Read `request.data_len` bytes at `request.sector`, C's `page_ftl_read`.
 ///
 /// A clean cached copy of the mapped LPN is served from memory. A miss goes to
-/// the device and fills the cache with the whole page. An unmapped logical page
-/// is served by zero filling `request.data`, as C does at
+/// the device and fills the cache with the whole page when `fill_cache` is
+/// true, so a page about to lose its mapping does not take a slot. An unmapped
+/// logical page is served by zero filling `request.data`, as C does at
 /// `ftl/page/page-read.c:80-86`, and is not cached.
 ///
 /// A request covering the whole page lets the device fill `request.data`
-/// directly, so no staging page is allocated and nothing is copied afterwards.
+/// directly, so no separate page buffer is allocated and nothing is copied
+/// afterwards.
 ///
 /// The request is borrowed, not consumed. Its `data` must point at
 /// `data_len` writable bytes that stay valid for the duration of the call.
@@ -113,27 +116,7 @@ unsafe extern "C" fn read_end_rq(read_rq: *mut device_request) {
 ///
 /// # Panics
 /// When the FTL has no backing device or the backend exposes no read operation.
-pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Result<usize> {
-    read_page_impl(pgftl, request, true)
-}
-
-/// Read like [`read_page`] but do not fill the cache on a miss. A clean cached
-/// copy still serves the read. The overwrite preparation and the GC copy use
-/// this so a page that is about to be invalidated does not allocate a slot.
-///
-/// # Errors
-/// Same as [`read_page`].
-///
-/// # Panics
-/// Same as [`read_page`].
-pub(crate) fn read_page_no_fill(
-    pgftl: &mut PageFtl,
-    request: &mut device_request,
-) -> io::Result<usize> {
-    read_page_impl(pgftl, request, false)
-}
-
-fn read_page_impl(
+pub fn read_page(
     pgftl: &mut PageFtl,
     request: &mut device_request,
     fill_cache: bool,
@@ -199,11 +182,13 @@ fn read_page_impl(
 
     request.rq_private = ptr::from_mut(pgftl).cast::<c_void>();
 
-    // A whole-page request needs no staging buffer: the device moves whole
-    // pages only, so the caller's bytes can be its target and the completion
-    // callback has nothing to copy. A partial read still stages a page.
-    let staged = !(offset == 0 && request.data_len == page_size && !request.data.is_null());
-    let page_ptr = if staged {
+    // A whole-page request needs no separate page buffer: the device moves
+    // whole pages only, so the caller's bytes can be its target and the
+    // completion callback has nothing to copy. A partial read uses a separate
+    // page buffer.
+    let uses_page_buffer =
+        !(offset == 0 && request.data_len == page_size && !request.data.is_null());
+    let page_ptr = if uses_page_buffer {
         let mut page = vec![0u8; page_size];
         let page_ptr = page.as_mut_ptr();
         core::mem::forget(page);
@@ -227,9 +212,9 @@ fn read_page_impl(
     let read_rq = unsafe { crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
     if read_rq.is_null() {
         pr_err!("request allocation failed");
-        // SAFETY: `page_ptr` is the staging allocation or caller buffer and
-        // `read_rq` is null, which the reclaim path accepts as a no-op.
-        unsafe { reclaim_scratch(page_ptr, page_size, read_rq, staged) };
+        // SAFETY: `page_ptr` is the separate page buffer or caller buffer and
+        // `read_rq` is null, which the release path accepts as a no-op.
+        unsafe { release_page_buffer_and_request(page_ptr, page_size, read_rq, uses_page_buffer) };
         return Err(io::Error::from_raw_os_error(libc::ENOMEM));
     }
 
@@ -254,8 +239,8 @@ fn read_page_impl(
     if ret < 0 {
         pr_err!("device read failed (ppn: {})", paddr);
         // SAFETY: the backend did not run the completion callback on failure,
-        // so the staging page and request are still owned here.
-        unsafe { reclaim_scratch(page_ptr, page_size, read_rq, staged) };
+        // so the page buffer and request are still owned here.
+        unsafe { release_page_buffer_and_request(page_ptr, page_size, read_rq, uses_page_buffer) };
         return Err(io::Error::from_raw_os_error((-ret) as i32));
     }
 
@@ -263,9 +248,9 @@ fn read_page_impl(
     completion::wait(&RawCompletion(request));
 
     if fill_cache {
-        if staged {
-            // SAFETY: the staging page came from `vec![0u8; page_size]` and
-            // `read_end_rq` left it for this function to reclaim after the
+        if uses_page_buffer {
+            // SAFETY: the separate page buffer came from `vec![0u8; page_size]`
+            // and `read_end_rq` left it for this function to release after the
             // successful wait.
             let page = unsafe { Vec::from_raw_parts(page_ptr, page_size, page_size) };
             pgftl.cache.insert(lpn, paddr_word, &page);
@@ -276,9 +261,9 @@ fn read_page_impl(
                 pgftl.cache.insert(lpn, paddr_word, page);
             }
         }
-    } else if staged {
-        // SAFETY: the staging page is still owned here after the successful
-        // wait, and nothing will cache it.
+    } else if uses_page_buffer {
+        // SAFETY: the separate page buffer is still owned here after the
+        // successful wait, and nothing will cache it.
         drop(unsafe { Vec::from_raw_parts(page_ptr, page_size, page_size) });
     }
 
@@ -308,7 +293,7 @@ pub unsafe extern "C" fn ffi_page_ftl_read(
     // SAFETY: the null checks above keep `pgftl` live and the FFI contract
     // holds its mutex for this call.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-    match read_page(lock.get(), &mut *request) {
+    match read_page(lock.get(), &mut *request, true) {
         Ok(len) => {
             crate::device::ffi_device_free_request(request);
             len as isize
@@ -433,7 +418,7 @@ mod tests {
         request.data_len = buf.len();
         request.data = buf.as_mut_ptr() as *mut c_void;
         request.end_rq = None;
-        read_page(&mut f.pgftl, &mut request)
+        read_page(&mut f.pgftl, &mut request, true)
     }
 
     /// Assert `buf` holds exactly `page[offset..offset + len]` for the page
@@ -585,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn device_read_failure_releases_the_scratch_and_internal_request() {
+    fn device_read_failure_releases_the_page_buffer_and_internal_request() {
         unsafe {
             let mut dev = Box::new(MaybeUninit::<device>::zeroed().assume_init());
             dev.info.package.block.page.size = DEVICE_PAGE_SIZE;
@@ -603,10 +588,10 @@ mod tests {
             request.data = buf.as_mut_ptr() as *mut c_void;
             request.end_rq = None;
 
-            let err = read_page(&mut pgftl, &mut request).unwrap_err();
+            let err = read_page(&mut pgftl, &mut request, true).unwrap_err();
             assert_eq!(err.raw_os_error(), Some(libc::EIO));
 
-            // A whole-page read has no scratch page to reclaim, and the
+            // A whole-page read has no separate page buffer to release, and the
             // caller's buffer must survive the failure.
             let mut whole = vec![0u8; DEVICE_PAGE_SIZE];
             let mut request = Request::new().expect("allocate a request");
@@ -616,13 +601,13 @@ mod tests {
             request.data = whole.as_mut_ptr() as *mut c_void;
             request.end_rq = None;
 
-            let err = read_page(&mut pgftl, &mut request).unwrap_err();
+            let err = read_page(&mut pgftl, &mut request, true).unwrap_err();
             assert_eq!(err.raw_os_error(), Some(libc::EIO));
             assert!(whole.iter().all(|byte| *byte == 0));
 
-            // The scratch page and internal read request are reclaimed at the
-            // single `reclaim_scratch` site before the error returns, so the
-            // allocator and request pool stay usable.
+            // The page buffer and internal read request are released at the
+            // single `release_page_buffer_and_request` site before the error
+            // returns, so the allocator and request pool stay usable.
             let probe = Request::new().expect("allocator still healthy");
             drop(probe);
 
@@ -662,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_read_miss_caches_the_staged_page() {
+    fn partial_read_miss_caches_the_whole_page() {
         let mut f = test_support::Fixture::new(1, 8);
         f.pgftl.cache = PageCache::try_new(4, DEVICE_PAGE_SIZE).expect("allocate the test cache");
         let data: Vec<u8> = (0..DEVICE_PAGE_SIZE)
@@ -717,14 +702,14 @@ mod tests {
         let mut data = vec![0x7au8; DEVICE_PAGE_SIZE];
         test_support::write_at(&mut f, 0, &mut data).unwrap();
 
-        let mut scratch = [0u8; 1];
+        let mut probe = [0u8; 1];
         let mut request = Request::new().expect("allocate a request");
         request.flag = DeviceDirection::Read.into();
         request.sector = 0;
         request.data_len = usize::MAX;
-        request.data = scratch.as_mut_ptr() as *mut core::ffi::c_void;
+        request.data = probe.as_mut_ptr() as *mut core::ffi::c_void;
         request.end_rq = None;
-        let err = read_page(&mut f.pgftl, &mut request).unwrap_err();
+        let err = read_page(&mut f.pgftl, &mut request, true).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
     }
 

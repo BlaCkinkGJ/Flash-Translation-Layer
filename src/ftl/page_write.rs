@@ -137,7 +137,7 @@ fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io:
     read_rq.data = buffer.as_mut_ptr() as *mut c_void;
     read_rq.end_rq = None;
 
-    if page_read::read_page_no_fill(pgftl, &mut read_rq).is_err() {
+    if page_read::read_page(pgftl, &mut read_rq, false).is_err() {
         pr_err!("previous buffer read failed");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(f.gc_list_len(), 0);
 
         // The whole page reached the device: the payload at offset 0 and zeros
-        // after it, which is the zeroed scratch buffer of a fresh LPN.
+        // after it, which is the zeroed worker page buffer of a fresh LPN.
         let mut page = vec![0xffu8; DEVICE_PAGE_SIZE];
         assert_eq!(
             test_support::read_at(&mut f, 0, &mut page).unwrap(),

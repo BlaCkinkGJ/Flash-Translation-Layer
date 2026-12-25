@@ -13,10 +13,10 @@
 ))]
 compile_error!("enable at most one of zone, bluedbm and raspberry");
 
-// Global FTL tuning values.
+// The page FTL's read-through cache capacity.
 /// Maximum number of page buffers kept by the clean page cache.
 /// Zero disables the cache.
-pub const FTL_CACHE_PAGES: usize = 1000;
+pub const PAGE_FTL_CACHE_PAGES: usize = 1000;
 
 // The page FTL's GC tuning values.
 /// Maximum fraction of the segments one GC pass collects.

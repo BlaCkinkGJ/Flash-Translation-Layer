@@ -14,7 +14,8 @@
 //! [`page_core`]. [`page_interface`] bridges the flash operations over them.
 //!
 //! The read path also keeps a clean read-through cache in `page_cache`,
-//! bounded by `FTL_CACHE_PAGES` from `tuning.global.cache_pages` in `ftl.yaml`.
+//! bounded by `PAGE_FTL_CACHE_PAGES` from `tuning.page_ftl.cache_pages` in
+//! `ftl.yaml`.
 //! C's removed cache held dirty requests. This one only mirrors programmed
 //! pages and invalidates on a mapping change.
 //!
@@ -74,18 +75,18 @@
 //!   reused request cannot return early on the previous completion's flag. C
 //!   frees the request on its zero-fill and success paths and never sets the
 //!   flag on error, so it can never observe a stale one.
-//! - A negative `d_op->read` made C leak the scratch page buffer and internal
-//!   read request, because it nulls both locals before the cleanup label
-//!   (`page-read.c:121-127`). The port reclaims both.
-//! - The read path's scratch buffer is a `vec!`, which aborts on out of memory
-//!   like the rest of the port, so C's `-ENOMEM` from the page `malloc`
+//! - A negative `d_op->read` made C leak the page buffer and internal read
+//!   request, because it nulls both locals before the cleanup label
+//!   (`page-read.c:121-127`). The port releases both.
+//! - The read path's separate page buffer is a `vec!`, which aborts on out of
+//!   memory like the rest of the port, so C's `-ENOMEM` from the page `malloc`
 //!   (`page-read.c:98-102`) has no equivalent. The internal request allocation
 //!   keeps `-ENOMEM`.
 //! - `ffi_page_ftl_read` returns `-EINVAL` for a `NULL` FTL or request, where
 //!   C dereferences them (`page-read.c:71-74`).
 //! - The write path's device write uses an internal request, not the caller's.
 //!   C hands the caller's request to `d_op->write`, and `page_ftl_write_end_rq`
-//!   frees it and the scratch page (`page-write.c:59-63`, `:213-218`, `:220`).
+//!   frees it and the page buffer (`page-write.c:59-63`, `:213-218`, `:220`).
 //!   `write_page` borrows the caller's request, `write_end_rq` returns the
 //!   buffer to the worker and frees the internal request, and
 //!   `ffi_page_ftl_write` frees the caller's on success.
@@ -130,7 +131,7 @@
 //!   write (`page-gc.c:148-152`, `:198-202`) and the buffer on a failed write
 //!   (`page-write.c:220-224`), and hands the request to `page_ftl_read` /
 //!   `page_ftl_write`, which free it themselves.
-//! - The GC copy's scratch page is a `vec!`, which aborts on out of memory, so
+//! - The GC copy's page buffer is a `vec!`, which aborts on out of memory, so
 //!   C's `-ENOMEM` from the page `malloc` (`page-gc.c:127-132`) has no
 //!   equivalent. The request allocations keep `-ENOMEM` (`:135-140`, `:186-190`,
 //!   `:88-92`).
@@ -245,11 +246,11 @@
 //! - `ffi_page_ftl_module_exit` clears `f_private` after freeing, so a second
 //!   exit is a logged no-op where C frees the same pointer twice
 //!   (`page-interface.c:406-407`).
-//! - The page sized staging buffer is gone. C allocates it in
+//! - The page-sized interface buffer is gone. C allocates it in
 //!   `page_ftl_read_interface` (`page-interface.c:200-205`) and copies each chunk
 //!   out of it (`:241`). `read_page` hands a whole-page request to the device
-//!   directly and stages only a partial one in its own scratch page, so C's
-//!   `-ENOMEM` from that `malloc` has no equivalent. The per chunk request keeps
+//!   directly and uses a separate page buffer only for a partial read, so C's
+//!   `-ENOMEM` from that `malloc` has no equivalent. The per-chunk request keeps
 //!   `-ENOMEM` (`page-interface.c:222-227`), and the read interface reports
 //!   `-EINVAL` for every other failure as C does (`:236-239`).
 //! - A whole-page overwrite does not read the page it replaces. C always runs
@@ -302,7 +303,7 @@ pub(crate) mod test_support;
 /// GC tuning values generated from `ftl.yaml` by `tools/gen_config.py`
 /// (`make config` regenerates, `make check-config` verifies them).
 pub use crate::ftl_config::{
-    FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
 };
 
 /// C's `enum { PAGE_FTL_IOCTL_TRIM = 0 }`.
@@ -400,7 +401,7 @@ pub struct PageFtl {
     /// Bitmap of segments already queued in `gc_list`.
     pub gc_seg_bits: Vec<u64>,
     /// Clean read-through cache of mapped pages. `page_core::open` sizes it
-    /// from `FTL_CACHE_PAGES`; every access holds [`PageFtlLock`].
+    /// from `PAGE_FTL_CACHE_PAGES`; every access holds [`PageFtlLock`].
     pub(crate) cache: page_cache::PageCache,
     /// The checkpoint file `close` writes to, or `None` when `open` had no
     /// name. A boxed slice, not a `String`, keeps the field two words smaller.

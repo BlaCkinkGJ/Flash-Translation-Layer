@@ -378,7 +378,7 @@ pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usi
     request.sector = sector;
     request.data_len = buf.len();
     request.data = buf.as_mut_ptr() as *mut core::ffi::c_void;
-    page_read::read_page(&mut f.pgftl, &mut request)
+    page_read::read_page(&mut f.pgftl, &mut request, true)
 }
 
 /// Read physical page `ppn` straight from the device.

@@ -49,7 +49,7 @@ flowchart TB
 | --- | --- |
 | `src/` | Rust crate: device layer, four backends, page FTL |
 | `include/` | C ABI headers |
-| `ftl.yaml` | Global cache and page FTL GC tuning, per-backend geometry |
+| `ftl.yaml` | Page FTL cache and GC tuning, per-backend geometry |
 | `tools/` | generator from `ftl.yaml` and its tests |
 | `tests/`, `example/` | cargo integration test and `rw_example` |
 | `benchmark.rs`, `integration-test.rs` | cargo bins at the crate root |
@@ -86,8 +86,9 @@ says what each switch enables:
 | `USE_LEGACY_RANDOM=1` | uses the legacy random generator |
 | `USE_DEBUG=1` | builds the debug cargo profile |
 
-`ftl.yaml` is the source of truth for global cache tuning, page FTL GC tuning
-and backend geometry.
+`ftl.yaml` is the source of truth for page FTL cache and GC tuning and backend
+geometry. `tuning.page_ftl.cache_pages` sets the clean read-cache capacity, and
+zero disables the cache.
 `make config` regenerates `src/ftl_config.rs` and `include/ftl-config.h`, and
 `make check-config` fails on drift between the YAML and the committed files.
 Do not edit the generated files by hand.
