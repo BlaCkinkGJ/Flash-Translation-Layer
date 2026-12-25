@@ -1,55 +1,36 @@
-//! End to end integration test over the ramdisk backend. It is the Rust port of
+//! End to end integration test over the ramdisk, the Rust port of
 //! `integration-test.c`.
 //!
-//! The C test brings the ramdisk and the page FTL up through
+//! The C test brings the ramdisk and page FTL up through
 //! `ffi_module_init(PAGE_FTL_MODULE, &flash, RAMDISK_MODULE)`
-//! (`integration-test.c:190`), then opens the device (`:192`). It runs two
-//! writers, two readers, one overwriter and one forced erase thread over the
-//! same handle, then closes and tears the module down (`:237-238`). This test
-//! drives the same C ABI in the same order. It uses [`module::ffi_module_init`] and the
-//! `open` / `close` / `ioctl` hooks through `flash->f_op` exactly as C reaches
-//! them (`integration-test.c:162`, `:192`, `:237`). For the data path it uses
-//! [`page_interface::ffi_flash_write`] / [`page_interface::ffi_flash_read`], the Rust dispatch pair over the
-//! same two hooks.
+//! (`integration-test.c:190`), opens the device (`:192`), and runs two writers,
+//! two readers, one overwriter and one forced erase thread over one handle
+//! before closing and tearing down (`:237-238`). This test drives the same C
+//! ABI in the same order, using [`module::ffi_module_init`], the `open` /
+//! `close` / `ioctl` hooks through `flash->f_op`, and
+//! [`page_interface::ffi_flash_write`] / [`page_interface::ffi_flash_read`] for
+//! the data path.
 //!
-//! The scenario and its verification are C's:
+//! Each writer stamps its offset into the first word of every block
+//! (`integration-test.c:94`, `:132`), and each reader records the blocks it
+//! sees in `IS_CHECK` (`:71`). After all six threads join (`:230-235`) every
+//! entry must be set (`:241-248`). A reader spins on the same offset on a
+//! device error, a zero first word past offset 0 (an unmapped page reads as
+//! zero fill), or the `-1` fill of an erased page (`:60-65`), which is how it
+//! waits for a writer. The erase thread
+//! waits for the overwriter (`:157-158`) and forces `NR_ERASE` collections
+//! through `PAGE_FTL_IOCTL_TRIM` (`:160-163`).
 //!
-//! - One block is `BLOCK_SIZE` bytes, and the run covers `WRITE_SIZE` of them,
-//!   the same 4 KiB and 128 MiB the C test uses. The readers' jitter alone is
-//!   32768 waits of 1 to 1.5 ms, so a run takes a couple of minutes.
-//! - Each writer stamps its offset into the first word of every block
-//!   (`integration-test.c:94`, `:132`), so a reader can tell which block it
-//!   read by the value it finds. Every block a reader ever sees is recorded
-//!   in `IS_CHECK` (`:71`). After all six threads join (`:230-235`) every
-//!   entry must be set, or the read of that offset failed (`:241-248`).
-//! - A reader spins on the same offset when the device reports an error, a zero
-//!   first word past offset 0 or the `-1` fill of an erased page (`:60-65`), so
-//!   it never skips a block. The device side of an unmapped logical page is a
-//!   zero fill, which is the case the writers unblock.
-//! - The erase thread waits for the overwriter to start (`:157-158`) and then
-//!   forces `NR_ERASE` collections through `PAGE_FTL_IOCTL_TRIM` (`:160-163`).
-//!
-//! Deliberate deviations from `integration-test.c`:
-//!
-//! - The wait jitter is deterministic. C seeds `srand()` from `time(NULL)`
-//!   inside every loop (`integration-test.c:55`, `:91`, `:129`) and then draws
-//!   `rand() % 500` for a 100, 1000 or 500 microsecond base (`:74`, `:107`,
-//!   `:145`). The port gives each worker its own fixed xorshift stream seeded
-//!   from a constant and draws the same ranges. The sequence of interleavings
-//!   it puts the FTL under is therefore the same on every run. The workers
-//!   still drift apart the way C's wall-clock seeds made them. Nothing outside
-//!   those sleeps is random, and none of the verification depends on them.
-//! - The reader bounds the block index it records against `NR_BLOCKS`. The
-//!   writers and readers report a mismatch instead of aborting on C's `assert`.
-//!   C indexes `is_check` with whatever the device returned
-//!   (`integration-test.c:71`), which is out of bounds for a stray value.
-//! - The `IS_CHECK` sweep fails the test on a missing block. C prints every
-//!   unread offset and returns 0 either way (`integration-test.c:240-252`), so
-//!   the C integration test cannot fail its build on lost data.
-//! - The ioctl's return value is ignored, as in C (`integration-test.c:162`).
-//!   A collection that lost data would fail the `IS_CHECK` sweep instead.
-//!   `gc_from_list` reports one fewer segment than it erased, so its count is
-//!   not a value to assert on.
+//! Deviations from `integration-test.c`:
+//! - The wait jitter is deterministic. C seeds `srand()` from `time(NULL)` per
+//!   loop and draws `rand() % 500`. The port gives each worker a fixed xorshift
+//!   stream and draws the same ranges, so the interleavings repeat run to run.
+//! - The reader bounds its recorded block index against `NR_BLOCKS`, where C
+//!   indexes `is_check` with whatever the device returned (`:71`).
+//! - The `IS_CHECK` sweep fails the test on a missing block. C prints each
+//!   unread offset and returns 0 (`:240-252`), so it cannot fail its build.
+//! - The ioctl return is ignored, as in C (`:162`). `gc_from_list` reports one
+//!   fewer segment than it erased, so its count is not asserted.
 
 use core::ffi::{c_char, c_int, c_uint};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,10 +48,8 @@ use libc::{off_t, ssize_t};
 /// (`integration-test.c:37`).
 const BLOCK_SIZE: usize = 4 * 1024;
 
-/// C's `WRITE_SIZE`, the range the writers and readers sweep
-/// (`integration-test.c:33`). It stays at 128 MiB, an eighth of the ramdisk's
-/// 1 GiB store, so the run needs the garbage collector the same way the C test
-/// does.
+/// C's `WRITE_SIZE` (`integration-test.c:33`). 128 MiB, an eighth of the
+/// ramdisk's 1 GiB store, so the run needs the GC like C's.
 const WRITE_SIZE: usize = 128 * 1024 * 1024;
 
 /// One entry per block, C's `is_check` (`integration-test.c:42`).
@@ -79,11 +58,9 @@ const NR_BLOCKS: usize = WRITE_SIZE / BLOCK_SIZE;
 /// C's `NR_ERASE` (`integration-test.c:35`).
 const NR_ERASE: usize = 10;
 
-/// How long a reader may wait for one offset before the test fails. C spins
-/// forever here, because a program that never finishes is its worst case, but a
-/// lost block has to fail this suite rather than hang the CI job. The whole run
-/// takes about two and a half minutes, and a healthy offset advances in
-/// milliseconds, so this only fires on a real loss.
+/// How long a reader may wait for one offset. C spins forever. A lost block
+/// must fail this suite rather than hang CI. A healthy offset advances in
+/// milliseconds, so this only fires on real loss.
 const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// C's `DEVICE_PATH` (`integration-test.c:29`). The ramdisk ignores the name,
@@ -93,9 +70,9 @@ const DEVICE_PATH: &[u8] = b"/dev/nvme0n2\0";
 /// The open flags of `integration-test.c:192`.
 const OPEN_FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
 
-/// One stream per worker, so the two readers and the two writers do not run in
-/// lockstep with each other. C's wall-clock seeds did the de-correlating
-/// (`integration-test.c:55`, `:91`, `:129`).
+/// One stream per worker, so the readers and writers do not run in lockstep.
+/// C's wall-clock seeds did the de-correlating (`integration-test.c:55`,
+/// `:91`, `:129`).
 const SEED_WRITE_0: u64 = 0x5f37_5678_9abc_def1;
 const SEED_WRITE_1: u64 = 0x5f37_5678_9abc_def2;
 const SEED_READ_0: u64 = 0x5f37_5678_9abc_def3;
@@ -110,24 +87,19 @@ static IS_CHECK: [AtomicBool; NR_BLOCKS] = [const { AtomicBool::new(false) }; NR
 /// thread (`integration-test.c:113`, `:124`, `:157`).
 static IS_OVERWRITE: AtomicBool = AtomicBool::new(false);
 
-/// The flash handle every worker shares, the Rust form of the `void *data` C
-/// passes to `pthread_create`.
-///
+/// The flash handle every worker shares (C's `void *data` to `pthread_create`).
 /// The page FTL hooks take `pgftl->mutex` for the whole transfer, so one handle
-/// is callable from every thread, which is the contract C relies on when six
-/// threads share one `struct flash_device *`.
+/// is callable from every thread.
 #[derive(Clone, Copy)]
 struct SharedFlash(*mut flash_device);
 
-// Safety: every worker reaches the handle through the page FTL's five hooks,
-// and each of those holds `pgftl->mutex` across the whole operation. No worker
-// reads or writes the handle itself, and each spawn closure captures its own
-// copy, so only `Send` is needed.
+// Safety: every worker reaches the handle through the page FTL's hooks, which
+// hold `pgftl->mutex` across the whole operation. No worker touches the handle
+// itself, and each closure captures its own copy, so only `Send` is needed.
 unsafe impl Send for SharedFlash {}
 
-/// A fixed stream standing in for C's `srand(time(NULL) * offset)` + `rand()`
-/// (`integration-test.c:55`, `:91`, `:129`). xorshift64 draws are cheap and
-/// repeat run to run.
+/// A fixed stream standing in for C's `srand(time(NULL) * offset)` + `rand()`.
+/// xorshift64 draws are cheap and repeat run to run.
 struct Rng(u64);
 
 impl Rng {
@@ -159,10 +131,9 @@ fn read_thread(flash: SharedFlash, seed: u64) {
     let mut rng = Rng::new(seed);
     let mut buffer = vec![0u8; BLOCK_SIZE];
     let mut offset = 0usize;
-    // C spins on the current offset forever waiting for a writer. That is fine
-    // for a program whose only failure mode is not finishing. This test is the
-    // CI gate, so a lost block has to fail instead of hanging. The deadline is
-    // per offset and resets whenever the read advances.
+    // C spins forever waiting for a writer. This test is the CI gate, so a lost
+    // block must fail instead of hanging. The deadline is per offset and resets
+    // on advance.
     let mut attempt_started = std::time::Instant::now();
 
     while offset < WRITE_SIZE {
@@ -180,8 +151,8 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         };
         let first = i64::from_ne_bytes(buffer[..8].try_into().expect("8 bytes"));
 
-        // C retries the same offset on a device error, and on a zero first word
-        // past offset 0. That retry is how a reader waits for a writer
+        // C retries the same offset on a device error or a zero first word past
+        // offset 0, which is how a reader waits for a writer
         // (`integration-test.c:60-62`).
         if ret < 0 || (offset > 0 && first == 0) {
             assert!(

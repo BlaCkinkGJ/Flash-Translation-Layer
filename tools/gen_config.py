@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Generate both config files from `ftl.yaml`."""
 
-# Only the project's own YAML subset is read: two-space indentation,
-# `key: value`, `#` comments, integers and plain decimals. Anything else is an
-# error with a file and line, so a typo cannot silently change a compiled
-# constant. Standard library only.
+# Only the project's YAML subset is read: two-space indentation, `key: value`,
+# `#` comments, integers and plain decimals. Anything else is an error with a
+# file and line, so a typo cannot silently change a constant. Standard library
+# only.
 #
-# `--check` writes nothing. It compares the files on disk with what would be
-# generated and exits non-zero with a diff when either differs.
+# `--check` compares the files on disk with what would be generated and exits
+# non-zero with a diff when either differs.
 
 import difflib
 import re

@@ -13,10 +13,9 @@
 #include "device.h"
 
 /*
- * The BlueDBM backend is Rust: `src/device/bluedbm.rs` owns it and
- * `device/bluedbm/bluedbm.c` is gone. The two `ffi_` entry points below are
- * what `src/device/mod.rs` installs, and the backend reaches libmemio through
- * the hand-written binding in that module.
+ * The BlueDBM backend is Rust (`src/device/bluedbm.rs`). `bluedbm.c` is gone.
+ * The two `ffi_` entry points below are what `src/device/mod.rs` installs, and
+ * the backend reaches libmemio through that module's hand-written binding.
  */
 #ifdef __cplusplus
 extern "C" {

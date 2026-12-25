@@ -1,28 +1,19 @@
-//! Read/write example over the ramdisk backend. It is the Rust port of
-//! `example/rw_example.c`.
+//! Read/write example over the ramdisk, the Rust port of `example/rw_example.c`.
 //!
-//! The program is the reference a reader copies when writing their own. It
-//! brings the page FTL up over the ramdisk with [`module::ffi_module_init`], then opens
-//! the device. It writes and reads an `int` across `8192 * 10` offsets, and
-//! collects garbage when the C predicate fires. Finally it closes the device
-//! and tears the module down with [`module::ffi_module_exit`].
+//! Brings the page FTL up over the ramdisk with [`module::ffi_module_init`],
+//! opens the device, writes and reads an `int` across `8192 * 10` offsets,
+//! collects garbage when the C predicate fires, then closes and tears down with
+//! [`module::ffi_module_exit`]. The behaviour is C's, call for call. The hooks
+//! reached through `flash->f_op` are the crate's own [`flash_device`].
 //!
-//! The behaviour is C's, kept call for call. The `ffi_` entry points it keeps
-//! calling are the C ABI. The open / write / read / ioctl / close hooks it
-//! reaches through `flash->f_op` are the crate's own [`flash_device`]. The
-//! program re-declares neither `struct flash_device` nor `f_op`, because
-//! `crate::flash` owns both, so the layout stays a single contract.
-//!
-//! Deliberate deviations from the C original:
-//!
-//! - C's `sector = rand() % (1 << 31)` overflows the 32-bit `int` divisor to
-//!   `INT_MIN`, and `rand()` never reaches `2^31`. The modulo therefore returns
-//!   the draw unchanged. The Rust form states the divisor as `1i64 << 31` and
-//!   gets the same value without the overflow.
-//! - C prints through its own `pr_info` and the port prints through the crate's
-//!   JSON log facade. The line format differs while the values do not.
-//! - The ioctl predicate is C's `i % 8192 * 5 == 0`. `%` and `*` bind left to
-//!   right, so it reads as `(i % 8192) * 5`. The port writes it the same way.
+//! Deviations from C:
+//! - C's `sector = rand() % (1 << 31)` overflows the 32-bit divisor to
+//!   `INT_MIN`, and `rand()` never reaches `2^31`, so the modulo returns the
+//!   draw unchanged. The port uses `1i64 << 31` and gets the same value.
+//! - C prints through `pr_info`, the port through the crate's JSON log facade.
+//!   The values match, the line format differs.
+//! - The ioctl predicate is C's `i % 8192 * 5 == 0`, which binds left to right
+//!   as `(i % 8192) * 5`. The port writes it the same way.
 
 use core::ffi::{c_char, c_int, c_uint};
 use core::mem::size_of;
@@ -89,8 +80,7 @@ fn main() {
         let value = read_int(&buffer);
         pr_info!("read value: {}", value);
 
-        // C's `i % 8192 * 5 == 0`, which `%` and `*` bind left to right as
-        // `(i % 8192) * 5`.
+        // C's `i % 8192 * 5 == 0`, binding left to right as `(i % 8192) * 5`.
         if (i % 8192) * 5 == 0 {
             // Safety: same handle, and the ioctl the page FTL installed takes
             // the FTL lock itself.
@@ -116,11 +106,9 @@ fn read_int(buffer: &[u8]) -> c_int {
     c_int::from_ne_bytes(bytes)
 }
 
-/// C's `sector = rand() % (1 << 31)`.
-///
-/// The divisor is `2^31` as an `i64`, the value the C expression reaches
-/// through an overflowing `1 << 31`. `rand()` stays strictly below it, so the
-/// modulo returns the draw and the sector matches C's.
+/// C's `sector = rand() % (1 << 31)`. `1 << 31` overflows C's `int`, so the
+/// divisor is `2^31` as an `i64`. `rand()` stays below it, so the modulo
+/// returns the draw.
 fn rand_sector() -> off_t {
     // Safety: `rand` takes no arguments and needs no preconditions.
     let draw = unsafe { libc::rand() } as i64;

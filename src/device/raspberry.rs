@@ -2,89 +2,64 @@
 //!
 //! [`Raspberry`] is the Pi's NAND backend. It talks to the controller through
 //! libnand (`nand_init`, `nand_write`, `nand_read`, `nand_erase`, `nand_free`
-//! and `nand_get_read_error_msg`) and keeps C's buffer ownership. The caller
-//! owns the payload and its lifetime. The backend passes `request->data` to
-//! libnand and never allocates, copies or frees it. The one allocation the
-//! backend owns is `dev->badseg_bitmap`, released by `close` like C's.
+//! and `nand_get_read_error_msg`). The caller owns `request->data`: the backend
+//! passes it to libnand and never allocates, copies or frees it. Its one
+//! allocation is `dev->badseg_bitmap`, released by `close` like C's.
 //!
-//! Geometry is the raspberry section of `ftl.yaml`, generated into
-//! `src/ftl_config.rs` and `include/ftl-config.h`: bus 1 bit, chip 1 bit, page
-//! 4 bits, block 24 bits, 2048 byte pages, and C's `package->nr_blocks = 1024`.
-//! That is 1024 segments of 4 blocks of 16 pages, 128 MiB in total.
+//! Geometry is the raspberry section of `ftl.yaml` (generated into
+//! `src/ftl_config.rs` and `include/ftl-config.h`): bus 1 bit, chip 1 bit, page
+//! 4 bits, block 24 bits, 2048 byte pages, C's `package->nr_blocks = 1024`.
+//! That is 1024 segments of 4 blocks of 16 pages, 128 MiB.
 //!
-//! C's `struct raspberry` is not mirrored field for field. `size` is written
-//! twice and read only by the `pr_info` in `raspberry_open`, and `o_flags` is
-//! written and never read. No other file touches either, so the size is logged
-//! from the local that computes it and both fields are dropped. The
-//! `pthread_spinlock_t lock` becomes a [`Mutex`]`<()>`. C never calls
-//! `pthread_spin_init` on it, so C locks an uninitialized object, and Rust has
-//! no uninitialized-mutex form. C's `__raspberry_dops` static vtable is gone
-//! the way the ramdisk one is. [`DeviceOperations`] is the vtable, and
-//! `ffi_raspberry_device_init` installs it through [`crate::device`].
+//! `struct raspberry` is not mirrored field for field. `size` is written twice
+//! and read only by a `pr_info`. `o_flags` is written and never read, so both
+//! are dropped. The `pthread_spinlock_t lock` becomes a [`Mutex`]`<()>`: C
+//! never calls `pthread_spin_init`, so C locks an uninitialized object, and
+//! Rust has no uninitialized-mutex form. [`DeviceOperations`] is the vtable.
 //!
-//! libnand and wiringPi are bound by hand. The `extern "C"` block below is the
-//! C prototype list `raspberry.c` calls, and `nand.h` is not in this tree. The
+//! libnand and wiringPi are bound by hand (`nand.h` is not in this tree). The
 //! two [`link`] attributes are the Makefile's `-lnand -lwiringPi`. No wiringPi
-//! function is called here. The source needs the library only for libnand's
-//! own references, exactly as the C build does. The symbols live behind
-//! [`NandApi`], a struct of function pointers with the same signatures, so the
-//! unit tests can substitute the library. That covers the geometry, the
-//! request checks and the buffer and bitmap bookkeeping without the hardware.
-//! A machine without the libraries fails `cargo test --features raspberry` at
-//! link time (`ld: library 'nand' not found`), the same failure the C
-//! `USE_RASPBERRY_DEVICE=1` build has. `cargo check` and clippy still pass,
-//! because neither links. Install libnand and wiringPi (the same two the
-//! Makefile lists) and the feature build and its tests link on a machine that
-//! has them.
+//! function is called here. The source needs it only for libnand's own
+//! references. The symbols live behind [`NandApi`] so unit tests can substitute
+//! the library. A machine without the libraries fails
+//! `cargo test --features raspberry` at link time (`ld: library 'nand' not
+//! found`), as C's `USE_RASPBERRY_DEVICE=1` build does. `cargo check` and
+//! clippy still pass.
 //!
-//! Other deliberate deviations from the C original:
+//! Deviations from C, each idiomatic rather than literal:
 //!
-//! - The six libnand calls go through [`NandApi`], a struct of function
-//!   pointers filled from the `extern "C"` block. C names the symbols
-//!   directly. That is a deliberate divergence from the literal port. Without
-//!   the seam no test can run at all, because libnand is absent from every
-//!   machine here. The signatures and the call order are still C's. wiringPi
-//!   is linked but never called, and the source needs it only for libnand's
-//!   own references.
-//! - The geometry constants live in this module instead of arriving as `-D`
-//!   for the whole build. The FTL and the other backends keep the default
-//!   ramdisk geometry, so the raspberry bit counts are expressed where C uses
-//!   them: `open` and C's `raspberry` address view.
-//! - C's four `addr.raspberry_converter` field copies are a masked copy of
-//!   `request->paddr`. Both union views use this build's bit counts, and
-//!   `addr.lpn = 0` precedes the copies, so the port masks the packed word
-//!   once instead of copying four fields.
-//! - `open` releases a previous bitmap instead of leaking it the way C does
-//!   when it is called twice, which is a deliberate deviation from the literal
-//!   port rather than C behaviour.
+//! - The six libnand calls go through [`NandApi`], where C names the symbols
+//!   directly, so tests can run without the library. Signatures and call order
+//!   are C's.
+//! - Geometry constants live here instead of arriving as `-D` for the whole
+//!   build. The FTL and other backends keep the default ramdisk geometry, so
+//!   the raspberry bit counts are expressed where C uses them.
+//! - C's four `addr.raspberry_converter` copies are one masked copy of
+//!   `request->paddr`: both union views use this build's bit counts, and
+//!   `addr.lpn = 0` precedes the copies.
+//! - `open` releases a previous bitmap instead of leaking it, as C does on a
+//!   second `open`.
 //! - The bitmap is `nr_segments.div_ceil(64)` words. C's
-//!   `BITS_TO_UINT64_ALIGN` over-allocates by one `u64`, which no accessor
-//!   reaches.
-//! - `open` cannot fail with `-ENOMEM` on the backend structure, `Box` aborts
-//!   on OOM as in the rest of the port. The bitmap `calloc` keeps its
-//!   `-ENOMEM` path.
-//! - `nand_free` runs from [`Drop`] for [`Raspberry`], so a second
-//!   `ffi_raspberry_device_exit` neither closes nor frees twice, where C calls
-//!   `nand_free()` on every exit.
-//! - A block number past the end of the bitmap panics on the slice bounds
-//!   check, where C's `set_bit` writes past the allocation. `erase` also skips
-//!   the bitmap when `open` has not run, where C dereferences `NULL`.
-//! - `read` drops C's `pr_debug` line that reinterprets `request->rq_private`
-//!   as a `struct device_request` to print a mutex address.
-//! - The operation level mirrors `ffi_raspberry_{open,write,read,erase}` are
-//!   not exported, the `shim_*` wrappers in [`crate::device`] are the vtable
-//!   entries, so an installed mirror would recurse through `d_op`. Callers
-//!   reach the operations through `dev->d_op`, which is what the C entry
-//!   points do.
+//!   `BITS_TO_UINT64_ALIGN` over-allocates by one `u64` nothing reaches.
+//! - `open` cannot fail with `-ENOMEM` on the backend structure (`Box` aborts
+//!   on OOM). The bitmap `calloc` keeps its `-ENOMEM` path.
+//! - `nand_free` runs from [`Drop`], so a second exit neither closes nor frees
+//!   twice, where C calls `nand_free()` every exit.
+//! - A block past the bitmap panics on the slice bounds check, where C's
+//!   `set_bit` writes past the allocation. `erase` skips a `NULL` bitmap where
+//!   C dereferences it.
+//! - `read` drops C's `pr_debug` that reinterprets `request->rq_private` to
+//!   print a mutex address.
+//! - The operation-level `ffi_raspberry_{open,write,read,erase}` are not
+//!   exported. The `shim_*` wrappers in [`crate::device`] are the vtable
+//!   entries, so an installed mirror would recurse through `d_op`.
 //! - `ffi_raspberry_close`, `ffi_raspberry_device_init` and
 //!   `ffi_raspberry_device_exit` accept `NULL` (`-EINVAL` / no-op) where C
-//!   dereferences it, as the ramdisk entry points do.
+//!   dereferences it.
 //!
-//! Every branch in this module except one is reached by the tests below. The
-//! exception is the `calloc` failure in `open`, which reports `-ENOMEM`.
-//! Forcing an allocation failure needs `LD_PRELOAD` or a failing `calloc` in
-//! the test build. That is the check a later run needs before the line can be
-//! called covered.
+//! Every branch except the `calloc` failure in `open` (which returns `-ENOMEM`)
+//! is reached by the tests. Forcing that failure needs `LD_PRELOAD` or a
+//! failing `calloc` in the test build.
 
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use core::mem::size_of;
@@ -94,9 +69,8 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use crate::bits;
-// The geometry is the shared, generated `ftl.yaml` raspberry section, not a
-// private copy, so this backend and the rest of the crate pack the same
-// address.
+// The shared, generated `ftl.yaml` raspberry section, not a private copy, so
+// the whole crate packs the same address.
 use crate::device::{
     device, device_request, DeviceDirection, DeviceOperations,
     DEVICE_NR_BLOCKS_BITS as NR_BLOCKS_BITS, DEVICE_NR_BUS_BITS as NR_BUS_BITS,
@@ -106,25 +80,23 @@ use crate::device::{
 use crate::{pr_err, pr_info, pr_warn};
 
 /// C's `package->nr_blocks = 1024` in `raspberry_open`, the one geometry field
-/// the backend sets outright instead of deriving it from a bit count.
+/// set outright instead of derived from a bit count.
 const NR_BLOCKS: usize = 1024;
 
-/// Width of C's `addr.raspberry.page`, the bus, chip and page bits running
-/// together in the low bits of the packed address.
+/// Width of C's `addr.raspberry.page`, the bus, chip and page bits in the low
+/// bits of the packed address.
 const VIEW_BITS: u32 = NR_BUS_BITS + NR_CHIPS_BITS + NR_PAGES_BITS;
 
 /// Mask of C's `addr.raspberry.page`.
 const PAGE_MASK: u32 = (1 << VIEW_BITS) - 1;
 
 /// Mask of C's `format` view, the bus, chip, page and block bits together.
-/// `addr.lpn = 0` followed by the four `raspberry_converter` copies keeps only
-/// these bits, so the two above them are cleared before the `raspberry` view
-/// reads the word.
+/// `addr.lpn = 0` plus the four `raspberry_converter` copies keeps only these
+/// bits, so the two above them are cleared before the `raspberry` view reads.
 const FORMAT_MASK: u32 = (1 << (VIEW_BITS + NR_BLOCKS_BITS)) - 1;
 
-// The library C links with `-lnand` in the `USE_RASPBERRY_DEVICE=1` build.
-// The signatures are written out because `nand.h` lives in the external
-// libnand project.
+// The `-lnand` library of the `USE_RASPBERRY_DEVICE=1` build. Signatures are
+// written out because `nand.h` lives in the external libnand project.
 #[link(name = "nand")]
 extern "C" {
     fn nand_init() -> c_int;
@@ -135,21 +107,21 @@ extern "C" {
     fn nand_get_read_error_msg(error: c_int) -> *const c_char;
 }
 
-// libnand's own dependency, which the Makefile adds with `-lwiringPi` for the
-// same reason. The port calls no wiringPi function, so the block is empty.
+// libnand's own dependency (`-lwiringPi` in the Makefile). No wiringPi
+// function is called, so the block is empty.
 #[link(name = "wiringPi")]
 extern "C" {}
 
-/// C's `addr.raspberry.page`, the page number libnand is called with, read
-/// from an address already put through [`FORMAT_MASK`].
+/// C's `addr.raspberry.page`, the page number libnand gets, from an address
+/// already masked with [`FORMAT_MASK`].
 fn raspberry_page(lpn: u32) -> u32 {
     lpn & PAGE_MASK
 }
 
-/// C's `addr.raspberry.block`, the block number libnand is called with, read
-/// from an address already put through [`FORMAT_MASK`]. C's `format.block`
-/// field is 24 bits in this build, and the erase path then truncates it to 16,
-/// which [`DeviceOperations::erase`] reproduces.
+/// C's `addr.raspberry.block`, the block number libnand gets, from an address
+/// already masked with [`FORMAT_MASK`]. C's `format.block` is 24 bits here and
+/// the erase path truncates it to 16, which [`DeviceOperations::erase`]
+/// reproduces.
 fn raspberry_block(lpn: u32) -> u32 {
     lpn >> VIEW_BITS
 }
@@ -169,7 +141,7 @@ type NandWrite = unsafe extern "C" fn(*mut c_char, c_uint, c_uint) -> c_int;
 type NandRead = unsafe extern "C" fn(*mut c_char, c_uint, c_uint) -> c_int;
 
 /// Signature of libnand's `int nand_erase(unsigned int block)`. C passes a
-/// `uint16_t`, which this ABI passes the same way.
+/// `uint16_t`, passed the same way here.
 type NandErase = unsafe extern "C" fn(c_uint) -> c_int;
 
 /// Signature of libnand's `const char *nand_get_read_error_msg(int error)`.
@@ -200,12 +172,11 @@ impl NandApi {
         }
     }
 
-    /// `nand_get_read_error_msg` as a string. C hands the result to
-    /// `pr_warn("...%s", ...)`, where glibc prints `(null)` for a `NULL`
-    /// pointer, which this reproduces instead of dereferencing it.
+    /// `nand_get_read_error_msg` as a string. C hands the result to `pr_warn`,
+    /// where glibc prints `(null)` for a `NULL` pointer, which this reproduces.
     ///
     /// # Safety
-    /// The library returns a NUL terminated string for the codes it knows.
+    /// The library returns a NUL-terminated string for the codes it knows.
     unsafe fn error_message(&self, error: c_int) -> Cow<'static, str> {
         let message = (self.read_error_msg)(error);
         if message.is_null() {
@@ -216,10 +187,9 @@ impl NandApi {
     }
 }
 
-/// C's `set_bit(dev->badseg_bitmap, segnum)`. A bit past the `nr_segments`
-/// sized bitmap panics on the slice bounds check instead of writing past the
-/// allocation the way C's macro does, and a `NULL` bitmap (no `open` yet) is
-/// skipped where C dereferences it.
+/// C's `set_bit(dev->badseg_bitmap, segnum)`. A bit past the bitmap panics on
+/// the slice bounds check instead of writing past it as C's macro does. A
+/// `NULL` bitmap (no `open` yet) is skipped where C dereferences it.
 ///
 /// # Safety
 /// `dev` is the device this backend was installed into.
@@ -252,10 +222,9 @@ impl Raspberry {
 }
 
 impl Drop for Raspberry {
-    /// C's `raspberry_device_exit` calls `nand_free()` after it releases the
-    /// backend. Tying the call to the drop keeps that order (close, release,
-    /// then `nand_free`), and it runs once per installed backend instead of
-    /// once per exit.
+    /// C's `raspberry_device_exit` calls `nand_free()` after releasing the
+    /// backend. Tying it to drop keeps that order and runs once per backend,
+    /// not once per exit.
     fn drop(&mut self) {
         // SAFETY: `self.nand.free` is the valid libnand release callback from
         // the `NandApi` this backend was built with.
@@ -264,10 +233,9 @@ impl Drop for Raspberry {
 }
 
 impl DeviceOperations for Raspberry {
-    /// Allocate the flash geometry and the bad segment bitmap, then erase
-    /// every block once and mark the ones that fail. Mirrors C's
-    /// `raspberry_open`, including the "TODO: this part will be removed after
-    /// implmenting recovery routine" pass over all 1024 blocks.
+    /// Allocate the geometry and the bad segment bitmap, then erase every block
+    /// once and mark the ones that fail. Mirrors C's `raspberry_open`, including
+    /// its recovery-TODO pass over all 1024 blocks.
     ///
     /// # Safety
     /// `dev` is the device this backend was installed into.
@@ -280,8 +248,8 @@ impl DeviceOperations for Raspberry {
 
         pr_info!("raspberry generated (size: {} bytes)", (*dev).total_size());
 
-        // C leaks the previous bitmap when `open` runs twice. Release it the
-        // way `close` does, so the two paths cannot disagree.
+        // C leaks the previous bitmap on a second `open`. Release it the way
+        // `close` does, so the two paths cannot disagree.
         if !(*dev).badseg_bitmap.is_null() {
             libc::free((*dev).badseg_bitmap as *mut c_void);
             (*dev).badseg_bitmap = ptr::null_mut();
@@ -318,11 +286,9 @@ impl DeviceOperations for Raspberry {
     /// `dev` is the device this backend was installed into and `request` is a
     /// live request whose `data` points at `data_len` readable bytes.
     unsafe fn write(&self, dev: *mut device, request: *mut device_request) -> isize {
-        // C checks `request->paddr.lpn`, the raw word, and fills `addr`, its
-        // own masked copy. `raspberry.c` builds it through the
-        // `raspberry_converter` view: four field-by-field copies of
-        // `request->paddr.format` into a word it zeroed first. Both views use
-        // this build's bit counts, so the copies are one masked copy.
+        // C checks the raw `request->paddr.lpn` and builds `addr` through the
+        // `raspberry_converter` view: four field copies into a zeroed word.
+        // Both views use these bit counts, so the copies are one masked copy.
         let paddr = (*request).paddr.lpn;
         let page_size = (*dev).page_size();
 
@@ -378,9 +344,8 @@ impl DeviceOperations for Raspberry {
     /// `dev` is the device this backend was installed into and `request` is a
     /// live request whose `data` points at `data_len` writable bytes.
     unsafe fn read(&self, dev: *mut device, request: *mut device_request) -> isize {
-        // Same `addr` construction as `write`, and the same split between the
-        // raw `request->paddr.lpn` the checks use and the masked copy libnand
-        // is called with.
+        // Same `addr` construction as `write`: the raw word for checks, the
+        // masked copy for libnand.
         let paddr = (*request).paddr.lpn;
 
         if (*request).data.is_null() {
@@ -445,9 +410,8 @@ impl DeviceOperations for Raspberry {
             return -libc::EINVAL;
         }
 
-        // C stores `request->paddr.format.block` in a `uint16_t`, so a block
-        // number above 0xffff reaches libnand and the bitmap truncated. The
-        // 24 bit field and the 16 bit truncation collapse into one mask.
+        // C stores the block in a `uint16_t`, so one above 0xffff is truncated.
+        // The 24 bit field and 16 bit truncation collapse into one mask.
         let segnum = raspberry_block((*request).paddr.lpn) & 0xffff;
 
         let ret = {
@@ -466,9 +430,9 @@ impl DeviceOperations for Raspberry {
         0
     }
 
-    /// Release the bad segment bitmap. Mirrors C's `raspberry_close`, minus the
-    /// `raspberry->size = 0` that nothing reads and its `d_private == NULL`
-    /// early return, which the vtable path cannot reach.
+    /// Release the bad segment bitmap. Mirrors C's `raspberry_close`, minus its
+    /// `size = 0` (nothing reads it) and `d_private == NULL` early return
+    /// (unreachable via the vtable).
     ///
     /// # Safety
     /// `dev` is the device this backend was installed into.
@@ -510,10 +474,9 @@ pub unsafe extern "C" fn ffi_raspberry_device_init(dev: *mut device, _flags: u64
 }
 
 /// Install `nand` on `dev` and run `nand_init`, the body of
-/// [`ffi_raspberry_device_init`]. This is C's order: fill the device, then
-/// initialize the library. C's `exception:` label is the failure branch, which
-/// runs the exit routine so the backend is released and `nand_free` still
-/// runs.
+/// [`ffi_raspberry_device_init`]: fill the device, then init the library. On
+/// failure C's `exception:` label runs the exit routine, releasing the backend
+/// and still calling `nand_free`.
 ///
 /// # Safety
 /// `dev` is a live device with no backend installed yet.
@@ -557,9 +520,9 @@ mod tests {
     /// Number of `u64` words `open` gives the bitmap, `1024 / 64`.
     const WORDS: usize = 16;
 
-    /// Serializes the tests that share the fake's counters, which are process
-    /// globals because an `extern "C"` function pointer cannot capture state.
-    /// A poisoning panic (the bounds check test) must not fail the others.
+    /// Serializes the tests sharing the fake's process-global counters (an
+    /// `extern "C"` function pointer cannot capture state). A poisoning panic
+    /// from the bounds check test must not fail the others.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     static INIT_RESULT: AtomicI32 = AtomicI32::new(0);
@@ -646,8 +609,8 @@ mod tests {
     }
 
     unsafe extern "C" fn fake_read_error_msg(error: c_int) -> *const c_char {
-        // A zero code stands in for a library that has no message, which C
-        // would hand to `printf("%s")` as `NULL`.
+        // A zero code stands in for a library with no message, which C would
+        // hand to `printf("%s")` as `NULL`.
         if error == 0 {
             ptr::null()
         } else {
@@ -810,9 +773,8 @@ mod tests {
             1000
         ));
 
-        // C overwrites `dev->badseg_bitmap` here and leaks the old one. The
-        // port releases it and allocates a fresh, zeroed bitmap, so every
-        // erase succeeds this time and the markings are gone.
+        // C overwrites and leaks `dev->badseg_bitmap` here. The port releases
+        // it and allocates a fresh, zeroed bitmap, so the markings are gone.
         ERASE_FAILS_FROM.store(-1, Ordering::SeqCst);
         unsafe {
             assert_eq!(raspberry.open(&mut dev, ptr::null(), 0), 0);
@@ -1016,8 +978,7 @@ mod tests {
         assert_eq!(ERASE_CALLS.load(Ordering::SeqCst), calls);
 
         // A successful erase returns 0, signals the request and leaves the
-        // bitmap alone. Block 4 keeps the bad bit the failed erase set. Only a
-        // fresh `open` clears it, exactly as in C.
+        // bitmap alone. Only a fresh `open` clears block 4's bad bit, as in C.
         ERASE_FAILS_FROM.store(-1, Ordering::SeqCst);
         request.flag = DeviceDirection::Erase.into();
         request.paddr = device_address {

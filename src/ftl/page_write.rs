@@ -2,28 +2,26 @@
 //!
 //! [`write_page`] mirrors C's `page_ftl_write` and `write_end_rq` its static
 //! `page_ftl_write_end_rq` completion callback. `invalidate`,
-//! `read_for_overwrite` and `update_metadata` mirror C's file-static
-//! helpers of the same name. The C-ABI entry point is [`ffi_page_ftl_write`].
+//! `read_for_overwrite` and `update_metadata` mirror C's file-static helpers.
+//! The C-ABI entry point is [`ffi_page_ftl_write`].
 //!
-//! The flow matches C's. Resolve the logical page and the in-page offset.
-//! Reject a logical page past the L2P table, and a write that runs past its
-//! page. Take a free physical page and hand a whole page to the device, either
-//! the caller's own bytes when the request covers the page, or a page buffer
-//! that is zeroed or filled with the previous contents when the LPN is already
-//! mapped, with the caller's bytes spliced in. Then update the L2P table.
-//! The old mapping is dropped, and its segment joins the GC queue once the
-//! segment has no free page left. The return value is the caller's byte count,
-//! not the page the device wrote.
+//! The flow matches C's: resolve the logical page and in-page offset, reject a
+//! logical page past the L2P table or a write running past its page, take a
+//! free physical page and hand a whole page to the device, either the caller's
+//! own bytes when the request covers the page or a page buffer zeroed or filled
+//! with the previous contents when the LPN is mapped, with the caller's bytes
+//! spliced in. Then update the L2P table: the old mapping drops and its segment
+//! joins the GC queue once it has no free page left. The return value is the
+//! caller's byte count, not the page written.
 //!
-//! A partial write prepares its page in a reusable per-worker page buffer
-//! instead of allocating one per call, and the completion callback returns the
-//! buffer to that worker. The device still programs a whole physical page per
-//! partial write, because NAND cannot rewrite part of a page: a 4K write to an
-//! 8K page writes 8K to the device and doubles the physical bytes per logical
-//! byte. That amplification is inherent to the page geometry, not a buffer
-//! allocation cost.
+//! A partial write prepares its page in a reusable per-worker buffer instead of
+//! allocating one per call, and the completion callback returns it to that
+//! worker. The device still programs a whole physical page per partial write,
+//! because NAND cannot rewrite part of a page: a 4K write to an 8K page writes
+//! 8K and doubles the physical bytes per logical byte. That amplification is
+//! inherent to the page geometry, not a buffer allocation cost.
 //!
-//! Deliberate deviations from C are listed in the [`crate::ftl`] module docs.
+//! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -63,16 +61,15 @@ fn return_page_buffer(buffer: Vec<u8>) {
 /// one, to the worker for reuse, and release the request that carried it.
 ///
 /// # Safety
-/// `request` is a live request produced by [`write_page`], and it is not used
-/// afterwards. Its `data` points at a `data_len` byte page buffer, a forgotten
-/// `Vec` the callback returns to the worker when `rq_private` is not null, and
-/// the caller's own buffer, which it must not touch, when `rq_private` is
-/// null.
+/// `request` is a live request produced by [`write_page`], not used afterwards.
+/// Its `data` points at a `data_len` byte page buffer, a forgotten `Vec` the
+/// callback returns to the worker when `rq_private` is not null, and the
+/// caller's own buffer, which it must not touch, when `rq_private` is null.
 unsafe extern "C" fn write_end_rq(request: *mut device_request) {
     // C's `free(request->data)` (`ftl/page/page-write.c:61`). A page buffer
     // came from the worker, so its length equals its capacity and it goes back
-    // for reuse. A whole-page write left `rq_private` null, and then `data` is
-    // the caller's buffer, which must not be freed here.
+    // for reuse. A whole-page write left `rq_private` null, so `data` is the
+    // caller's buffer, which must not be freed here.
     if !(*request).rq_private.is_null() {
         let buffer = Vec::from_raw_parts(
             (*request).data as *mut u8,
@@ -85,13 +82,12 @@ unsafe extern "C" fn write_end_rq(request: *mut device_request) {
 }
 
 /// C's `page_ftl_invalidate`: drop the mapping of `lpn`, unlink it from its
-/// segment and queue that segment for garbage collection once it has no free
-/// page left.
+/// segment and queue that segment for GC once it has no free page left.
 ///
-/// The free page count of the segment deliberately does not move here. C only
-/// reloads `nr_free_pages` (`ftl/page/page-write.c:44`), so the counter keeps
-/// its meaning: a page that was written once is still "used", and an erase
-/// reclaims it, not an invalidation.
+/// The free page count deliberately does not move here. C only reloads
+/// `nr_free_pages` (`ftl/page/page-write.c:44`), so the counter keeps its
+/// meaning: a page written once is still "used", and an erase reclaims it, not
+/// an invalidation.
 fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
     let paddr = device_address::from(pgftl.trans_map[lpn]);
     let segnum = paddr.block() as usize;
@@ -120,8 +116,8 @@ fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
 /// page, splices the new bytes into it and writes the result to a fresh page.
 ///
 /// # Errors
-/// `ENOMEM` when the read request cannot be allocated, and `EFAULT` for every
-/// failure of the read itself, which is the error code C reports.
+/// `ENOMEM` when the read request cannot be allocated, and `EFAULT` for any
+/// read failure, the error code C reports.
 fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
 
@@ -173,29 +169,25 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
     );
 }
 
-/// Write `request.data_len` bytes at `request.sector`. C calls this
-/// `page_ftl_write`.
+/// Write `request.data_len` bytes at `request.sector`, C's `page_ftl_write`.
 ///
-/// The bytes go into a freshly allocated physical page. The page is zeroed for
-/// an unmapped logical page, and otherwise filled with the page that LPN is
-/// currently mapped to before the new bytes are spliced in. The previous
-/// mapping is invalidated afterwards, so an overwrite leaves the old page
-/// untouched on the device.
+/// The bytes go into a freshly allocated physical page, zeroed for an unmapped
+/// logical page and otherwise filled with the page that LPN currently maps to
+/// before the new bytes are spliced in. The previous mapping is invalidated
+/// afterwards, so an overwrite leaves the old page untouched on the device.
 ///
-/// A request that covers the whole page replaces every byte of it, so it skips
-/// both the page buffer and the read for overwrite and hands the caller's
-/// bytes to the device. A partial request uses this worker's reusable page
-/// buffer, and the completion callback returns the buffer for reuse after the
-/// device write finishes. The device still programs the whole page, so a
+/// A whole-page request replaces every byte, so it skips the page buffer and
+/// the read for overwrite and hands the caller's bytes to the device. A
+/// partial request uses this worker's reusable page buffer, returned for reuse
+/// by the completion callback. The device still programs the whole page, so a
 /// partial write consumes physical page granularity bytes.
 ///
-/// Returns the number of bytes written, which is `request.data_len`, not the
-/// page size.
+/// Returns the number of bytes written, `request.data_len`, not the page size.
 ///
 /// # Errors
-/// `EINVAL` for a logical page past the L2P table, or a write that runs past
-/// the end of its page. `EFAULT` when no free page is left on the device, or
-/// the read for overwrite fails. `ENOMEM` when the page request cannot be
+/// `EINVAL` for a logical page past the L2P table, or a write running past the
+/// end of its page. `EFAULT` when no free page is left on the device, or the
+/// read for overwrite fails. `ENOMEM` when the page request cannot be
 /// allocated. A failed device write returns the device's negated error code.
 /// The request is borrowed, not consumed.
 ///
@@ -209,11 +201,10 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     let lpn = pgftl.lpn(sector);
     let offset = pgftl.page_offset(sector);
 
-    // C checks `lpn > nr_entries` (`ftl/page/page-write.c:175-179`), which lets
-    // the slot one past the table through and then reads `trans_map` out of
+    // C checks `lpn > nr_entries` (`ftl/page/page-write.c:175-179`), letting
+    // the slot one past the table through and reading `trans_map` out of
     // bounds. `update_map` already refuses that slot with `lpn >= map_size`
-    // (`src/ftl/page_map.rs`), and this guard matches it. See the deviations
-    // block in `crate::ftl`.
+    // (`src/ftl/page_map.rs`), and this guard matches it. See `crate::ftl`.
     let nr_entries = pgftl.map_entries();
     if lpn >= nr_entries {
         pr_err!("invalid lpn detected (lpn: {}, max: {})", lpn, nr_entries);
@@ -234,11 +225,10 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
 
-    // A whole-page write replaces every byte of the page, so it needs neither a
-    // page buffer nor the read for overwrite: the device can take the caller's
-    // bytes, and the completion callback then has nothing to return. A partial
-    // write still needs a whole page buffer, because NAND cannot be written in
-    // place.
+    // A whole-page write replaces every byte, so it needs neither a page buffer
+    // nor the read for overwrite: the device takes the caller's bytes and the
+    // completion callback has nothing to return. A partial write still needs a
+    // whole page buffer, because NAND cannot be written in place.
     let uses_page_buffer = !(offset == 0 && write_size == page_size && !request.data.is_null());
 
     let mut buffer = if uses_page_buffer {
@@ -342,12 +332,12 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     Ok(write_size)
 }
 
-/// The C-ABI entry point for [`write_page`], and the mirror of C's
+/// The C-ABI entry point for [`write_page`], the mirror of C's
 /// `page_ftl_write`.
 ///
-/// Frees the caller's request on the success path, where C's
+/// Frees the caller's request on the success path, as C's
 /// `page_ftl_write_end_rq` does, and leaves it to the caller on every error
-/// path, exactly like C.
+/// path.
 ///
 /// # Safety
 /// `pgftl` is `NULL` or a live page FTL with its `trans_map`, `segments` and
@@ -453,8 +443,8 @@ mod tests {
         );
 
         // Every device read fails from here, with the real write still in place,
-        // so a partial write to this LPN would fail with `EFAULT`. A whole-page
-        // write replaces every byte, so it must not read at all.
+        // so a partial write to this LPN fails with `EFAULT`. A whole-page write
+        // replaces every byte, so it must not read at all.
         let saved = unsafe { (*f.dev).d_op };
         let failing = device_operations {
             open: unsafe { (*saved).open },
@@ -654,10 +644,9 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
 
         // The last valid slot is `entries - 1`, so `entries` and anything past
-        // it are rejected. C's `lpn > nr_entries` check
-        // (`page-write.c:175-179`) lets the first of the two through, and the
-        // out of range `trans_map` read that follows is what this guard
-        // prevents.
+        // it are rejected. C's `lpn > nr_entries` check (`page-write.c:175-179`)
+        // lets the first of the two through, and the out of range `trans_map`
+        // read that follows is what this guard prevents.
         let mut data = [0u8; 8];
         for lpn in [entries, entries + 1] {
             let err =

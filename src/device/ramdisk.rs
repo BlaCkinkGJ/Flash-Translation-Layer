@@ -1,51 +1,35 @@
-//! Ramdisk device backend ported from `device/ramdisk/ramdisk.c` +
-//! `include/ramdisk.h`.
+//! Ramdisk backend ported from `device/ramdisk/ramdisk.c` + `include/ramdisk.h`.
 //!
-//! [`Ramdisk`] is an in-memory flash store with flash semantics. A page can be
-//! written at most once between erases. An erase clears a whole segment back
-//! to zero. This is the default backend, and the one the C tests exercise.
+//! [`Ramdisk`] is an in-memory flash store: a page is written at most once
+//! between erases, and an erase zeroes a whole segment. This is the default
+//! backend and the one the C tests exercise. `ramdisk.c` is gone (Task 16a),
+//! so [`DeviceOperations`] holds the logic and `ffi_ramdisk_device_init`
+//! installs it through the shared machinery in [`crate::device`].
 //!
-//! The C ABI layer keeps the C symbol names with the `ffi_` prefix
-//! (`ffi_ramdisk_*`). `device/ramdisk/ramdisk.c` is gone (Task 16a), so
-//! [`DeviceOperations`] holds the logic. `ffi_ramdisk_device_init` installs it
-//! through the shared backend machinery in [`crate::device`]: one vtable and
-//! one owner.
+//! Deliberate deviations from the deleted C original:
 //!
-//! Deliberate deviations from the C original:
-//!
-//! - C's `struct ramdisk` (`size`, `buffer`, `is_used`, `o_flags`) is not
-//!   mirrored. Nothing outside `ramdisk.c` reads it. `buffer` and `is_used`
-//!   become owning `Vec`s, and `size` is `buffer.len()`. `o_flags` is dead in
-//!   C, stored and never read, so it is dropped. No `_Static_assert` is
-//!   needed, because there is no shared layout.
+//! - C's `struct ramdisk` is not mirrored: `buffer` and `is_used` become owning
+//!   `Vec`s, `size` is `buffer.len()`, and `o_flags` (dead in C) is dropped.
 //! - The `is_used` bitmap is sized `total_pages.div_ceil(64)`. C's
-//!   `BITS_TO_UINT64_ALIGN` over-allocates by one `u64`, which no accessor
-//!   reaches.
-//! - `open` cannot fail with `-ENOMEM` on the page buffer. `vec!` aborts on
-//!   OOM, as `Box` does in the rest of the port. The small `badseg_bitmap`
-//!   `calloc` keeps the `-ENOMEM` path, because `fd->badseg_bitmap` is a raw C
-//!   pointer that C still reads (`ftl/page/page-map.c`).
-//! - Re-opening releases the previous buffers instead of leaking them. C
-//!   overwrites `ramdisk->buffer` and `dev->badseg_bitmap` and leaks both.
+//!   `BITS_TO_UINT64_ALIGN` over-allocates by one `u64` no accessor reaches.
+//! - `open` cannot fail with `-ENOMEM` on the page buffer (`vec!` aborts). The
+//!   `badseg_bitmap` `calloc` keeps its `-ENOMEM` path because C still reads
+//!   that pointer (`ftl/page/page-map.c`).
+//! - Re-opening releases the previous buffers instead of leaking them, as C
+//!   does when it overwrites `ramdisk->buffer` and `dev->badseg_bitmap`.
 //! - `ffi_ramdisk_close` dispatches through `dev->d_op` instead of
-//!   reinterpreting `dev->d_private`. C's free functions assume `d_private` is
-//!   a `struct ramdisk`. That is wrong for a device C built itself, and right
-//!   for a Rust one. Dispatching through the vtable is correct for both while
-//!   the two implementations are linked. It also accepts `NULL` and reports
-//!   `-EINVAL`, where C dereferences it.
-//! - The operation level mirrors `ffi_ramdisk_{open,write,read,erase}` are not
-//!   exported. `shim_*` is the vtable entry and [`Ramdisk`] the implementation,
-//!   so an installed mirror would recurse through `d_op`. Callers reach the
-//!   operations through `dev->d_op`, which is what the C test does. Issue #80.
-//! - `read` drops C's `pr_debug` line that dereferences `request->rq_private`
-//!   as a `struct device_request`. It only existed to print a mutex address.
-//! - A `paddr.lpn` or block past the end of the store panics on the `Vec` and
-//!   slice bounds checks. C reads or writes past the buffer. The panic aborts
-//!   if it crosses the `extern "C"` shim, which is a defined outcome where C
-//!   corrupts the heap.
-//! - C's ramdisk has no locking and neither does this port: concurrent requests
-//!   to one device are the caller's responsibility, exactly as in C. The
-//!   `unsafe impl Sync` below records that contract for Rust callers.
+//!   reinterpreting `dev->d_private`, which is wrong for a device C built
+//!   itself, it also accepts `NULL` (`-EINVAL`) where C dereferences it.
+//! - The operation-level mirrors are not exported: `shim_*` is the vtable entry
+//!   and [`Ramdisk`] the implementation, so an installed mirror would recurse
+//!   through `d_op`. Callers reach them through `dev->d_op` (Issue #80).
+//! - `read` drops C's `pr_debug` that dereferences `request->rq_private` just
+//!   to print a mutex address.
+//! - A `paddr.lpn` or block past the store panics on the `Vec` bounds checks.
+//!   C reads or writes past the buffer, and the panic aborts across the
+//!   `extern "C"` shim.
+//! - C's ramdisk has no locking and neither does this port: the caller must not
+//!   issue overlapping requests. The `unsafe impl Sync` records that contract.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::mem::size_of;
@@ -66,18 +50,17 @@ const RAMDISK_NR_BLOCKS: usize = 64;
 
 /// In-memory flash store, the Rust form of C's `struct ramdisk`.
 ///
-/// The two buffers are `UnsafeCell` because [`DeviceOperations`] hands out
-/// `&self`, and the state is mutated in place. There is no lock, matching C.
+/// The buffers are `UnsafeCell` because [`DeviceOperations`] hands out `&self`
+/// and the state mutates in place. No lock, matching C.
 pub struct Ramdisk {
     buffer: UnsafeCell<Vec<u8>>,
     is_used: UnsafeCell<Vec<u64>>,
 }
 
-// Every method that touches the cells above is `unsafe`, so safe code cannot
-// race through a shared `&Ramdisk`. The marker states the backend contract from
-// `DeviceOperations`: a backend is callable from any thread, and it is the
-// caller's job not to issue overlapping requests, the same deal C's ramdisk
-// makes. `UnsafeCell` is what would otherwise make this `!Sync`.
+// Every method touching the cells is `unsafe`, so safe code cannot race through
+// a shared `&Ramdisk`. The marker records the `DeviceOperations` contract:
+// callable from any thread, caller serializes requests, as in C. `UnsafeCell`
+// is what would otherwise make this `!Sync`.
 // SAFETY: every mutating method is unsafe and the caller serializes requests.
 unsafe impl Sync for Ramdisk {}
 
@@ -110,8 +93,7 @@ impl DeviceOperations for Ramdisk {
         let is_used = vec![0u64; total_pages.div_ceil(bits::BITS_PER_UINT64)];
 
         let nr_segments = (*dev).nr_segments();
-        // C leaks the previous bitmap when `open` runs twice. Release it here
-        // the way `close` does, so the two paths cannot disagree.
+        // C leaks the previous bitmap on a re-open. Release it like close does.
         if !(*dev).badseg_bitmap.is_null() {
             libc::free((*dev).badseg_bitmap as *mut c_void);
             (*dev).badseg_bitmap = ptr::null_mut();
@@ -301,8 +283,8 @@ pub unsafe extern "C" fn ffi_ramdisk_close(dev: *mut device) -> c_int {
 }
 
 /// Initialize the ramdisk as the device backend, mirroring C's
-/// `ramdisk_device_init`. The C init only allocates the backend and installs
-/// the vtable, it does not open the disk, and neither does this.
+/// `ramdisk_device_init`. C init only installs the backend and vtable. It
+/// does not open the disk, and neither does this.
 ///
 /// # Safety
 /// `dev` is `NULL` or a live device with no backend installed yet.
@@ -631,10 +613,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn out_of_range_lpn_panics_instead_of_corrupting() {
-        // C's `memcpy(&ramdisk->buffer[addr.lpn * page_size], ...)` runs off
-        // the buffer. The Rust port bounds-checks. Call the trait method
-        // directly so the panic unwinds into the harness instead of aborting
-        // across the `extern "C"` shim.
+        // C's `memcpy` runs off the buffer. The Rust port bounds-checks. Call
+        // the trait method directly so the panic unwinds into the harness, not
+        // abort across the `extern "C"` shim.
         unsafe {
             let mut dev = zeroed_device();
             let ramdisk = Ramdisk::new();

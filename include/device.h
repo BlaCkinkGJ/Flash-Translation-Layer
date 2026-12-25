@@ -303,14 +303,10 @@ DEVICE_STATIC_ASSERT(sizeof(struct device_operations) == 5 * sizeof(void *),
 #undef DEVICE_ALIGN_UP
 
 /*
- * Task 16a: `device_alloc_request` and `device_free_request` went with the C
- * FTL, which was their last caller. `ffi_device_alloc_request` and
- * `ffi_device_free_request` below are the live pair.
- *
- * `device_module_init` and `device_module_exit` went with `device/device.c`,
- * the last C source in the repository: `src/device/mod.rs` holds the same
- * dispatch and the same backend table, and these are the entry points every
- * caller uses.
+ * Task 16a: `device/device.c` is gone, so `src/device/mod.rs` holds the same
+ * dispatch and backend table. `ffi_device_alloc_request` /
+ * `ffi_device_free_request` and `ffi_device_module_init` /
+ * `ffi_device_module_exit` are the entry points.
  */
 #ifdef __cplusplus
 extern "C" {

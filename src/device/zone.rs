@@ -1,110 +1,99 @@
 //! Zoned block device backend ported from `device/zone/zone.c`.
 //!
 //! [`ZoneBackend`] drives a host-managed zoned block device through libzbd.
-//! `open` keeps C's two descriptors (a read-only one and a write-only one
-//! opened with `O_DIRECT`), lists every zone once and caches the array. The
-//! request paths move whole pages with `pread` / `pwrite` through a
-//! page-aligned bounce buffer. `erase` resets one zone and rewinds its cached
-//! write pointer.
+//! `open` keeps C's two descriptors (a read-only one and an `O_DIRECT`
+//! write-only one), lists every zone once and caches the array. Requests move
+//! whole pages with `pread`/`pwrite` through a page-aligned bounce buffer.
+//! `erase` resets one zone and rewinds its cached write pointer.
 //!
 //! `device/zone/zone.c` is deleted, so [`DeviceOperations`] holds the logic and
-//! [`ffi_zone_device_init`] installs it through the shared backend machinery in
-//! [`crate::device`]. The C line numbers below are from that file as it stood
-//! before the port (456 lines).
+//! [`ffi_zone_device_init`] installs it through [`crate::device`]. C line
+//! numbers below are from that file before the port (456 lines).
 //!
 //! # libzbd binding
 //!
-//! libzbd is bound by hand, with `extern "C"` declarations plus
-//! `#[link(name = "zbd")]` for the entry points the port needs. The two ABI
-//! structs it passes get `#[repr(C)]` mirrors. Three of the names the C source
-//! uses are not linkable symbols in libzbd 2.0.4:
+//! libzbd is bound by hand (`extern "C"` plus `#[link(name = "zbd")]`), with
+//! `#[repr(C)]` mirrors of the two structs it passes. Three names C uses are
+//! not linkable symbols in libzbd 2.0.4:
 //! `nm -D --defined-only libzbd.so.2` exports exactly `zbd_close`,
 //! `zbd_device_is_zoned`, `zbd_device_model_str`, `zbd_get_info`,
 //! `zbd_list_zones`, `zbd_open`, `zbd_report_zones`, `zbd_set_log_level`,
 //! `zbd_zone_cond_str`, `zbd_zone_type_str` and `zbd_zones_operation`.
 //!
 //! - `zbd_reset_zones` and `zbd_finish_zones` are `static inline` wrappers over
-//!   `zbd_zones_operation` (`libzbd/zbd.h`), so the port calls that exported
-//!   function with the same `ZBD_OP_RESET` / `ZBD_OP_FINISH` operation code and
-//!   returns what C's call through the wrapper returns.
+//!   `zbd_zones_operation` (`libzbd/zbd.h`), so the port calls that with the
+//!   same `ZBD_OP_RESET`/`ZBD_OP_FINISH` code and returns what C's wrapper
+//!   returns.
 //! - `zbd_zone_type(z)` is `#define zbd_zone_type(z) ((z)->type)` (`zbd.h`), so
-//!   the port reads the `type` field of the mirrored zone.
+//!   the port reads the mirrored zone's `type` field.
 //!
-//! The narrow C wrapper the issue allows as a fallback is for a header whose
-//! fields are not reachable from Rust. They are reachable here: `struct
-//! zbd_zone` and `struct zbd_info` are plain C structs whose layout
-//! `#[repr(C)]` reproduces byte for byte. Their `__attribute__((packed))`
-//! changes nothing, because every member is naturally aligned either way. The
-//! size assertions below pin that, so no `zbd_wrap.c` and no extra build step.
+//! No narrow C wrapper is needed: `struct zbd_zone` and `struct zbd_info` are
+//! plain C structs that `#[repr(C)]` reproduces byte for byte. Their
+//! `__attribute__((packed))` changes nothing (every member is naturally
+//! aligned either way). The size assertions below pin that.
 //!
 //! # Geometry
 //!
-//! C's `zone_open` builds the device geometry from the build's
-//! `DEVICE_NR_*_BITS`. `USE_ZONE_DEVICE=1` makes the Makefile compile with
-//! `3/3/5/21` where the default build uses `2/2/7/19`. It also turns on the
-//! `zone` cargo feature, which now selects the same counts in
+//! C's `zone_open` builds the geometry from the build's `DEVICE_NR_*_BITS`.
+//! `USE_ZONE_DEVICE=1` compiles with `3/3/5/21` (default `2/2/7/19`) and turns
+//! on the `zone` cargo feature, which selects the same counts in
 //! [`crate::device`]. `open` writes C's `nr_bus = 8`, `nr_chips = 8`,
 //! `nr_pages = 32`, `page_size = 8192` and `nr_blocks = nr_zones` on both
-//! sides. Both geometries put the block field at bit 11 and give a segment 2048
-//! pages. The zoned build therefore only changes how the low 11 bits split
-//! between bus, chip and page.
+//! sides. Both geometries put the block field at bit 11 and give a segment
+//! 2048 pages, so the zoned build only re-splits the low 11 bits among bus,
+//! chip and page.
 //!
-//! Deliberate deviations from the C original:
+//! Deviations from C, each idiomatic rather than literal:
 //!
-//! - C's `struct zone_meta` (`include/zone.h`) is not mirrored. Its `struct
-//!   zbd_info` member is never written or read (`zone_open` passes a local
-//!   `struct zbd_info` to `zbd_open`), and `block_size` is stored and never
-//!   read. `struct zone_file_descriptor` wraps one `int`. The state lives in
-//!   [`ZoneState`], with the two descriptors flattened and the zone array owned
-//!   by a `Vec`.
-//! - The zone array comes from libzbd's `calloc` (`zbd.c`, `zbd_list_zones`),
-//!   so `Vec::from_raw_parts` adopts it and the default system allocator
-//!   releases it with `free`, which is C's `free(meta->zones)` at `zone.c:386`.
+//! - C's `struct zone_meta` (`include/zone.h`) is not mirrored: its
+//!   `struct zbd_info` member is never written or read, `block_size` is stored
+//!   and never read, and `struct zone_file_descriptor` wraps one `int`. The
+//!   state lives in [`ZoneState`] with the descriptors flattened and the zone
+//!   array owned by a `Vec`.
+//! - The zone array comes from libzbd's `calloc` (`zbd_list_zones`), so
+//!   `Vec::from_raw_parts` adopts it and the system allocator releases it with
+//!   `free`, C's `free(meta->zones)` at `zone.c:386`.
 //! - Re-opening releases the previous descriptors and zone array. C overwrites
 //!   `meta->read.fd` (`zone.c:55`), `meta->write.fd` (`zone.c:61`) and
 //!   `meta->zones` (`zone.c:93`) and leaks all three.
 //! - `open` returns `-EINVAL` when `zbd_list_zones` reports a zone count other
-//!   than the device's (`zone.c:95`), and when a zone is not
-//!   `ZBD_ZONE_TYPE_SWR` (`zone.c:102`). C prints the error, jumps to the
-//!   cleanup label and returns `ret`, which is still 0 on both paths. A caller
-//!   that trusted it would use a device whose zones were just freed.
+//!   than the device's (`zone.c:95`) or a zone that is not `ZBD_ZONE_TYPE_SWR`
+//!   (`zone.c:102`). C prints the error, jumps to cleanup and returns `ret`,
+//!   still 0, so a trusting caller would use a device whose zones were just
+//!   freed.
 //! - A bounce buffer allocation failure returns `-ENOMEM`. C returns
 //!   `posix_memalign`'s positive `errno` (`zone.c:199`, `zone.c:302`), which a
 //!   caller reading a byte count takes for success.
-//! - `zone_do_rw` advances the buffer across a short transfer. C passes the
-//!   same `buffer` to every `pread` / `pwrite` (`zone.c:134`, `zone.c:136`), so
-//!   a short transfer overwrites the start of the buffer and sends or reads the
-//!   wrong bytes.
-//! - `zone_do_rw` reads `errno` before it logs the failure, so the returned
-//!   code is the one the failing call set. C logs first and reads `errno`
-//!   afterwards (`zone.c:143-145`), so the `errno` it returns can be the one
-//!   the log call itself left behind. `open` reads it first on both sides
+//! - `zone_do_rw` advances the buffer across a short transfer, C passes the
+//!   same `buffer` to every `pread`/`pwrite` (`zone.c:134`, `zone.c:136`), so
+//!   a short transfer overwrites the buffer's start and moves the wrong bytes.
+//! - `zone_do_rw` reads `errno` before logging, so it returns the failing
+//!   call's code. C logs first and reads `errno` after (`zone.c:143-145`), so
+//!   the code can be the log call's own. `open` reads it first on both sides
 //!   (`zone.c:57`, `zone.c:63`).
 //! - A failed zone finish returns its negative status. C jumps to the exit
-//!   label with `ret` still holding the byte count (`zone.c:232-240`), so the
-//!   write reports success after the zone was left open.
+//!   label with `ret` still the byte count (`zone.c:232-240`), so the write
+//!   reports success with the zone left open.
 //! - A zone index past the cached array returns `-EINVAL`. C indexes
-//!   `meta->zones` unchecked (`zone.c:214`, `zone.c:358`), and `zone_close`
+//!   `meta->zones` unchecked (`zone.c:214`, `zone.c:358`) and `zone_close`
 //!   clears that pointer (`zone.c:387`), so a stale index dereferences `NULL`.
-//! - `ffi_zone_device_exit` clears `d_op` as well as `d_private`, through
-//!   [`device::uninstall_backend`], where C leaves `d_op` pointing at the
-//!   vtable of the metadata it just freed (`zone.c:450-452`).
-//! - `ffi_zone_device_init` cannot report `-ENOMEM`. C returns it when its
+//! - `ffi_zone_device_exit` clears `d_op` as well as `d_private` (through
+//!   [`device::uninstall_backend`]). C leaves `d_op` pointing at the vtable of
+//!   the metadata it just freed (`zone.c:450-452`).
+//! - `ffi_zone_device_init` cannot report `-ENOMEM`: C returns it when its
 //!   `malloc` fails and leaves `d_op` untouched (`zone.c:419-424`), while
-//!   `install_backend` allocates with `Box`, which aborts on OOM. That is the
-//!   whole-module behaviour [`crate::device`] already documents for
-//!   `ffi_device_module_init`.
-//! - The port has no lock, matching C: concurrent requests to one device are
-//!   the caller's responsibility. The `unsafe impl Sync` below records that
-//!   contract for Rust callers.
+//!   `install_backend` uses `Box`, which aborts on OOM. That is the behaviour
+//!   [`crate::device`] documents for `ffi_device_module_init`.
+//! - No lock, matching C: concurrent requests to one device are the caller's
+//!   responsibility. The `unsafe impl Sync` below records that.
 //!
 //! # Tests
 //!
-//! The request paths are unit tested against a plain file descriptor, which is
-//! all `zone_do_rw` and the write pointer arithmetic need. The emulator routine
-//! at the bottom of this file covers the libzbd calls end to end. It loads
-//! nothing itself. It drives a zoned device a developer created with the
-//! `null_blk` emulator through `make zone-smoke`.
+//! Request paths are unit tested against a plain file descriptor, all
+//! `zone_do_rw` and the write pointer arithmetic need. The emulator routine at
+//! the bottom covers the libzbd calls end to end, it loads nothing itself and
+//! drives a zoned device a developer created with `null_blk` via
+//! `make zone-smoke`.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::mem::{size_of, zeroed};
@@ -177,17 +166,17 @@ struct ZbdZone {
     reserved: [u8; 20],
 }
 
-// The two mirrored structs are `__attribute__((packed))` in `zbd.h`, and are
-// 128 and 64 bytes long. Their members are naturally aligned either way, so
-// `#[repr(C)]` reproduces the layout exactly. These assertions fail the build
-// if a newer libzbd ever adds a field.
+// The two mirrored structs are `__attribute__((packed))` in `zbd.h` (128 and
+// 64 bytes). Their members are naturally aligned either way, so `#[repr(C)]`
+// reproduces the layout exactly. The assertions fail the build if a newer
+// libzbd adds a field.
 const _: () = assert!(size_of::<ZbdInfo>() == 128);
 const _: () = assert!(size_of::<ZbdZone>() == 64);
 
-// The exported half of libzbd's ABI that this backend uses. The module docs
-// explain why `zbd_reset_zones`, `zbd_finish_zones` and `zbd_zone_type` are
-// not declared here. Rustdoc does not document `extern` blocks, so the
-// description of each call lives on the wrapper that uses it.
+// The exported half of libzbd's ABI this backend uses. The module docs explain
+// why `zbd_reset_zones`, `zbd_finish_zones` and `zbd_zone_type` are absent.
+// Rustdoc does not document `extern` blocks, so each call is described on its
+// wrapper.
 #[link(name = "zbd")]
 extern "C" {
     // `zbd_open` returns a descriptor, or a negative value and leaves `errno`
@@ -220,8 +209,8 @@ fn last_errno() -> c_int {
 
 /// C's `struct zone_meta` state, one per open device.
 ///
-/// The descriptors start at -1, the value C's `zone_device_init` writes
-/// (`zone.c:425-426`) so that a `close` before `open` is a no-op.
+/// Descriptors start at -1, the value C's `zone_device_init` writes
+/// (`zone.c:425-426`), so a `close` before `open` is a no-op.
 struct ZoneState {
     total_size: usize,
     zone_size: u64,
@@ -246,23 +235,22 @@ impl ZoneState {
     }
 }
 
-/// Page-aligned scratch buffer for the `O_DIRECT` write descriptor. It matches
+/// Page-aligned scratch buffer for the `O_DIRECT` write descriptor, matching
 /// C's `posix_memalign(..., sysconf(_SC_PAGESIZE), page_size)` plus the `free`
 /// at its single exit label (`zone.c:199`, `zone.c:247`, `zone.c:302`,
 /// `zone.c:319`).
 ///
-/// The buffer is deliberately not zeroed here. The write path fills it with
-/// the request payload before any byte of it is read, and the read path zeroes
-/// it the way C's `memset` does (`zone.c:309`).
+/// Deliberately not zeroed here: the write path fills it with the payload
+/// before any byte is read, and the read path zeroes it as C's `memset` does
+/// (`zone.c:309`).
 struct AlignedBuffer {
     ptr: *mut u8,
     layout: Layout,
 }
 
 impl AlignedBuffer {
-    /// `size` bytes aligned to the system page size, or `None` when the
-    /// alignment or the allocation fails, which is `posix_memalign` returning
-    /// non-zero.
+    /// `size` bytes aligned to the page size, or `None` when alignment or
+    /// allocation fails (`posix_memalign` returning non-zero).
     fn new(size: usize) -> Option<Self> {
         // SAFETY: `sysconf` has no preconditions for a valid name constant.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -301,11 +289,10 @@ pub struct ZoneBackend {
     state: UnsafeCell<ZoneState>,
 }
 
-// Every method that touches the cell is `unsafe`, so safe code cannot race
-// through a shared `&ZoneBackend`. The marker states the backend contract from
-// `DeviceOperations`: a backend is callable from any thread, and the caller
-// must not issue overlapping requests. C's zoned backend makes the same deal.
-// `UnsafeCell` is what would otherwise make this `!Sync`.
+// Every method touching the cell is `unsafe`, so safe code cannot race through
+// a shared `&ZoneBackend`. `UnsafeCell` would otherwise make this `!Sync`. The
+// marker states the `DeviceOperations` contract: callable from any thread, the
+// caller must not issue overlapping requests, as C's zoned backend does.
 // SAFETY: every mutating method is unsafe and the caller serializes requests.
 unsafe impl Sync for ZoneBackend {}
 
@@ -317,8 +304,8 @@ impl ZoneBackend {
     }
 
     /// C's `zone_close`: close both descriptors, then release the zone array,
-    /// in that order (`zone.c:378-389`). A `NULL` metadata is a no-op there. An
-    /// unopened backend has -1 descriptors, so this is idempotent.
+    /// in that order (`zone.c:378-389`). Unopened (-1) descriptors make this
+    /// idempotent.
     ///
     /// # Safety
     /// No other borrow of the state cell is live.
@@ -358,8 +345,8 @@ impl DeviceOperations for ZoneBackend {
         (*dev).info.package.block.nr_pages = 1usize << DEVICE_NR_PAGES_BITS;
         (*dev).info.package.block.page.size = DEVICE_PAGE_SIZE;
 
-        // C overwrites the descriptors and the zone array it is about to
-        // replace (`zone.c:55`, `zone.c:61`, `zone.c:93`) and leaks all three.
+        // C overwrites the descriptors and zone array it is about to replace
+        // (`zone.c:55`, `zone.c:61`, `zone.c:93`) and leaks all three.
         self.close_state();
         (*self.state.get()).o_flags = flags;
 
@@ -428,8 +415,8 @@ impl DeviceOperations for ZoneBackend {
         if ret != 0 || u64::from(reported) != nr_zones {
             pr_err!("failed to list zones, err {}", ret);
             if !zones.is_null() {
-                // libzbd allocated `reported` entries with `calloc`, so adopt
-                // them to release them, which is C's `free(meta->zones)`.
+                // libzbd allocated `reported` entries with `calloc`: adopt them
+                // to release them, which is C's `free(meta->zones)`.
                 drop(Vec::from_raw_parts(
                     zones,
                     reported as usize,
@@ -556,9 +543,9 @@ impl DeviceOperations for ZoneBackend {
     }
 
     /// Read one page. Mirrors C's `zone_read`, including its fallthrough on a
-    /// request whose flag is not `DEVICE_READ` (`zone.c:277-280`). The wrong
-    /// flag reaches `zone_do_rw`, which fails against the descriptor, and the
-    /// zeroed bounce buffer is copied to the caller anyway (`zone.c:313`).
+    /// non-`DEVICE_READ` flag (`zone.c:277-280`): the wrong flag reaches
+    /// `zone_do_rw`, which fails against the descriptor, and the zeroed bounce
+    /// buffer is copied out anyway (`zone.c:313`).
     ///
     /// # Safety
     /// `dev` is the device this backend was installed into and `request` is a
@@ -692,9 +679,8 @@ unsafe fn zone_do_rw(
             return -(libc::EINVAL as isize);
         };
         if ret < 0 {
-            // C logs first and reads `errno` afterwards (`zone.c:143-145`), so
-            // the `errno` it returns can be the one the log call left behind.
-            // The port reads it first, which is the code C means to report.
+            // C logs first and reads `errno` after (`zone.c:143-145`), so it
+            // can return the log call's `errno`. The port reads it first.
             let errno = last_errno();
             pr_err!(
                 "{} failed {} ({})",
@@ -742,9 +728,9 @@ pub unsafe extern "C" fn ffi_zone_device_exit(dev: *mut device) -> c_int {
     if dev.is_null() || (*dev).d_private.is_null() {
         return 0;
     }
-    // C calls `zone_close` before it frees the metadata (`zone.c:450`), so the
-    // descriptors and the zone array are released while the backend is still
-    // installed. Reach it through the vtable, which is what a C caller does.
+    // C calls `zone_close` before freeing the metadata (`zone.c:450`), so the
+    // descriptors and zone array are released while the backend is installed.
+    // Reach it through the vtable, as a C caller does.
     if let Some(close) = (*dev).d_op.as_ref().and_then(|ops| ops.close) {
         let _ = close(dev);
     }
@@ -763,9 +749,9 @@ mod tests {
     /// One page of the zoned build, 8192 bytes.
     const PAGE: usize = DEVICE_PAGE_SIZE;
 
-    /// 16 MiB, the zone size C's write pointer check needs. That is one segment
-    /// of `DEVICE_NR_PAGES_BITS` pages, so the byte offset the FTL computes for
-    /// a page inside a segment equals its offset inside the zone.
+    /// 16 MiB, the zone size C's write pointer check needs: one segment of
+    /// `DEVICE_NR_PAGES_BITS` pages, so a page's byte offset in a segment
+    /// equals its offset in the zone.
     const ZONE: u64 = 16 << 20;
 
     /// A zone description as `zbd_list_zones` fills it in.
@@ -786,10 +772,9 @@ mod tests {
         unsafe { core::mem::MaybeUninit::<device>::zeroed().assume_init() }
     }
 
-    /// A device whose backend reports `nr_zones` synthetic zones of
-    /// `zone_size` bytes and holds no descriptors. A successful `open` would
-    /// leave the same fields behind, so the request paths can run without a
-    /// zoned block device.
+    /// A device whose backend reports `nr_zones` synthetic zones of `zone_size`
+    /// bytes and holds no descriptors, the fields a successful `open` leaves
+    /// behind, so request paths run without a zoned device.
     unsafe fn offline_backend(
         dev: &mut device,
         backend: &ZoneBackend,
@@ -811,9 +796,8 @@ mod tests {
             .collect();
     }
 
-    /// `O_CREAT` and `O_RDWR` on a file in the temporary directory, which is
-    /// all `zone_do_rw` needs to run a real transfer. `tag` keeps the tests
-    /// that run in parallel off each other's file.
+    /// `O_CREAT | O_RDWR` on a temp file, all `zone_do_rw` needs for a real
+    /// transfer. `tag` keeps parallel tests off each other's file.
     unsafe fn scratch_file(tag: &str) -> (CString, c_int) {
         let path = std::env::temp_dir().join(format!("ftl-zone-test-{}-{tag}", std::process::id()));
         let path =
@@ -861,10 +845,9 @@ mod tests {
             let missing = CString::new("/nonexistent/ftl-zone-device").unwrap();
             let ops = &*(*dev).d_op;
 
-            // libzbd reports a device that is not a zoned block device as -1
-            // with `errno` set, and C turns that into `-errno` (`zone.c:57`).
-            // The code itself comes from libzbd's own error logging, so only
-            // the sign is stable, on both sides.
+            // libzbd reports a non-zoned device as -1 with `errno` set, and C
+            // turns that into `-errno` (`zone.c:57`). The code comes from
+            // libzbd's own logging, so only the sign is stable on both sides.
             let open = ops.open.unwrap();
             assert!(open(dev, missing.as_ptr(), libc::O_RDWR) < 0);
             // C's `exception:` path runs `zone_close`, which releases the
@@ -1175,17 +1158,16 @@ mod tests {
     }
 
     /// The emulator's own calls, apart from the counter the unit test reads, so
-    /// a run that includes the ignored test cannot mix the two (#124).
+    /// a run including the ignored test cannot mix the two (#124).
     static EMULATOR_END_RQ_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn count_emulator_end_rq(_request: *mut device_request) {
         EMULATOR_END_RQ_CALLS.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The emulated-device routine the issue asks for. It is ignored by
-    /// default because it needs a zoned block device: `make zone-smoke` loads
-    /// the `null_blk` emulator and runs this test. Without the emulator it
-    /// prints why and returns, so a developer can run the whole suite.
+    /// The emulated-device routine the issue asks for. Ignored by default: it
+    /// needs a zoned device, which `make zone-smoke` loads with `null_blk`.
+    /// Without the emulator it prints why and returns, so the whole suite runs.
     #[test]
     #[ignore = "needs the null_blk emulator, run `make zone-smoke`"]
     fn emulator_writes_reads_and_resets_a_zone() {
@@ -1346,14 +1328,12 @@ mod tests {
             assert_eq!(u32::from_ne_bytes(page[..4].try_into().unwrap()), lpn);
         }
 
-        // The zone state libzbd reports: zone 0 is full and sequential-write
-        // required, the rest are empty. A full zone's write pointer is not
-        // applicable, and the drivers do not agree on how to say that. `zloop`
-        // reports `ULLONG_MAX` (`zloop_mark_full`, `drivers/block/zloop.c`).
-        // `null_blk` reports the end of the zone. libzbd scales either by the
-        // sector size. So the check here is the condition, and the write
-        // pointer is checked after the reset below, where it is a plain byte
-        // offset.
+        // Zone 0 is full and sequential-write required, the rest empty. A full
+        // zone's write pointer is not applicable and drivers disagree: `zloop`
+        // reports `ULLONG_MAX` (`zloop_mark_full`, `drivers/block/zloop.c`),
+        // `null_blk` reports the end of the zone, and libzbd scales either by
+        // sector size. So check the condition here, and the write pointer after
+        // the reset below, where it is a plain byte offset.
         let (zones, reported, probe) = list_zones(path);
         let listed = zones_slice(zones, reported);
         assert_eq!(listed[0].cond, ZBD_ZONE_COND_FULL);
@@ -1381,12 +1361,11 @@ mod tests {
         request.paddr = device_address::from(0u32);
         assert_eq!((ops.write.unwrap())(dev, request.as_ptr()), PAGE as isize);
 
-        // The reset rewound the zone and the write moved it by one page. The
-        // page is not read back a second time. The emulated device backs its
-        // zones with regular files and serves the buffered read descriptor the
-        // pages it cached before the reset, so a read of the page just written
-        // returns the pre-reset content. A real zoned device has no such cache,
-        // and the data path is checked by the read back above.
+        // The reset rewound the zone and the write moved it one page. The page
+        // is not read back again: the emulator backs its zones with regular
+        // files and serves the pre-reset cache, so reading it now would return
+        // stale content. A real device has no such cache, and the data path is
+        // checked by the read back above.
         let (zones, reported, probe) = list_zones(path);
         let listed = zones_slice(zones, reported);
         assert_eq!(listed[0].wp, listed[0].start + PAGE as u64);

@@ -1,29 +1,27 @@
 //! Page FTL interface bridge, ported from `ftl/page/page-interface.c`.
 //!
-//! C's `__page_fops` installs one operation per flash hook, and the page FTL
-//! reaches its own state through `flash->f_private`. [`PAGE_FOPS`] is that
-//! table, and the five functions above it are C's `page_ftl_*_interface` entry
-//! points. Every one of them casts `f_private` back to [`PageFtl`]
-//! (`page_ftl_of`) and then drives the native paths in
+//! [`PAGE_FOPS`] is C's `__page_fops`, one operation per flash hook. The page
+//! FTL reaches its state through `flash->f_private`. The five functions above
+//! the table are C's `page_ftl_*_interface` entry points, each casting
+//! `f_private` back to [`PageFtl`] (`page_ftl_of`) then driving
 //! [`crate::ftl::page_core`] and [`crate::ftl::page_gc`].
 //!
 //! [`ffi_page_ftl_module_init`] and [`ffi_page_ftl_module_exit`] are C's
-//! `page_ftl_module_init` and `page_ftl_module_exit`. The module dispatch table
-//! in [`crate::module`] runs that pair: init installs [`PAGE_FOPS`], allocates
-//! the page FTL and brings up the device module the flag word names. Exit
-//! closes the FTL, releases it and tears the device module down.
+//! `page_ftl_module_init` and `page_ftl_module_exit`, run by the dispatch in
+//! [`crate::module`]. Init installs [`PAGE_FOPS`], allocates the FTL and
+//! brings up the device module the flag word names. Exit closes, releases and
+//! tears it down.
 //!
-//! The read and write entry points are the reason this layer exists. They split
-//! the user buffer into one page sized request per page the buffer touches. The
-//! first and last request of a transfer that does not start or end on a page
-//! boundary are therefore partial, and each request is submitted and completed
-//! on its own.
+//! The read and write entry points split the user buffer into one page sized
+//! request per page it touches, so a transfer not starting or ending on a page
+//! boundary submits a partial first and last request, each completed on its
+//! own.
 //!
-//! [`ffi_flash_write`] and [`ffi_flash_read`] drive the table the same way, for
-//! Rust callers. C has no such pair. Its callers reach through `f_op`
-//! themselves (`integration-test.c:95`, `benchmark.c:646`).
+//! [`ffi_flash_write`] and [`ffi_flash_read`] drive the same table for Rust
+//! callers. C has no such pair: its callers reach through `f_op` themselves
+//! (`integration-test.c:95`, `benchmark.c:646`).
 //!
-//! Deliberate deviations from C are listed in the [`crate::ftl`] module docs.
+//! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
@@ -39,8 +37,8 @@ use crate::{pr_debug, pr_err, pr_info};
 /// The page FTL a flash handle carries, C's
 /// `(struct page_ftl *)flash->f_private`.
 ///
-/// Reports `-EINVAL` for a missing handle or a handle without FTL state, where
-/// C returns the same code after logging.
+/// Reports `-EINVAL` for a missing handle or one without FTL state, as C does
+/// after logging.
 ///
 /// # Safety
 /// `flash` is `NULL` or a live handle whose `f_private` is a page FTL owned by
@@ -79,15 +77,14 @@ unsafe extern "C" fn page_ftl_open_interface(
 /// C's `page_ftl_write_interface`: write `count` bytes from `buffer` at
 /// `sector`.
 ///
-/// The buffer is split into one request per page, so a transfer that does not
-/// start or end on a page boundary submits a partial first and last request.
-/// Each request allocates its own [`Request`] and completes before the next one
-/// is built.
+/// The buffer is split into one request per page, so a transfer not starting or
+/// ending on a page boundary submits a partial first and last request. Each
+/// request allocates its own [`Request`] and completes before the next is
+/// built.
 ///
-/// The return value is C's, quirk included. A request that fails after an
+/// The return value is C's, quirk included: a request that fails after an
 /// earlier one succeeded returns the byte count written so far, not an error
-/// (`ftl/page/page-interface.c:119-125`, `:140-144`). See the deviations in
-/// [`crate::ftl`].
+/// (`ftl/page/page-interface.c:119-125`, `:140-144`). See [`crate::ftl`].
 ///
 /// # Safety
 /// `flash` is a live handle carrying an opened page FTL, and `buffer` points at
@@ -102,8 +99,8 @@ unsafe extern "C" fn page_ftl_write_interface(
         Ok(pgftl) => pgftl,
         Err(err) => return err as ssize_t,
     };
-    // Hold C's `pgftl->mutex` for the whole transfer, the way the native write
-    // path expects the exclusive borrow to be held.
+    // Hold C's `pgftl->mutex` for the whole transfer, as the native write path
+    // expects.
     // SAFETY: `pgftl` came from `page_ftl_of` and the handle owns it while open.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     let pgftl = lock.get();
@@ -181,17 +178,15 @@ unsafe extern "C" fn page_ftl_write_interface(
 /// The buffer is split the same way the write path splits it, one request per
 /// page with a partial first and last request.
 ///
-/// C stages every chunk through a page sized `malloc` and copies it out of
-/// there (`ftl/page/page-interface.c:200-205`, `:241`). The port hands the
-/// caller's buffer to the read path directly, because
+/// C stages every chunk through a page sized `malloc` and copies out of it
+/// (`ftl/page/page-interface.c:200-205`, `:241`). The port hands the caller's
+/// buffer to the read path directly, because
 /// [`crate::ftl::page_read::read_page`] already stages the device read in its
-/// own scratch page and copies the requested subrange into the request's
-/// buffer.
+/// own scratch page and copies the subrange into the request's buffer.
 ///
-/// The read interface reports `-ENOMEM` when it cannot allocate the per chunk
-/// request (`ftl/page/page-interface.c:222-227`). Every other failure reports
-/// `-EINVAL`, whatever the read path returned (`:236-239`), which is what C's
-/// interface does.
+/// Reports `-ENOMEM` when the per chunk request cannot be allocated
+/// (`ftl/page/page-interface.c:222-227`). Every other failure reports
+/// `-EINVAL`, whatever the read path returned (`:236-239`), as C does.
 ///
 /// # Safety
 /// `flash` is a live handle carrying an opened page FTL, and `buffer` points at
@@ -286,11 +281,11 @@ unsafe extern "C" fn page_ftl_close_interface(flash: *mut flash_device) -> c_int
 /// `PAGE_FTL_IOCTL_TRIM` collects every segment queued for garbage collection.
 /// Anything else reports `-EINVAL`.
 ///
-/// C declares this operation variadic (`include/flash.h:59-60`) and never reads
-/// a variadic argument. The two in-tree callers pass only the request
+/// C declares this variadic (`include/flash.h:59-60`) but never reads a
+/// variadic argument. The two in-tree callers pass only the request
 /// (`integration-test.rs:322`, `example/rw_example.rs:97`), so the Rust slot is
 /// narrowed to that shape and the command reaches the operation type safely.
-/// See the deviations in [`crate::ftl`].
+/// See [`crate::ftl`].
 ///
 /// # Safety
 /// `flash` is a live handle carrying an opened page FTL.
@@ -340,7 +335,7 @@ pub static PAGE_FOPS: flash_operations = flash_operations {
 ///
 /// The table is installed before anything can fail, as in C. A `NULL` flash
 /// handle reports `-EINVAL`, where C dereferences it. A failing device module
-/// leaves no FTL state on the handle and reports the device module's error.
+/// leaves no FTL state and reports its error.
 ///
 /// # Safety
 /// `flash` is `NULL` or a live handle from
@@ -362,9 +357,8 @@ pub unsafe extern "C" fn ffi_page_ftl_module_init(flash: *mut flash_device, flag
     let err = crate::device::ffi_device_module_init(flags, &mut dev, 0);
     if err != 0 {
         pr_err!("initialize the device module failed");
-        // C runs `page_ftl_module_exit`, which is a logged no-op while
-        // `f_private` is still NULL, and leaks the page FTL. The Box releases
-        // it here.
+        // C runs `page_ftl_module_exit`, a logged no-op while `f_private` is
+        // still NULL, and leaks the page FTL. The Box releases it here.
         return err;
     }
 
@@ -378,8 +372,8 @@ pub unsafe extern "C" fn ffi_page_ftl_module_init(flash: *mut flash_device, flag
 /// C's `page_ftl_module_exit`: close the page FTL, release it and tear the
 /// device module down.
 ///
-/// A `NULL` flash handle or a flash handle without a page FTL is a logged
-/// no-op that returns `0`, as in C.
+/// A `NULL` handle or one without a page FTL is a logged no-op returning `0`,
+/// as in C.
 ///
 /// # Safety
 /// `flash` is `NULL` or a live handle from [`ffi_page_ftl_module_init`].
@@ -417,7 +411,7 @@ pub unsafe extern "C" fn ffi_page_ftl_module_exit(flash: *mut flash_device) -> c
     0
 }
 
-/// Drive the flash handle's write operation, the call C spells
+/// Drive the flash handle's write operation, C's
 /// `flash->f_op->write(flash, buffer, count, offset)`.
 ///
 /// A `NULL` handle, a handle without an operations table and a table without a
@@ -447,7 +441,7 @@ pub unsafe extern "C" fn ffi_flash_write(
     }
 }
 
-/// Drive the flash handle's read operation, the call C spells
+/// Drive the flash handle's read operation, C's
 /// `flash->f_op->read(flash, buffer, count, offset)`.
 ///
 /// A `NULL` handle, a handle without an operations table and a table without a
@@ -490,8 +484,7 @@ mod tests {
     const FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
 
     /// Four segments of four pages: small enough that a multi page transfer
-    /// crosses several segment boundaries, and that every page of the region a
-    /// test writes fits.
+    /// crosses segment boundaries, and every page a test writes fits.
     const NR_SEGMENTS: usize = 4;
     const PAGES_PER_SEGMENT: usize = 4;
 
@@ -506,8 +499,8 @@ mod tests {
     /// A flash handle over the fixture's page FTL, the state C's
     /// `page_ftl_module_init` would have built.
     ///
-    /// The handle points into `f`, so `f` stays in place until the handle is
-    /// done. Tree Borrows re-tags a `Box`'s pointee when the fixture moves.
+    /// The handle points into `f`, so `f` stays put until the handle is done:
+    /// Tree Borrows re-tags a `Box`'s pointee when the fixture moves.
     fn flash_of(f: &mut Fixture) -> flash_device {
         f.pgftl.o_flags = FLAGS;
         flash_device {
@@ -568,9 +561,9 @@ mod tests {
         }
     }
 
-    /// The criterion inherited from Tasks 9 and 10: a buffer that starts mid
-    /// page, spans several segments and ends mid page, written and read through
-    /// the interface, with the assembled bytes asserted.
+    /// The Tasks 9 and 10 criterion: a buffer starting mid page, spanning
+    /// several segments and ending mid page, written and read through the
+    /// interface, with the assembled bytes asserted.
     #[test]
     fn interface_splits_a_multi_segment_transfer_at_page_boundaries() {
         let mut f = Fixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);

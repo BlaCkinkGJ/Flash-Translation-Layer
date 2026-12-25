@@ -1,17 +1,14 @@
-//! Logging facade over the [`log`] crate. The macros keep the `pr_info!`,
-//! `pr_warn!`, `pr_err!` and `pr_debug!` names from `include/log.h`, so Rust
-//! call sites match the C convention. With the `silent` cargo feature on, they
-//! expand to no-ops, C's `-DENABLE_LOG_SILENT` equivalent.
+//! Logging facade over the [`log`] crate. The macros keep the `include/log.h`
+//! names so Rust call sites match C. The `silent` feature no-ops them, C's
+//! `-DENABLE_LOG_SILENT` equivalent.
 //!
-//! `RUST_LOG` sets the level, e.g. `RUST_LOG=debug` enables `pr_debug!` in
-//! release. Output is one JSON object per line, Loki-compatible. Swap
-//! `env_logger` for a Loki / OpenTelemetry exporter later without touching
-//! call sites.
+//! `RUST_LOG` sets the level (`RUST_LOG=debug` enables `pr_debug!` in release).
+//! Output is one JSON object per line, Loki-compatible.
 
 use std::io::Write;
 
-/// Install `env_logger` with JSON output. Safe to call repeatedly.
-/// `try_init` no-ops after the first successful install.
+/// Install `env_logger` with JSON output. `try_init` no-ops after the first
+/// success, so repeated calls are safe.
 pub fn init() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format(json_format)
@@ -86,9 +83,8 @@ macro_rules! pr_err {
 #[macro_export]
 macro_rules! pr_err { ($($arg:tt)*) => {{ let _ = format_args!($($arg)*); }}; }
 
-/// `pr_debug!` is filtered by the `log` crate via `RUST_LOG=debug`.
-/// The macro itself is not gated by `debug_assertions`, so release
-/// builds with the right filter will see debug output.
+/// Filtered by the `log` crate via `RUST_LOG=debug`. Not gated by
+/// `debug_assertions`, so a release build with the filter sees debug output.
 #[macro_export]
 macro_rules! pr_debug {
     ($($arg:tt)*) => {{

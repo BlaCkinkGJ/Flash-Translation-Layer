@@ -1,18 +1,18 @@
 //! Page-level address mapping, ported from `ftl/page/page-map.c`.
 //!
-//! [`get_free_page`] hands out a physical page for the next write. It uses the
-//! same round-robin cursor (`pgftl->alloc_segnum`) and first-zero-bit scan as
-//! C. [`update_map`] writes one L2P entry. Both export an `ffi_`-prefixed
-//! raw-pointer entry point next to the native function the Rust callers use.
+//! [`get_free_page`] hands out a physical page for the next write, using C's
+//! round-robin cursor (`pgftl->alloc_segnum`) and first-zero-bit scan.
+//! [`update_map`] writes one L2P entry. Both export an `ffi_` entry point next
+//! to the native function.
 //!
 //! The free-page path mirrors C's `__ATOMIC_SEQ_CST` updates of
-//! `nr_free_pages` and `nr_valid_pages`, and its `find_first_zero_bit` scan. It
-//! keeps C's "skip and retry" behaviour when the free counter and the bitmap
-//! disagree. C logs a warning and moves to the next segment.
+//! `nr_free_pages` and `nr_valid_pages` and its `find_first_zero_bit` scan, and
+//! keeps C's "skip and retry" when the free counter and bitmap disagree: C
+//! logs a warning and moves to the next segment.
 //!
 //! The packed address mirrors C exactly:
 //! `paddr.format.block = (uint16_t)segnum` then `paddr.lpn |= page`, so the
-//! segment number truncates to 16 bits the same way C's cast does, and the low
+//! segment number truncates to 16 bits like C's cast, and the low
 //! (bus + chip + page) bits carry the page-within-segment index.
 
 use core::ffi::c_int;
@@ -26,13 +26,13 @@ use crate::{pr_err, pr_warn};
 
 /// C's `page_ftl_get_free_page`: pick the next free physical page.
 ///
-/// Starts at `pgftl.alloc_segnum` and walks every segment once, skipping bad
-/// segments and segments with no free pages. It then returns the first zero bit
-/// in the chosen segment's `use_bits` bitmap, marks the page used, decrements
-/// `nr_free_pages`, increments `nr_valid_pages`, and advances `alloc_segnum`.
-/// Returns `None` when nothing is free, where C returns a [`PADDR_EMPTY`] word.
-/// Take [`PageFtl`] with its mutex held. The function takes `&mut` because C
-/// reads `alloc_segnum` and the counters concurrently.
+/// Starts at `pgftl.alloc_segnum`, walks every segment once skipping bad
+/// segments and segments with no free pages, then returns the first zero bit in
+/// the chosen segment's `use_bits`, marks it used, decrements `nr_free_pages`,
+/// increments `nr_valid_pages`, and advances `alloc_segnum`. Returns `None`
+/// when nothing is free, where C returns a [`PADDR_EMPTY`] word. Takes `&mut`
+/// because C reads `alloc_segnum` and the counters concurrently, under
+/// [`PageFtl`]'s mutex.
 pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
     if pgftl.segments.is_empty() {
         pr_err!("fatal error detected: segment array is NULL");
@@ -263,7 +263,6 @@ mod tests {
         assert_eq!(third.block(), 2);
         assert_eq!(f.pgftl.alloc_segnum, 2);
 
-        // Every segment is full now.
         assert_eq!(get_free_page(&mut f.pgftl), None);
     }
 
@@ -340,11 +339,9 @@ mod tests {
         assert_eq!(addr.block(), 1);
         // Rust's find_first_zero_bit clamps to `size` and returns
         // BITS_NOT_FOUND, so the port warns, retries, and re-assigns
-        // alloc_segnum to the segment that supplied the page. It does not stay
-        // on the desynced segment 0. C's scan returns a bit at or past
-        // pages_per_segment here, hands out that out-of-range page from
-        // segment 0, and does not retry. See the deliberate deviation in
-        // `crate::ftl`.
+        // alloc_segnum to the segment that supplied the page. C's scan returns
+        // a bit at or past pages_per_segment, hands that out-of-range page from
+        // segment 0, and does not retry. See the deviation in `crate::ftl`.
         assert_eq!(f.pgftl.alloc_segnum, 1);
         // The desynced segment keeps its stale free-page counter, unlike C,
         // which decrements it for the out-of-range page.

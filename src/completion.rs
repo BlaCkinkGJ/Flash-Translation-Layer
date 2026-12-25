@@ -1,15 +1,11 @@
 //! The handshake between an I/O completion callback and the thread waiting on
-//! it, in one place so the Loom model can drive the code that ships.
+//! it, kept here so the Loom model drives the production code.
 //!
 //! A request carries its own mutex, condition variable and finished word,
-//! because C reads them directly (`struct device_request` in
-//! `include/device.h`). [`Completion`] is what the protocol needs, [`finish`]
-//! and [`wait`] are the protocol, and [`RawCompletion`] is the pthread form C
-//! and Rust share.
-//!
-//! Under `cfg(loom)` the model tests at the bottom instantiate the same
-//! [`finish`] and [`wait`] over Loom primitives, so the interleavings Loom
-//! explores are the ones that run in production, not a copy of them.
+//! because C reads them directly (`struct device_request` in `include/device.h`).
+//! [`Completion`] is what the protocol needs, [`finish`] and [`wait`] are the
+//! protocol, and [`RawCompletion`] is the pthread form. Under `cfg(loom)` the
+//! tests below run the same [`finish`] and [`wait`] over Loom primitives.
 
 /// The lock, the condition variable and the finished word of one request.
 pub trait Completion {
@@ -35,12 +31,8 @@ pub trait Completion {
 }
 
 /// Signal the waiter, then mark the request finished, under the lock. C's
-/// `page_ftl_read_end_rq` does exactly this (`ftl/page/page-read.c:36-41`).
-/// The write callback only frees its scratch page, and nothing waits on a
-/// write.
-///
-/// The signal is skipped when the request is already finished, so a second
-/// callback cannot lose a wakeup a waiter still needs.
+/// `page_ftl_read_end_rq` does this (`ftl/page/page-read.c:36-41`). The signal
+/// is skipped when already finished, so a second callback cannot lose a wakeup.
 pub fn finish<C: Completion>(completion: &C) {
     let guard = completion.lock();
     if !completion.finished() {
@@ -60,10 +52,9 @@ pub fn wait<C: Completion>(completion: &C) {
     completion.unlock(guard);
 }
 
-/// The operations of [`Completion`] on a C-visible [`device_request`], whose
-/// mutex and condition variable are pthread types laid out by C. The pointer is
-/// crate visible, so safe code outside the crate cannot build one around an
-/// arbitrary address.
+/// [`Completion`] over a C-visible [`device_request`], whose pthread types C
+/// laid out. The pointer is crate visible, so safe code outside cannot build
+/// one around an arbitrary address.
 ///
 /// [`device_request`]: crate::device::device_request
 pub struct RawCompletion(pub(crate) *mut crate::device::device_request);
