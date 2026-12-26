@@ -30,6 +30,15 @@ geometry:
     block_bits: 19
     page_size: 8192
 
+  # The file-backed persistent device: 64 blocks of 2048 pages (16MiB each)
+  # with 8192 byte pages, stored sparsely in a 1GiB file.
+  file:
+    bus_bits: 2
+    chip_bits: 2
+    page_bits: 7
+    block_bits: 6
+    page_size: 8192
+
   # The zoned build. A segment is 2^5 pages * 2^3 bus * 2^3 chips.
   zone:
     bus_bits: 3

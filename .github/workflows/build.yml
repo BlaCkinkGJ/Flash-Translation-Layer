@@ -95,6 +95,13 @@ jobs:
     # feature's code is exercised.
     - name: cargo test --lib --features bluedbm
       run: cargo test --lib --features bluedbm
+    # The no-journal feature replaces journal entry points with no-ops and
+    # skips checkpoint writes for volatile benchmark runs. The lib tests cover
+    # the no-recovery path, and clippy checks every target in that build.
+    - name: cargo test --lib --features no-journal
+      run: cargo test --lib --features no-journal
+    - name: cargo clippy --all-targets --features no-journal
+      run: cargo clippy --all-targets --features no-journal -- -D warnings
     - name: cargo build --lib --features raspberry
       run: cargo build --lib --features raspberry
     - name: cargo build --features silent
@@ -257,7 +264,7 @@ jobs:
 
   # The NBD front end is behind the `nbd` feature, which no other job builds.
   # The runner needs the NBD driver and root to attach `/dev/nbd0`, format it
-  # with ext4, mount it, and check the checkpoint saved on a clean SIGTERM.
+  # with ext4, mount it, and check the file-backed store after a clean SIGTERM.
   nbd:
     runs-on: ubuntu-latest
     steps:
@@ -281,14 +288,14 @@ jobs:
         sudo chmod 666 /dev/nbd0
     - name: build, test and lint nbd-ftl
       run: |
-        cargo build --features nbd --bin nbd-ftl
-        cargo test --features nbd --bin nbd-ftl
-        cargo clippy --all-targets --features nbd -- -D warnings
+        cargo build --features 'nbd file' --bin nbd-ftl
+        cargo test --features 'nbd file' --bin nbd-ftl
+        cargo clippy --all-targets --features 'nbd file' -- -D warnings
     - name: NBD ext4 smoke
       run: |
         set -euo pipefail
         dir=$(mktemp -d)
-        sudo sh -c 'echo $$ > "$1"; exec "$2" -n "$3" /dev/nbd0' _ \
+        sudo sh -c 'echo $$ > "$1"; exec "$2" -d file -n "$3" /dev/nbd0' _ \
           "$dir/pid" "$PWD/target/debug/nbd-ftl" "$dir/state" \
           >"$dir/nbd.log" 2>&1 &
         sudo_pid=$!
@@ -316,4 +323,4 @@ jobs:
         sudo umount "$dir/mnt"
         sudo kill -TERM "$(cat "$dir/pid")"
         wait "$sudo_pid"
-        test -s "$dir/state.ckpt"
+        test -s "$dir/state"

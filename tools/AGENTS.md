@@ -11,8 +11,8 @@ in [docs/orchestrator.md](../docs/orchestrator.md).
 
 `ftl.yaml` keeps the page FTL's tuning under `tuning.page_ftl`: `cache_pages`
 is the read-cache capacity and zero disables the cache, and the `gc_*` values
-are its GC ratios. One geometry section per backend (`ramdisk`, `zone`,
-`bluedbm`, `raspberry`, `default`) follows.
+are its GC ratios. One geometry section per backend (`ramdisk`, `file`,
+`zone`, `bluedbm`, `raspberry`, `default`) follows.
 `make config` regenerates `src/ftl_config.rs` and `include/ftl-config.h`, both
 committed so `cargo build` needs no Python. `make check-config` fails with a
 diff when either is stale and runs the generator's tests. A `USE_*_DEVICE`

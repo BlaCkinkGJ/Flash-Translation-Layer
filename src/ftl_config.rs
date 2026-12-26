@@ -7,11 +7,14 @@
 // values. Name that mistake here instead of a duplicate-item
 // error that hides it.
 #[cfg(any(
+    all(feature = "file", feature = "zone"),
+    all(feature = "file", feature = "bluedbm"),
+    all(feature = "file", feature = "raspberry"),
     all(feature = "zone", feature = "bluedbm"),
     all(feature = "zone", feature = "raspberry"),
     all(feature = "bluedbm", feature = "raspberry")
 ))]
-compile_error!("enable at most one of zone, bluedbm and raspberry");
+compile_error!("enable at most one of file, zone, bluedbm and raspberry");
 
 // The page FTL's read-through cache capacity.
 /// Maximum number of page buffers kept by the clean page cache.
@@ -32,6 +35,10 @@ pub const PAGE_FTL_GC_THRESHOLD: f64 = 0.2;
 // header's FTL_BACKEND_* arms.
 
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
+/// `file` section.
+#[cfg(feature = "file")]
+pub const DEVICE_NR_BUS_BITS: u32 = 2;
+/// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
 /// `zone` section.
 #[cfg(feature = "zone")]
 pub const DEVICE_NR_BUS_BITS: u32 = 3;
@@ -45,9 +52,18 @@ pub const DEVICE_NR_BUS_BITS: u32 = 3;
 pub const DEVICE_NR_BUS_BITS: u32 = 1;
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
 /// `ramdisk` section.
-#[cfg(not(any(feature = "zone", feature = "bluedbm", feature = "raspberry")))]
+#[cfg(not(any(
+    feature = "file",
+    feature = "zone",
+    feature = "bluedbm",
+    feature = "raspberry"
+)))]
 pub const DEVICE_NR_BUS_BITS: u32 = 2;
 
+/// `DEVICE_NR_CHIPS_BITS`: chip (way) address bits, from `ftl.yaml`'s
+/// `file` section.
+#[cfg(feature = "file")]
+pub const DEVICE_NR_CHIPS_BITS: u32 = 2;
 /// `DEVICE_NR_CHIPS_BITS`: chip (way) address bits, from `ftl.yaml`'s
 /// `zone` section.
 #[cfg(feature = "zone")]
@@ -62,9 +78,18 @@ pub const DEVICE_NR_CHIPS_BITS: u32 = 3;
 pub const DEVICE_NR_CHIPS_BITS: u32 = 1;
 /// `DEVICE_NR_CHIPS_BITS`: chip (way) address bits, from `ftl.yaml`'s
 /// `ramdisk` section.
-#[cfg(not(any(feature = "zone", feature = "bluedbm", feature = "raspberry")))]
+#[cfg(not(any(
+    feature = "file",
+    feature = "zone",
+    feature = "bluedbm",
+    feature = "raspberry"
+)))]
 pub const DEVICE_NR_CHIPS_BITS: u32 = 2;
 
+/// `DEVICE_NR_PAGES_BITS`: page address bits, from `ftl.yaml`'s
+/// `file` section.
+#[cfg(feature = "file")]
+pub const DEVICE_NR_PAGES_BITS: u32 = 7;
 /// `DEVICE_NR_PAGES_BITS`: page address bits, from `ftl.yaml`'s
 /// `zone` section.
 #[cfg(feature = "zone")]
@@ -79,9 +104,18 @@ pub const DEVICE_NR_PAGES_BITS: u32 = 7;
 pub const DEVICE_NR_PAGES_BITS: u32 = 4;
 /// `DEVICE_NR_PAGES_BITS`: page address bits, from `ftl.yaml`'s
 /// `ramdisk` section.
-#[cfg(not(any(feature = "zone", feature = "bluedbm", feature = "raspberry")))]
+#[cfg(not(any(
+    feature = "file",
+    feature = "zone",
+    feature = "bluedbm",
+    feature = "raspberry"
+)))]
 pub const DEVICE_NR_PAGES_BITS: u32 = 7;
 
+/// `DEVICE_NR_BLOCKS_BITS`: block address bits, from `ftl.yaml`'s
+/// `file` section.
+#[cfg(feature = "file")]
+pub const DEVICE_NR_BLOCKS_BITS: u32 = 6;
 /// `DEVICE_NR_BLOCKS_BITS`: block address bits, from `ftl.yaml`'s
 /// `zone` section.
 #[cfg(feature = "zone")]
@@ -96,9 +130,18 @@ pub const DEVICE_NR_BLOCKS_BITS: u32 = 19;
 pub const DEVICE_NR_BLOCKS_BITS: u32 = 24;
 /// `DEVICE_NR_BLOCKS_BITS`: block address bits, from `ftl.yaml`'s
 /// `ramdisk` section.
-#[cfg(not(any(feature = "zone", feature = "bluedbm", feature = "raspberry")))]
+#[cfg(not(any(
+    feature = "file",
+    feature = "zone",
+    feature = "bluedbm",
+    feature = "raspberry"
+)))]
 pub const DEVICE_NR_BLOCKS_BITS: u32 = 19;
 
+/// `DEVICE_PAGE_SIZE`: device page size in bytes, from `ftl.yaml`'s
+/// `file` section.
+#[cfg(feature = "file")]
+pub const DEVICE_PAGE_SIZE: usize = 8192;
 /// `DEVICE_PAGE_SIZE`: device page size in bytes, from `ftl.yaml`'s
 /// `zone` section.
 #[cfg(feature = "zone")]
@@ -113,5 +156,10 @@ pub const DEVICE_PAGE_SIZE: usize = 8192;
 pub const DEVICE_PAGE_SIZE: usize = 2048;
 /// `DEVICE_PAGE_SIZE`: device page size in bytes, from `ftl.yaml`'s
 /// `ramdisk` section.
-#[cfg(not(any(feature = "zone", feature = "bluedbm", feature = "raspberry")))]
+#[cfg(not(any(
+    feature = "file",
+    feature = "zone",
+    feature = "bluedbm",
+    feature = "raspberry"
+)))]
 pub const DEVICE_PAGE_SIZE: usize = 8192;

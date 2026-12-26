@@ -15,14 +15,14 @@ operation at a time.
 Three things follow from that, and they explain most of the code:
 
 - **The mapping table is the whole state.** `PageFtl::trans_map` holds one
-  `u32` physical address per logical page (`src/ftl/mod.rs:452`), plus one
+  `u32` physical address per logical page (`src/ftl/mod.rs:389`), plus one
   terminator slot, because `map_size` adds one entry before it converts bytes
-  to slots (`:505`, `:507`). `PADDR_EMPTY` means "not mapped"
+  to slots (`:460`, `:462`). `PADDR_EMPTY` means "not mapped"
   (`src/device/mod.rs:82`).
 - **A NAND page is programmed once between erases.** An overwrite therefore
   reads the page the LPN currently maps to, splices the new bytes into a copy,
   writes that copy to a free page, and invalidates the old mapping
-  (`src/ftl/page_write.rs:125`, `:245`, `:71`). The old page stays on the
+  (`src/ftl/page_write.rs:141`, `:151`, `:92`). The old page stays on the
   device until its segment is erased. A partial write prepares its page in a
   per-worker reusable buffer, but still programs the whole physical page, so a
   4K write to an 8K page costs one 8K program and doubles the physical bytes
@@ -37,8 +37,9 @@ Three things follow from that, and they explain most of the code:
 Two layers plus helpers implement this. The device layer owns the backend
 vtable and the geometry. The FTL layer owns the mapping, the allocator, the
 collector and the C-facing bridge. `bits` and `log` are the helpers both
-layers call, `crc32` serves the checkpoint, `list` and `lru` are exported for
-C alone, and the `ffi_` functions are the C ABI boundary.
+layers call, `crc32` serves the on-device journal and checkpoints, `list` and
+`lru` are exported for C alone, and the `ffi_` functions are the C ABI
+boundary.
 
 ## 2. Module map
 
@@ -48,7 +49,7 @@ flowchart TD
     module["module"]
     flash["flash"]
     ftl["ftl: the page FTL modules"]
-    device["device plus ramdisk, zone, bluedbm, raspberry"]
+    device["device plus ramdisk, file, zone, bluedbm, raspberry"]
     bits["bits"]
     crc["crc32"]
     log["log"]
@@ -76,16 +77,15 @@ flowchart TD
 - `flash` is a three-field handle: the installed vtable, the submodule's
   private data and its teardown (`src/flash.rs:44`). It does no I/O itself.
 - `ftl` holds the state and all the policy. `page_core` owns the lifecycle,
-  the checkpoint and the request dispatch (`src/ftl/page_core.rs:211`).
-  `page_read` and `page_write` are the two data paths, `page_gc` the
-  collector, `page_map` the allocator and the single-entry map write
-  (`src/ftl/page_map.rs:36`, `:108`), and `page_interface` the bridge that
-  installs `PAGE_FOPS` and splits caller buffers into page requests
-  (`src/ftl/page_interface.rs:325`). `page_cache` is the clean read-through
-  cache: `page_read` fills it on a miss and `page_map::update_map` invalidates
-  the LPN it changes. Its capacity is `PAGE_FTL_CACHE_PAGES`, generated from
-  `tuning.page_ftl.cache_pages` in `ftl.yaml`, capped to the device's logical
-  page count, and zero disables it.
+  recovery and request dispatch, `journal` owns the on-device record framing,
+  checkpoint slots, replay and compaction, `page_read` and `page_write` are
+  the two data paths, `page_gc` the collector, `page_map` the allocator and
+  the single-entry map write, and `page_interface` the bridge that installs
+  `PAGE_FOPS` and splits caller buffers into page requests. `page_cache` is
+  the clean read-through cache: `page_read` fills it on a miss and
+  `page_map::update_map` invalidates the LPN it changes. Its capacity is
+  `PAGE_FTL_CACHE_PAGES`, generated from `tuning.page_ftl.cache_pages` in
+  `ftl.yaml`, capped to the device's logical page count, and zero disables it.
 - `device` owns the `#[repr(C)]` mirrors, the backend vtable, the request
   allocation pair and the geometry accessors (`src/device/mod.rs:396`,
   `:442`). The backend table is `SUBMODULE_INIT` there too, with the ramdisk
@@ -93,7 +93,8 @@ flowchart TD
   (`src/device/mod.rs:625`).
 - `bits` supplies the bitmap primitives the allocator and the GC queue use
   (`src/ftl/page_map.rs:22`, `src/ftl/page_gc.rs:33`).
-- `crc32` is used only by the checkpoint (`src/ftl/page_core.rs:37`).
+- `crc32` is used only by the on-device journal and checkpoints
+  (`src/ftl/journal/codec.rs:216`).
 - `log` backs the `pr_*!` macros every module calls.
 - `list` and `lru` are exported for C consumers and are not called from any
   FTL path. Nothing under `src/ftl/` names either module.
@@ -269,23 +270,40 @@ path (`:214`). The write path's invalidation unlinks the LPN from the victim,
 which is what advances the walk. `segment_erase` then sends one erase request
 to the backend (`:93`), and `segment_data_init` resets the free count, the
 valid count, the bitmap and the list before `gc_seg_bits` is cleared
-(`src/ftl/page_core.rs:151`, `src/ftl/page_gc.rs:265`).
+(`src/ftl/page_core.rs:151`, `src/ftl/page_gc.rs:257`).
 
-The checkpoint fits at the lifecycle boundary, not in the pass. `close` joins
-the collector and then writes `<device name>.ckpt`: magic, version,
-`alloc_segnum`, the device geometry, the entry count, a CRC32 over header and
-body, the whole L2P table, and one free page count per segment
-(`src/ftl/page_core.rs:328`, `:801`). `open` loads it back before spawning the
-collector and rebuilds each segment's `use_bits` from the free counts, not
-from the mapping, so an invalidated but still programmed page is not handed
-out twice (`:415`, `:550`). A file that fails any check is ignored and the
-mapping starts empty. A collector that panicked makes the join fail, and
-`close` deletes the checkpoint instead of writing one (`:830`).
+Durability lives in the trailing device segments: two alternating checkpoint
+slots and one append-only journal segment (`src/ftl/journal.rs:3`). A slot
+spans as many segments as its mapping body needs, one for ramdisk and file,
+two for bluedbm and three for raspberry. User allocation, GC and the L2P table
+stop at `user_segments`, so the default 64 segment ramdisk gives up 48 MiB of
+its 1 GiB. Each journal record occupies one page and carries magic, version, a
+sequence number, a kind, a payload length and a CRC32. A page write appends a
+claim record and flushes, programs the data page and flushes, then appends a
+commit record and flushes (`src/ftl/page_write.rs:229`). GC appends erase
+begin, erases and flushes, resets the segment, then appends erase done
+(`src/ftl/page_gc.rs:247`). [Journal and checkpoints](journal.md) covers the
+record formats, slot layout and recovery flow. A `no-journal` build replaces
+the journal entry points with no-ops and provides no recovery guarantee.
+
+`open` loads the newest valid checkpoint, replays the complete journal prefix
+after it and discards an incomplete tail before spawning the collector
+(`src/ftl/journal.rs:104`). Recovery rebuilds each segment's `use_bits` from
+the free counts, resolves an interrupted erase, and rejects a corrupt
+checkpoint or mid-journal corruption instead of starting empty. `close` joins
+the collector and compacts the journal into the inactive checkpoint slot
+before erasing the journal. A panicked collector leaves the durable journal
+untouched for the next `open` (`src/ftl/page_core.rs:449`).
+
+The device vtable gained a `flush` entry. Ramdisk is a no-op, zone calls
+`fsync` on its write descriptor, and bluedbm and raspberry return success
+without a barrier because their libraries expose none, so those two backends
+stay outside the power-loss guarantee.
 
 One consequence worth naming: when `do_gc` fails after `pick_gc_target`, the
 segment has already left `gc_list` and its `gc_seg_bits` bit is still set, so
-invalidation will not queue it again (`src/ftl/page_gc.rs:255`, `:262`). The
-segment stays stranded until the next `open`.
+invalidation will not queue it again. Recovery rebuilds the queue from the
+free and valid counts, so the next `open` queues the stranded segment.
 
 ## 6. Data structures and the lock
 
@@ -294,24 +312,24 @@ Every field lives in `PageFtl` or `PageFtlSegment`, both in
 
 | Structure | Line | Holds | Guarded by |
 | --- | --- | --- | --- |
-| `trans_map` | 382 | one `u32` PADDR per LPN | `PageFtlLock` |
-| `alloc_segnum` | 384 | round-robin cursor | `PageFtlLock` |
-| `segments` | 386 | one segment per block | `PageFtlLock` |
-| `mutex` | 392 | the FTL lock itself | n/a |
-| `gc_thread` | 395 | collector handle | n/a |
-| `gc_list` | 399 | queued segments, head first | `PageFtlLock` |
-| `gc_seg_bits` | 401 | segments already queued | `PageFtlLock` |
-| `cache` | 404 | clean read-through page cache | `PageFtlLock` |
-| `checkpoint` | 409 | path `close` writes to | open and close only |
-| `nr_free_pages` | 324 | free pages in a segment | `AtomicI32` |
-| `nr_valid_pages` | 326 | live pages in a segment | `AtomicI32` |
-| `use_bits` | 328 | programmed pages | `PageFtlLock` |
-| `lpn_list` | 330 | LPNs, oldest first | `PageFtlLock` |
+| `trans_map` | 389 | one `u32` PADDR per LPN | `PageFtlLock` |
+| `alloc_segnum` | 391 | round-robin cursor | `PageFtlLock` |
+| `segments` | 393 | one segment per block | `PageFtlLock` |
+| `mutex` | 399 | the FTL lock itself | n/a |
+| `gc_thread` | 402 | collector handle | n/a |
+| `gc_list` | 406 | queued segments, head first | `PageFtlLock` |
+| `gc_seg_bits` | 408 | segments already queued | `PageFtlLock` |
+| `cache` | 411 | clean read-through page cache | `PageFtlLock` |
+| `reserved_segments` | 415 | journal and checkpoint segment count | open only |
+| `journal` | 417 | on-device journal cursor and slot state | `PageFtlLock` |
+| `nr_free_pages` | 331 | free pages in a segment | `AtomicI32` |
+| `nr_valid_pages` | 333 | live pages in a segment | `AtomicI32` |
+| `use_bits` | 335 | programmed pages | `PageFtlLock` |
+| `lpn_list` | 337 | LPNs, oldest first | `PageFtlLock` |
 
-`open` builds and restores these before the collector exists, and `close`
-takes the collector handle under the mutex and tears the rest down after the
-join, so the checkpoint restore and teardown paths run without the lock
-(`src/ftl/mod.rs:573-590`).
+`open` recovers the mapping and segment state before the collector exists,
+and `close` takes the collector handle under the mutex and tears the rest down
+after the join, so recovery and teardown paths run without the lock.
 
 Two details that the comments make easy to get wrong:
 
@@ -319,16 +337,15 @@ Two details that the comments make easy to get wrong:
   page, and that is the end the GC walk reads (`src/ftl/mod.rs:400`,
   `src/ftl/page_gc.rs:215`).
 - `nr_free_pages` is not decremented on invalidation, only on allocation, and
-  it is reset by the erase. That is why the checkpoint can rebuild `use_bits`
-  from it: programmed pages are the prefix below the free count
-  (`src/ftl/page_core.rs:550`).
+  it is reset by the erase. Recovery rebuilds `use_bits` from it: programmed
+  pages are the prefix below the free count (`src/ftl/journal/recovery.rs:303`).
 
 ## 7. Concurrency model
 
 There is exactly one FTL lock. `PageFtl::mutex` is a `Box<Mutex<()>>` on its
 own allocation, so taking it never writes inside the FTL allocation another
 thread borrows. `PageFtlLock` takes it and returns the exclusive `&mut
-PageFtl` borrow behind it (`src/ftl/mod.rs:371`, `:491`, `:532`). The borrow
+PageFtl` borrow behind it (`src/ftl/mod.rs:399`, `:523`, `:535`). The borrow
 alone would not exclude a second caller, because both callers reach the same
 structure through a raw pointer, so the mutex is what makes the borrow
 exclusive.
@@ -337,7 +354,7 @@ The one global lock stays, so serial throughput is the intended ceiling for
 now (Issue #164). A write holds the same borrow the collector and checkpoint
 use while it programs the device, so a narrower lock would have to track pages
 in flight. To keep the handoff cheap, `PageFtlLock` spins on `try_lock` for
-`SPIN_ATTEMPTS` rounds before parking (`src/ftl/mod.rs:517`, `:532`).
+`SPIN_ATTEMPTS` rounds before parking (`src/ftl/mod.rs:549`, `:565`).
 
 Ten sites acquire it. The operation sites hold it for a whole operation and
 `close` takes it only to pull the collector handle:
@@ -346,29 +363,28 @@ Ten sites acquire it. The operation sites hold it for a whole operation and
   and `page_ftl_ioctl_interface` (`src/ftl/page_interface.rs:105`, `:212`,
   `:300`), each for the entire multi-page transfer
 - the `ffi_` entry points of read, write and GC (`src/ftl/page_read.rs:285`,
-  `src/ftl/page_write.rs:347`, `src/ftl/page_gc.rs:326`)
+  `src/ftl/page_write.rs:353`, `src/ftl/page_gc.rs:309`, `:331`)
 - the dispatch entry point `ffi_page_ftl_submit_request`
-  (`src/ftl/page_core.rs:845`)
+  (`src/ftl/page_core.rs:518`)
 - one turn of the collector thread, taken around the whole pass
-  (`src/ftl/page_core.rs:299`)
+  (`src/ftl/page_core.rs:263`)
 - `close`, to take the collector handle out of the field
-  (`src/ftl/page_core.rs:789`)
+  (`src/ftl/page_core.rs:449`)
 
-`page_core::open` runs the segment and checkpoint setup before the collector
-exists, then writes the handle and checkpoint path under that lock. `close`
-takes the handle under the lock, releases it, joins the collector, and tears
-the rest down after the join (`src/ftl/page_core.rs:639`, `:781`).
+`page_core::open` runs recovery before the collector exists, initializes the
+page cache, then writes the collector handle under that lock. `close` takes
+the handle under the lock, releases it, joins the collector, and tears the
+rest down after the join (`src/ftl/page_core.rs:352`, `:449`).
 
 A poisoned lock is recovered, not propagated. `lock_recover` logs and takes
 the guarded state back, because a collector panic must not turn into a panic
-in every later caller (`src/ftl/mod.rs:545`). The mapping a panicked pass may
-have torn is handled by `close` deleting the checkpoint, as above.
+in every later caller (`src/ftl/mod.rs:564`). A panicked pass skips compaction
+on close, and the next `open` replays the durable journal instead.
 
 Where atomics and pthread primitives actually appear:
 
 - `nr_free_pages` and `nr_valid_pages` are `AtomicI32`, read and updated with
-  `SeqCst` by the allocator, invalidation, the GC victim pick and the
-  checkpoint restore (`src/ftl/page_map.rs:90`, `src/ftl/page_gc.rs:70`).
+  `SeqCst` by the allocator, invalidation, the GC victim pick and recovery.
 - The collector's stop request is a process-wide `static
   Mutex<Option<HashSet<usize>>>` keyed by FTL address, so one FTL's close
   stops only its own thread (`src/ftl/page_core.rs:63`).
@@ -400,12 +416,13 @@ Three cargo targets sit beside the library:
 | `integration-test` | bin | `integration-test.rs` |
 | `benchmark` | bin | `benchmark.rs` |
 
-Five features gate optional code, and each maps to a `Makefile` switch:
+Six features gate optional code, and each maps to a `Makefile` switch:
 
 | Feature | Effect | Switch |
 | --- | --- | --- |
 | `silent` | `pr_*!` are no-ops | `USE_LOG_SILENT=1` |
 | `legacy-random` | legacy benchmark seed | `USE_LEGACY_RANDOM=1` |
+| `file` | file-backed persistent device, 2/2/7/6 bits | `USE_FILE_DEVICE=1` |
 | `zone` | zoned backend, 3/3/5/21 bits | `USE_ZONE_DEVICE=1` |
 | `bluedbm` | bluedbm backend | `USE_BLUEDBM_DEVICE=1` |
 | `raspberry` | raspberry backend | `USE_RASPBERRY_DEVICE=1` |

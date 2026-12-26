@@ -443,6 +443,16 @@ impl DeviceOperations for Raspberry {
         }
         0
     }
+
+    /// libnand exposes no barrier call, so this backend cannot prove a write
+    /// reached media before the journal continues. It reports success and stays
+    /// outside the power-loss guarantee.
+    ///
+    /// # Safety
+    /// `dev` is the device this backend was installed into.
+    unsafe fn flush(&self, _dev: *mut device) -> c_int {
+        0
+    }
 }
 
 /// Close the raspberry backend, mirroring C's `raspberry_close`.

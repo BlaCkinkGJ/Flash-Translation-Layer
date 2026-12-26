@@ -9,6 +9,7 @@ BENCHMARK_TARGET = benchmark.out
 DOCKER_TAG_ROOT = ftl
 
 # Device Module Setting
+USE_FILE_DEVICE = 0
 USE_ZONE_DEVICE = 0
 USE_BLUEDBM_DEVICE = 0
 USE_RASPBERRY_DEVICE = 0
@@ -17,6 +18,8 @@ USE_DEBUG = 0
 USE_LOG_SILENT = 0
 # Random Generator Setting
 USE_LEGACY_RANDOM = 0
+# Journal Setting
+USE_NO_JOURNAL = 0
 
 ifeq ($(USE_DEBUG), 1)
 CARGO_PROFILE_FLAG =
@@ -34,7 +37,10 @@ DEVICE_LIBS =
 # every macro in the generated header keeps its `#ifndef` guard.
 DEVICE_INFO =
 
-ifeq ($(USE_ZONE_DEVICE), 1)
+ifeq ($(USE_FILE_DEVICE), 1)
+# File-backed persistent device
+DEVICE_INFO := -DFTL_BACKEND_FILE
+else ifeq ($(USE_ZONE_DEVICE), 1)
 # Zoned Device's Setting
 DEVICE_INFO := -DFTL_BACKEND_ZONE
 
@@ -89,8 +95,14 @@ endif
 ifeq ($(USE_LEGACY_RANDOM), 1)
 RUST_FEATURES += legacy-random
 endif
+ifeq ($(USE_NO_JOURNAL), 1)
+RUST_FEATURES += no-journal
+endif
 ifeq ($(USE_BLUEDBM_DEVICE), 1)
 RUST_FEATURES += bluedbm
+endif
+ifeq ($(USE_FILE_DEVICE), 1)
+RUST_FEATURES += file
 endif
 ifeq ($(USE_ZONE_DEVICE), 1)
 RUST_FEATURES += zone
