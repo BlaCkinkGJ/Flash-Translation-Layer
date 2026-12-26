@@ -32,14 +32,18 @@ Only the flash/module surface is a C ABI. Everything below it is Rust:
 flowchart TD
     c["C consumer"]
     module["module.rs<br/>ffi_module_init and ffi_module_exit"]
-    flash["flash.rs<br/>flash_device, flash_operations, FlashHandle"]
+    ffi_flash["ffi_flash.rs<br/>flash_device, flash_operations, shims"]
+    flash["flash.rs<br/>FlashHandle without unsafe"]
     ftl["ftl/page_interface.rs<br/>impl Ftl for PageFtl"]
     page["ftl/<br/>PageFtl, PageRequest, page core, read, write, gc, map"]
     device["device/mod.rs<br/>Device, Board, DeviceBackend"]
     backends["ramdisk, file, bluedbm, zone, raspberry"]
 
-    c -->|"module.h + flash.h"| module
-    module --> flash
+    c -->|"module.h"| module
+    c -->|"flash.h"| ffi_flash
+    module -->|"native handle"| flash
+    module -->|"raw conversion"| ffi_flash
+    ffi_flash --> flash
     flash -->|"Ftl trait"| ftl
     ftl --> page
     page -->|"Device trait"| device
@@ -59,14 +63,16 @@ FTL factory `ftl::page_interface::init_module`.
 
 `src/ftl/mod.rs` defines the `Ftl` trait, the contract every FTL policy
 implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `teardown`,
-`attach_lock` and `total_size`. `src/flash.rs` consumes that trait: its
-`FlashHandle` owns a boxed `FlashAllocation` whose first field is the
-`#[repr(C)] flash_device`. The allocation also owns the shared
-`Arc<Mutex<()>>` and an `UnsafeCell<Option<Box<dyn Ftl>>>`.
+`attach_lock` and `total_size`. `src/flash.rs` is the native interface:
+`FlashHandle` owns the shared `Arc<Mutex<()>>` and the boxed `Option<Box<dyn
+Ftl>>` in a `RefCell`, with no C layouts or unsafe blocks.
 
-A C call lands in one of the shims stored in `FLASH_OPS`. The shim validates
-the raw pointer and converts the C arguments into a slice and
-`Option<&CStr>` before calling the `Ftl` trait under the handle lock.
+`src/ffi_flash.rs` owns the C boundary. It defines the `#[repr(C)]`
+`flash_device` and `flash_operations` mirrors, the `FfiFlash` wrapper that
+places `flash_device` first, `FLASH_OPS` and the raw-pointer shims. A C call
+validates the raw pointer, converts the C arguments into a slice and
+`Option<&CStr>`, then calls the safe `FlashHandle` interface under the handle
+lock.
 
 ### 2.2 FTL layer
 
@@ -140,8 +146,8 @@ The C ABI surface is deliberately narrow:
 | Area | Exported items | Source |
 | --- | --- | --- |
 | Module | `ffi_module_init`, `ffi_module_exit` | `src/module.rs` |
-| Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `src/flash.rs` |
-| Flash layouts | `flash_device`, `flash_operations` | `src/flash.rs` |
+| Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `src/ffi_flash.rs` |
+| Flash layouts | `flash_device`, `flash_operations` | `src/ffi_flash.rs` |
 | Page command | `PAGE_FTL_IOCTL_TRIM` | `include/page.h` |
 
 `include/device.h`, `include/file.h`, the backend headers, the utility headers,
@@ -157,10 +163,12 @@ Inside the crate the remaining crossings are:
 - `src/module.rs`: `ffi_module_init` checks the output pointer and converts
   the returned `FlashHandle` to `*mut flash_device`. `ffi_module_exit`
   recovers the handle and reports teardown status.
-- `src/flash.rs`: the `#[repr(C)]` mirrors, the `ffi_flash_*` init and exit
+- `src/flash.rs`: the safe `FlashHandle` used by Rust callers. It owns the
+  lock and the boxed FTL, with no C types or raw pointers.
+- `src/ffi_flash.rs`: the `#[repr(C)]` mirrors, the `ffi_flash_*` init and exit
   functions, `FLASH_OPS` and the `shim_*` callbacks convert between C pointers
-  and the `ftl::Ftl` trait. `flash_total_size` is a Rust-only helper for
-  `nbd-ftl`.
+  and the safe `FlashHandle` interface. `flash_total_size` is a Rust-only
+  helper for `nbd-ftl`.
 - `src/ftl/page_interface.rs`: `init_module` selects a concrete
   `PageFtl` and returns `Box<dyn Ftl>`. The trait implementation receives
   slices and `Option<&CStr>`, not C pointers.

@@ -8,7 +8,8 @@
 use core::ffi::c_int;
 use core::ptr;
 
-use crate::flash::{flash_device, FlashHandle};
+use crate::ffi_flash::{flash_device, handle_mut, release, wrap};
+use crate::flash::FlashHandle;
 use crate::ftl::Ftl;
 use crate::{pr_err, pr_info};
 
@@ -77,7 +78,7 @@ pub unsafe extern "C" fn ffi_module_init(
 
     match init(modnum, flags) {
         Ok(handle) => {
-            *flash = handle.into_raw();
+            *flash = wrap(handle);
             0
         }
         Err(err) => {
@@ -101,16 +102,19 @@ pub unsafe extern "C" fn ffi_module_exit(flash: *mut flash_device) -> c_int {
         return 0;
     }
 
-    // SAFETY: the caller passes a live handle from this module.
-    let mut handle = unsafe { FlashHandle::from_raw(flash) };
-    let ret = handle.teardown();
+    // SAFETY: the caller passes a live handle from this module and keeps it
+    // exclusive during teardown.
+    let ret = unsafe { handle_mut(flash) }
+        .map(FlashHandle::teardown)
+        .unwrap_or(-libc::EINVAL);
     if ret != 0 {
         pr_err!("submodule resources free failed");
-        core::mem::forget(handle);
         return ret;
     }
     pr_info!("submodule deallocates success");
     pr_info!("flash deallocates success");
+    // SAFETY: teardown succeeded, so the wrapper and its handle are released.
+    unsafe { release(flash) };
     0
 }
 
@@ -204,7 +208,7 @@ mod tests {
         let table = [entry::<DISPATCH>()];
         let handle = module_init_with(&table, PAGE_FTL_MODULE, 0).expect("module init");
         assert_eq!(CALLS[DISPATCH].load(Ordering::SeqCst), 1);
-        let flash = handle.into_raw();
+        let flash = wrap(handle);
 
         // SAFETY: `flash` is the live handle created above.
         assert_eq!(unsafe { ffi_module_exit(flash) }, 0);
@@ -242,7 +246,7 @@ mod tests {
     fn exit_failure_keeps_the_handle_for_a_retry() {
         let table = [entry::<EXIT_FAILURE>()];
         let handle = module_init_with(&table, PAGE_FTL_MODULE, 0).expect("module init");
-        let flash = handle.into_raw();
+        let flash = wrap(handle);
         EXIT_ERRORS[EXIT_FAILURE].store(libc::EIO as usize, Ordering::SeqCst);
         // SAFETY: `flash` is the live handle created above.
         assert_eq!(unsafe { ffi_module_exit(flash) }, -libc::EIO);

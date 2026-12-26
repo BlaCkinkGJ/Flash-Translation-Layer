@@ -21,7 +21,7 @@ commands, the permissions and the writing rules. Build and test details live in
   consumer links them. No C++ source lives here, so the build needs no `g++`.
 - Every exported symbol carries the `ffi_` prefix.
 - A struct both sides see stays `#[repr(C)]` with its offsets asserted on both
-  sides: `include/flash.h` against `src/flash.rs`. Drift breaks a build, not
+  sides: `include/flash.h` against `src/ffi_flash.rs`. Drift breaks a build, not
   memory at runtime. Internal FTL, utility and device types stay plain Rust.
 - Logging: one JSON object per line from the Rust side (`src/log.rs`), silenced
   by `USE_LOG_SILENT=1`. Rust log macros have no C header or exported symbols.

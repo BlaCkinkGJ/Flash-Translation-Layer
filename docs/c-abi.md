@@ -51,11 +51,11 @@ asserted on both sides:
 
 | Type | Header | Rust |
 | --- | --- | --- |
-| `flash_device` | `include/flash.h` | `src/flash.rs` |
-| `flash_operations` | `include/flash.h` | `src/flash.rs` |
+| `flash_device` | `include/flash.h` | `src/ffi_flash.rs` |
+| `flash_operations` | `include/flash.h` | `src/ffi_flash.rs` |
 
 `FLASH_STATIC_ASSERT` pins the C layouts. The Rust layout tests live beside the
-mirrors in `src/flash.rs` and run under `make test`.
+mirrors in `src/ffi_flash.rs` and run under `make test`.
 
 Everything below the flash handle is a Rust type: `FlashHandle`, `Ftl`,
 `PageFtl`, `Device`, `Board`, `DeviceBackend`, `PageRequest`,
@@ -73,9 +73,9 @@ and no C symbol.
 - `ffi_flash_module_init` allocates an empty `flash_device` handle and
   `ffi_flash_module_exit` releases it. A `NULL` handle is a logged no-op for
   both exit functions.
-- `FlashHandle` owns the boxed flash allocation. Its first field is the
-  `#[repr(C)] flash_device` C consumers receive. The allocation also owns the
-  shared `Arc<Mutex<()>>` and the optional boxed `Ftl`.
+- `FlashHandle` owns the shared `Arc<Mutex<()>>` and the optional boxed `Ftl`
+  without any C layout. `ffi_flash::FfiFlash` wraps it for C, with
+  `#[repr(C)] flash_device` first.
 - `PageFtl` owns `Device`, which owns `Board` and one boxed `DeviceBackend`.
   Dropping the FTL drops the backend and its buffers. No C request type exists
   between the FTL and the backend.

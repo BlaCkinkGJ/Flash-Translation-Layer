@@ -189,8 +189,8 @@
 //!   zone calls `fsync` on its write descriptor, and bluedbm and raspberry
 //!   return success without a barrier because their libraries expose none.
 //!   Those two backends stay outside the power-loss guarantee.
-//! - The `ioctl` slot of [`crate::flash::flash_operations`] is narrowed to the
-//!   one argument shape the two callers in this repository use
+//! - The `ioctl` slot of [`crate::ffi_flash::flash_operations`] is narrowed to
+//!   the one argument shape the two callers in this repository use
 //!   (`integration-test.rs:322`, `example/rw_example.rs:97`), because C declares
 //!   the operation variadic (`include/flash.h:59-60`) and stable Rust cannot
 //!   define a variadic function. The field stays one pointer, and the

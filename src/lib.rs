@@ -19,6 +19,7 @@ pub mod bits;
 pub(crate) mod completion;
 pub mod crc32;
 pub mod device;
+pub mod ffi_flash;
 pub mod flash;
 pub mod ftl;
 pub mod ftl_config;

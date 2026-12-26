@@ -50,7 +50,7 @@ corrupting memory.
 
 | Assertions | Header | Rust test |
 | --- | --- | --- |
-| `FLASH_STATIC_ASSERT` | `include/flash.h` | `src/flash.rs` |
+| `FLASH_STATIC_ASSERT` | `include/flash.h` | `src/ffi_flash.rs` |
 | zbd sizes | `src/device/zone.rs` | `cargo build --features zone` |
 
 The zbd sizes are pinned by `const _: () = assert!(...)` rather than by a

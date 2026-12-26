@@ -20,7 +20,7 @@ use core::mem::size_of;
 use core::ptr;
 
 use ftl_rust::device::DeviceModule;
-use ftl_rust::flash::flash_device;
+use ftl_rust::ffi_flash::flash_device;
 use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
 use ftl_rust::module::{self, PAGE_FTL_MODULE};
 use ftl_rust::pr_info;
