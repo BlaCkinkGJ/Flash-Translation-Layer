@@ -29,27 +29,14 @@ endif
 
 DEVICE_LIBS =
 
-# The geometry a C consumer compiles against. `include/ftl-config.h` is
-# generated from `ftl.yaml`, and each backend section is selected by one
-# `-DFTL_BACKEND_<NAME>` macro. The Rust build reads the same `ftl.yaml`
-# sections through the matching cargo feature, so the two cannot disagree. An
-# explicit `-DDEVICE_NR_*` on a consumer's own compile line still wins, because
-# every macro in the generated header keeps its `#ifndef` guard.
-DEVICE_INFO =
-
 ifeq ($(USE_FILE_DEVICE), 1)
 # File-backed persistent device
-DEVICE_INFO := -DFTL_BACKEND_FILE
 else ifeq ($(USE_ZONE_DEVICE), 1)
 # Zoned Device's Setting
-DEVICE_INFO := -DFTL_BACKEND_ZONE
-
 # The library the `zone` feature's hand-written binding leaves undefined.
 DEVICE_LIBS += -lzbd
 else ifeq ($(USE_BLUEDBM_DEVICE), 1)
 # BlueDBM Device's Setting
-DEVICE_INFO := -DFTL_BACKEND_BLUEDBM
-
 DEVICE_LIBS += -lmemio
 else ifeq ($(USE_RASPBERRY_DEVICE), 1)
 # Configuration for RaspberryPi Device
@@ -63,11 +50,9 @@ else ifeq ($(USE_RASPBERRY_DEVICE), 1)
 #               +----------------+-------------------------------------------+
 # Actual     => | Block(24 bits) |                Page(6 bits)               |
 #               +----------------+-------------------------------------------+
-DEVICE_INFO := -DFTL_BACKEND_RASPBERRY
 DEVICE_LIBS += -lnand -lwiringPi
 else
 # Ramdisk Setting (1GiB)
-DEVICE_INFO := -DFTL_BACKEND_RAMDISK
 endif
 
 RUST_LIB_DIR := target/$(if $(filter 1,$(USE_DEBUG)),debug,release)
@@ -119,11 +104,12 @@ endif
 all: build_rust $(INTEGRATION_TEST_TARGET) $(BENCHMARK_TARGET)
 
 # `ftl.yaml` is the source of truth for the tuning values and the geometry.
-# The two generated files are committed, so `make`, `cargo build` and
-# `make consumer-check` never run Python. `config` rewrites them and writes
-# nothing when they are already current. `check-config` is the drift gate and
-# runs the generator's own tests. No target depends on `config`. Depending on it
-# would make a cargo build shell out to Python for a file already in the tree.
+# The generated Rust file is committed, so `make`, `cargo build` and
+# `make consumer-check` never run Python. `config` rewrites it and writes
+# nothing when it is already current. `check-config` is the drift gate and
+# runs the generator's own tests. No target depends on `config`. Depending on
+# it would make a cargo build shell out to Python for a file already in the
+# tree.
 config:
 	python3 tools/gen_config.py
 
@@ -267,9 +253,7 @@ consumer-check: $(RUST_LIB)
 		'#include <string.h>' \
 		'#include "module.h"' \
 		'#include "flash.h"' \
-		'#include "device.h"' \
 		'#include "page.h"' \
-		'#include "log.h"' \
 		'' \
 		'#define BUFFER_SIZE (4096)' \
 		'' \
@@ -291,11 +275,10 @@ consumer-check: $(RUST_LIB)
 		'	assert(0 == memcmp(buffer, &value, sizeof(value)));' \
 		'	assert(0 == flash->f_op->close(flash));' \
 		'	assert(0 == ffi_module_exit(flash));' \
-		'	pr_info("consumer ran against the installed archive\n");' \
 		'	return 0;' \
 		'}' > "$$consumer"; \
 	$(MAKE) install DESTDIR="$$stage" PREFIX=$(PREFIX); \
-	$(CC) -Wall -Wextra -Werror $(DEVICE_INFO) \
+	$(CC) -Wall -Wextra -Werror \
 		-I"$$stage$(PREFIX)/include/ftl" "$$consumer" \
 		-o "$$stage/consumer" \
 		-L"$$stage$(PREFIX)/lib" -lftl_rust $(CONSUMER_LIBS); \
@@ -343,7 +326,7 @@ cargo-loom:
 MIRI_FLAGS = -Zmiri-disable-isolation -Zmiri-tree-borrows
 MIRI_MODULES = ftl::page_read ftl::page_write ftl::page_gc ftl::page_map \
 	ftl::page_core ftl::page_interface ftl::tests \
-	list::tests lru::tests module::tests crc32::tests bits::tests
+	module::tests crc32::tests bits::tests
 cargo-miri:
 	for module in $(MIRI_MODULES); do \
 		MIRIFLAGS="$(MIRI_FLAGS)" cargo +nightly miri test --lib $$module || exit 1; \

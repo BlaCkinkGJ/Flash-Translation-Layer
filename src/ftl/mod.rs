@@ -1,17 +1,13 @@
-//! Page-mapping FTL types, ported from the deleted C `include/page.h`.
+//! Page-mapping FTL types.
 //!
-//! [`PageFtl`] and [`PageFtlSegment`] are plain Rust types. C read them by
-//! offset, which pinned `#[repr(C)]` and a `PAGE_FTL_STATIC_ASSERT`. Task 16b
-//! removed both: C reaches the FTL through
-//! `page_interface::ffi_page_ftl_module_init` and the `flash_operations` table.
+//! [`PageFtl`] owns a [`crate::device::Device`] over one
+//! [`crate::device::DeviceBackend`] and implements the flash-level `Ftl` trait
+//! in [`page_interface`]. C reaches it only through the flash handle, whose
+//! callback shims convert raw arguments before calling the trait.
 //!
 //! The safe accessors on [`PageFtl`] and the address mapping in [`page_map`]
-//! are the native layer. Callers never touch raw pointers or `__atomic_*`.
-//!
-//! `page_ftl_get_free_page` and `page_ftl_update_map` from
-//! `ftl/page/page-map.c` live in [`page_map`]. Read, write, garbage collection
-//! and lifecycle live in [`page_read`], [`page_write`], [`page_gc`] and
-//! [`page_core`]. [`page_interface`] bridges the flash operations over them.
+//! are the native layer. Read, write, garbage collection and lifecycle live in
+//! [`page_read`], [`page_write`], [`page_gc`] and [`page_core`].
 //!
 //! Deliberate deviations from the C original:
 //!
@@ -21,22 +17,16 @@
 //!   exclusive borrow for the whole operation, so the lock had no reader
 //!   concurrency left. C's per-bus lock array, `pgftl->bus_rwlock` and
 //!   `page_ftl_init_bus_lock` (`page-core.c:183-205`), was never taken by any
-//!   caller. The `Mutex<()>` below is the port's only lock and serializes every
-//!   entry point.
-//! - C's `pgftl->mutex` becomes the `Box<Mutex<()>>` field [`PageFtlLock`]
-//!   takes, in its own allocation so locking never writes inside the FTL
-//!   allocation another thread borrows. C's `pgftl->gc_mutex` is dropped. Both
-//!   roles become the `&mut PageFtl` borrow. Every entry point two C threads
-//!   can reach takes [`PageFtlLock`] for the whole operation, where C held the
-//!   mutex in three narrower regions per write (`page-write.c:187-189`,
-//!   `:201-203`, `:226-228`). `open` sets up before the collector exists and
-//!   `close` takes the handle under the mutex, neither holding it across the
-//!   join. The `Mutex` needs no init or destroy, where C ran
-//!   `pthread_mutex_init`/`destroy`. `gc_mutex` guarded the dispatch switch
-//!   (`page-core.c:338`), which the borrow already covers.
-//! - The one global lock stays, and serial throughput is its intended ceiling
-//!   (Issue #164). Its handoff spins on `try_lock` before parking so short
-//!   critical sections avoid a wakeup.
+//!   caller. Each open FTL has a `PageFtlHandle` mutex that serializes every
+//!   entry point with its collector, and `PageFtl` itself holds no lock.
+//! - The flash handle keeps an outer lock for its `RefCell` borrow, while the
+//!   production `PageFtlHandle` owns its state in an `Arc<Mutex<PageFtl>>`.
+//!   The collector thread holds a clone of that state and the stop flag, so no
+//!   raw pointer or manual `Send` wrapper crosses to the collector. C's
+//!   `gc_mutex` is dropped.
+//! - The per-FTL state mutex is the port's throughput ceiling (Issue #164).
+//!   Its handoff spins on `try_lock` before parking so short critical sections
+//!   avoid a wakeup.
 //! - A poisoned guard is recovered, not propagated. `lock_recover` logs and
 //!   takes the guarded state back, matching C, where a thread that died mid
 //!   operation left the mutex free. Only the collector can poison a lock here,
@@ -49,19 +39,19 @@
 //!   it is gone.
 //! - When a segment's `nr_free_pages` and its `use_bits` disagree, the port
 //!   refuses the out-of-range page C hands out. C's `find_first_zero_bit`
-//!   (`include/bits.h:63`, called from `page-map.c:71`) checks only
+//!   (called from `page-map.c:71`) checks only
 //!   `idx < size`, so a full bitmap returns the tail bucket's first zero bit at
 //!   or past `pages_per_segment` and C allocates it. The port uses
 //!   [`crate::bits::find_first_zero_bit`], which clamps to `size` and returns
 //!   `BITS_NOT_FOUND`, so it warns and retries the next segment and never
 //!   allocates at or past `pages_per_segment`.
-//! - Rust owns the caller's request through [`crate::device::Request`], so
-//!   `read_page` borrows and never frees it. C's `page_ftl_read` frees it on
-//!   the zero-fill (`page-read.c:85`) and success (`:135`) paths, which
-//!   `ffi_page_ftl_read` reproduces.
-//! - `read_page` takes `&mut PageFtl`, replacing C's
-//!   `pthread_mutex_lock(&pgftl->mutex)` around the `trans_map` read
-//!   (`page-read.c:76-78`).
+//! - `read_page` borrows a native [`PageRequest`] and never owns a caller
+//!   allocation. Each device I/O goes through [`crate::device::Device`], which
+//!   maps the backend result to `io::Result`.
+//! - `read_page` takes `&PageFtl` and the backend `read` takes `&self`, so a
+//!   read never needs mutable access to the FTL or device. The flash handle
+//!   lock still serializes data-path calls. The installed device lives in a
+//!   `OnceCell` because it is set only during construction.
 //! - `read_page` refuses `lpn >= map_entries()`. C reads `trans_map[lpn]` with
 //!   no bound (`page-read.c:71-78`), so a sector past the table reads one entry
 //!   past its end. The port uses the bound `update_map` already applies.
@@ -69,36 +59,22 @@
 //!   reused request cannot return early on the previous completion's flag. C
 //!   frees the request on its zero-fill and success paths and never sets the
 //!   flag on error, so it can never observe a stale one.
-//! - A negative `d_op->read` made C leak the scratch page buffer and internal
-//!   read request, because it nulls both locals before the cleanup label
-//!   (`page-read.c:121-127`). The port reclaims both.
+//! - A failed read drops its scratch `Vec` instead of leaking it.
 //! - The read path's scratch buffer is a `vec!`, which aborts on out of memory
-//!   like the rest of the port, so C's `-ENOMEM` from the page `malloc`
-//!   (`page-read.c:98-102`) has no equivalent. The internal request allocation
-//!   keeps `-ENOMEM`.
-//! - `ffi_page_ftl_read` returns `-EINVAL` for a `NULL` FTL or request, where
-//!   C dereferences them (`page-read.c:71-74`).
-//! - The write path's device write uses an internal request, not the caller's.
-//!   C hands the caller's request to `d_op->write`, and `page_ftl_write_end_rq`
-//!   frees it and the scratch page (`page-write.c:59-63`, `:213-218`, `:220`).
-//!   `write_page` borrows the caller's request, `write_end_rq` returns the
-//!   buffer to the worker and frees the internal request, and
-//!   `ffi_page_ftl_write` frees the caller's on success.
+//!   like the rest of the port.
+//! - The write path borrows a native [`PageRequest`] and the device layer
+//!   consumes whole-page slices, so no request allocation or C completion
+//!   callback exists between the FTL and the backend.
 //! - The write path replaces C's three `pthread_mutex_lock` regions with the
 //!   `&mut PageFtl` borrow: free page allocation, `is_exist` probe and metadata
 //!   update (`page-write.c:187-189`, `:201-203`, `:226-228`).
 //! - The write path drops C's per-call `malloc`/`free` of the page buffer
 //!   (`page-write.c:195-199`, `:61`). A per-worker thread-local holds one page
-//!   buffer that `write_end_rq` returns, so a partial write allocates no buffer
-//!   after the first call. The first `vec!` allocation aborts on out of memory.
-//!   the internal request keeps `-ENOMEM`.
-//! - C leaks the page buffer when the device write fails and the read request
-//!   when the read-for-overwrite fails (`page-write.c:100-103`, `:220-225`),
-//!   since the caller only frees its own request (`page-interface.c:140-144`).
-//!   `page_write` returns the buffer and reclaims the read request.
+//!   buffer that `write_page` returns after the synchronous device write, so a
+//!   partial write allocates no buffer after the first call. The first `vec!`
+//!   allocation aborts on out of memory.
 //! - `write_page` keeps C's collapse of every read-for-overwrite failure to
-//!   `-EFAULT` (`page-write.c:99-103`) and its `-ENOMEM` for the request
-//!   allocation that fails first (`:91-94`).
+//!   `-EFAULT` (`page-write.c:99-103`).
 //! - A `NULL` `request->data` is refused with `-EINVAL` before the splice,
 //!   where C's `memcpy` faults (`page-write.c:211`). This also covers a zero
 //!   `write_size` with `NULL` data, where C copies nothing and writes the page.
@@ -106,8 +82,6 @@
 //!   short positive write reaches the caller as a short count. `write_page`
 //!   reports `EIO` for a non-negative mismatch and keeps the negated errno for
 //!   a negative one.
-//! - `ffi_page_ftl_write` returns `-EINVAL` for a `NULL` FTL or request, where
-//!   C dereferences them.
 //! - `write_page` refuses `lpn >= map_entries()`. C writes `lpn > nr_entries`
 //!   (`page-write.c:175-179`) and lets the first slot past the table through,
 //!   then reads `trans_map` one entry past its end. The port uses the bound
@@ -132,21 +106,14 @@
 //! - `read_valid_page` and `write_valid_page` keep C's collapse of every read
 //!   or write failure, device errors included, to `-EFAULT` (`page-gc.c:148-152`,
 //!   `:198-202`).
-//! - C returns the erase's value verbatim and leaks the request when the
-//!   backend fails without running the completion callback (`page-gc.c:97-101`).
-//!   `segment_erase` reclaims the request and reports `EIO` for a non-negative
-//!   failure, keeping the negated errno for a negative one.
-//! - `segment_data_init` is C's `page_ftl_segment_data_init` (`page-core.c:110`).
-//!   It returns `()` because C returns 0 unconditionally, so the error branch C
-//!   checks at `page-gc.c:285-288` cannot be taken.
+//! - `segment_erase` calls `Device::erase_segment`, which reports `EIO` for a
+//!   non-negative failure and keeps the negated errno for a negative one.
+//! - `segment_data_init` resets one segment in place and returns `()`.
 //! - `gc_from_list` builds the segment count with Rust's saturating float to
 //!   `usize` cast, where C's cast is undefined for a negative or out of range
 //!   `gc_ratio` (`page-gc.c:310`). The return keeps C's two quirks: draining the
 //!   list reports one fewer segment than erased (`:317-321`), and a request sent
 //!   to the read or write path reports that path's byte count (`:312-316`).
-//! - `ffi_page_ftl_do_gc` and `ffi_page_ftl_gc_from_list` return `-EINVAL` for
-//!   a `NULL` FTL or request, where C dereferences them (`page-gc.c:260`,
-//!   `:309-312`).
 //! - `submit_request` returns `-EINVAL` for a flag C does not define without
 //!   releasing C's `gc_mutex`, which C holds across the whole switch
 //!   (`page-core.c:338`, `:370-374`), so C's next dispatch blocks forever. The
@@ -164,15 +131,15 @@
 //!   spawn error.
 //! - The collector is a `std::thread` and `pgftl->gc_thread` its
 //!   `Option<JoinHandle<()>>`, where C called `pthread_create`/`pthread_join` on
-//!   a `pthread_t`. The handle reaches the thread through a `Send` wrapper over
-//!   the FTL pointer. A collector that panics poisons the lock and the join
-//!   reports it. `close` logs the panic, skips compaction and still closes the
-//!   device. The next `open` recovers from the durable journal.
+//!   a `pthread_t`. The thread owns a clone of the shared state mutex and stop
+//!   flag. A collector that panics poisons the state mutex and the join reports
+//!   it. `close` logs the panic, skips compaction and still closes the device.
+//!   The next `open` recovers from the durable journal.
 //! - `open`'s error path runs `close`, which joined `pgftl->gc_thread`
 //!   (`page-core.c:423`) even when the open never created it, so C joined its
 //!   zeroed field. The port joins only a handle it holds and takes it out of
 //!   the field, so a second close cannot join twice.
-//! - The GC thread's exit request is keyed by FTL. C's single
+//! - The GC thread's exit request is a per-handle `AtomicBool`. C's single
 //!   `static int is_gc_thread_exit` (`page-core.c:24`, `:302`, `:422`) lets one
 //!   FTL's close stop every collector, and an `open` between another FTL's
 //!   close and its thread's next turn leaves that thread waiting forever.
@@ -186,13 +153,9 @@
 //!   and its `close` frees the bus rwlock array on the error path (`:452-460`)
 //!   even when it was never initialized. The owned buffers are dropped with the
 //!   local the loop was filling.
-//! - `close` reports `-ENODEV` when the device has no `d_op` or `close`
-//!   (`page-core.c:462-465`), where C calls through the missing entry, and
-//!   `open` reports `-EINVAL` for a device without an `open` (`:267-272`), where
-//!   C calls a `NULL` function pointer.
-//! - The core lifecycle refuses a `NULL` FTL, device, request or segment with
-//!   `-EINVAL`, where C dereferences them and asserts on the device
-//!   (`page-core.c:252`).
+//! - Device backends implement `DeviceBackend`, so the page FTL never calls a
+//!   missing operation pointer. A missing device is reported with `-EINVAL`
+//!   by `open`.
 //! - C's GC thread loop body is a block inside the loop (`page-core.c:55-71`).
 //!   The port splits it into `gc_thread_iteration` and `gc_pass` so a test can
 //!   drive one turn, and builds the erase request per pass where C reuses one
@@ -219,28 +182,19 @@
 //! - Segment free page counts, not the mapping, decide `use_bits`. A page an
 //!   overwrite invalidated is still programmed and still counted until the
 //!   erase (`page-write.c:43-47`), so the programmed pages are the prefix below
-//!   the free count. Journal reserves and erase-done records reconstruct the
+//!   the free count. Journal claims and erase-done records reconstruct the
 //!   same counters, and recovery checks the mapping for duplicates, unprogrammed
 //!   pages and live mappings in erased segments.
-//! - The device vtable gained a `flush` entry. Ramdisk treats it as a no-op,
+//! - `DeviceBackend` carries a `flush` method. Ramdisk treats it as a no-op,
 //!   zone calls `fsync` on its write descriptor, and bluedbm and raspberry
 //!   return success without a barrier because their libraries expose none.
 //!   Those two backends stay outside the power-loss guarantee.
-//! - The `ioctl` slot of [`crate::flash::flash_operations`] is narrowed to the
-//!   one argument shape the two callers in this repository use
+//! - The `ioctl` slot of [`crate::ffi_flash::flash_operations`] is narrowed to
+//!   the one argument shape the two callers in this repository use
 //!   (`integration-test.rs:322`, `example/rw_example.rs:97`), because C declares
 //!   the operation variadic (`include/flash.h:59-60`) and stable Rust cannot
-//!   define a variadic function. The field stays one pointer, and
-//!   `page_ftl_ioctl_interface` implements C's `page-interface.c:291-327`.
-//! - `ffi_page_ftl_module_init` returns `-EINVAL` for a `NULL` flash pointer
-//!   (`page-interface.c:355`). Its `Box` allocation aborts on out of memory, so
-//!   C's `malloc` failure returning `-ENOMEM` (`:357-362`) has no equivalent.
-//! - C leaks the `struct page_ftl` when `device_module_init` fails, because it
-//!   runs `page_ftl_module_exit` while `f_private` is still `NULL`
-//!   (`page-interface.c:357-377`). The port's `Box` releases it.
-//! - `ffi_page_ftl_module_exit` clears `f_private` after freeing, so a second
-//!   exit is a logged no-op where C frees the same pointer twice
-//!   (`page-interface.c:406-407`).
+//!   define a variadic function. The field stays one pointer, and the
+//!   `Ftl::ioctl` implementation handles the trim command.
 //! - The page sized staging buffer is gone. C allocates it in
 //!   `page_ftl_read_interface` (`page-interface.c:200-205`) and copies each chunk
 //!   out of it (`:241`). `read_page` hands a whole-page request to the device
@@ -257,14 +211,6 @@
 //!   (`page-write.c:211`), which faults there. The port refuses it with
 //!   `-EINVAL` before the splice, and the write interface reports its
 //!   accumulated count, which is 0 for the first chunk.
-//! - C leaks the ioctl request on its unknown command branch
-//!   (`page-interface.c:320-322`). `page_ftl_ioctl_interface` owns the request
-//!   through [`crate::device::Request`], which reclaims it there.
-//! - `ffi_flash_write` and `ffi_flash_read` have no C counterpart: they drive
-//!   `flash->f_op` for Rust callers, which C callers reach themselves
-//!   (`integration-test.c:95`, `benchmark.c:646`). A `NULL` handle, a handle
-//!   with no table and a table with no operation report `-EINVAL`, where C
-//!   dereferences the first two and calls the third.
 //! - `tests/integration.rs` drives C's `integration-test.c` scenario over the
 //!   same ABI with deterministic wait jitter. C reseeds `srand()` from
 //!   `time(NULL)` inside every loop (`integration-test.c:55`, `:91`, `:129`) and
@@ -276,13 +222,79 @@
 //!   C's reader spins forever (`:60-65`), so a lost block fails instead of
 //!   hanging the CI job.
 
-use core::ptr;
+use core::ffi::{c_int, c_uint};
 use core::sync::atomic::{AtomicI32, Ordering};
+use std::cell::OnceCell;
+use std::ffi::CStr;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
-use crate::device::device;
+use crate::device::Device;
 use crate::pr_warn;
+
+/// Native interface from the flash layer to an FTL implementation.
+///
+/// Read takes `&self` because it only reads the mapping and device pages.
+/// Mutating methods take `&mut self`. The flash handle serializes every call
+/// behind its own lock, and an implementation with a background collector
+/// shares its state through an `Arc<Mutex<_>>` as `PageFtlHandle` does.
+pub(crate) trait Ftl: Send {
+    /// Open the FTL.
+    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int;
+
+    /// Write `buffer` at byte `offset`.
+    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize;
+
+    /// Read into `buffer` at byte `offset`.
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize;
+
+    /// Run an FTL ioctl command.
+    fn ioctl(&mut self, request: c_uint) -> c_int;
+
+    /// Close the FTL.
+    fn close(&mut self) -> c_int;
+
+    /// Tear the FTL down when the module is released.
+    fn teardown(&mut self) -> c_int {
+        let _ = self.close();
+        0
+    }
+
+    /// Native callers can query the backing device size without the C ABI.
+    fn total_size(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl<T: Ftl + ?Sized> Ftl for Box<T> {
+    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
+        (**self).open(name, flags)
+    }
+
+    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize {
+        (**self).write(buffer, offset)
+    }
+
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
+        (**self).read(buffer, offset)
+    }
+
+    fn ioctl(&mut self, request: c_uint) -> c_int {
+        (**self).ioctl(request)
+    }
+
+    fn close(&mut self) -> c_int {
+        (**self).close()
+    }
+
+    fn teardown(&mut self) -> c_int {
+        (**self).teardown()
+    }
+
+    fn total_size(&self) -> Option<usize> {
+        (**self).total_size()
+    }
+}
 
 #[cfg(not(feature = "no-journal"))]
 pub(crate) mod journal;
@@ -295,6 +307,9 @@ pub mod page_interface;
 pub mod page_map;
 pub mod page_read;
 pub mod page_write;
+pub mod request;
+
+pub use request::PageRequest;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -368,11 +383,11 @@ impl PageFtlSegment {
 /// for collection, most recently queued first, its first element being C's
 /// list head, and `gc_seg_bits` marks which are already queued. All four are
 /// owned where C used `malloc` and freed them in `page_ftl_close`
-/// ([`page_core::close`]).
+/// (`page_core::close`).
 ///
-/// `mutex` is the lock [`PageFtlLock`] takes and `gc_thread` the collector's
-/// [`JoinHandle`]. See the deviations in [`crate::ftl`] for C's `gc_mutex` and
-/// rwlocks. The journal and checkpoint state live in the journal field.
+/// `gc_thread` is the collector's [`JoinHandle`]. See the deviations in
+/// [`crate::ftl`] for C's `gc_mutex` and rwlocks. The journal and checkpoint
+/// state live in the journal field.
 pub struct PageFtl {
     /// One `u32` physical address per logical page, [`crate::device::PADDR_EMPTY`] when free.
     pub trans_map: Vec<u32>,
@@ -380,13 +395,9 @@ pub struct PageFtl {
     pub alloc_segnum: u64,
     /// One segment (block) per entry.
     pub segments: Vec<PageFtlSegment>,
-    /// Backing device, owned by the device module.
-    pub dev: *mut device,
-    /// C's `pgftl->mutex`, the lock every entry point takes through
-    /// [`PageFtlLock`]. It lives in its own allocation so locking never writes
-    /// inside the FTL allocation another thread borrows.
-    pub mutex: Box<Mutex<()>>,
-    /// C's `pgftl->gc_thread`, the handle [`page_core::close`] joins. `None`
+    /// Backing device, installed once for the FTL's whole lifetime.
+    pub(crate) dev: OnceCell<Device>,
+    /// C's `pgftl->gc_thread`, the handle the shared FTL wrapper joins. `None`
     /// outside an open and close pair.
     pub gc_thread: Option<JoinHandle<()>>,
     /// Flags the device was opened with.
@@ -399,23 +410,22 @@ pub struct PageFtl {
     /// checkpoint slots and the journal. Zero for a directly built test FTL
     /// and for a build with the `no-journal` feature.
     pub(crate) reserved_segments: usize,
-    /// On-device journal and checkpoint state, set by [`page_core::open`].
+    /// On-device journal and checkpoint state, set by
+    /// [`page_core::open_without_collector`].
     pub(crate) journal: Option<journal::JournalState>,
 }
 
 impl PageFtl {
-    /// An FTL with no buffers, no device and no lock held: C's `memset(0)` of
-    /// `struct page_ftl`, with the empty buffers and the lock Rust needs where
-    /// C had `NULL` pointers and an uninitialized `pthread_mutex_t`.
-    /// [`page_core::open`] and the test fixtures build from here.
+    /// An FTL with no buffers and no device.
+    /// [`page_core::open_without_collector`] and the test fixtures build from
+    /// here.
     #[must_use]
     pub fn new() -> PageFtl {
         PageFtl {
             trans_map: Vec::new(),
             alloc_segnum: 0,
             segments: Vec::new(),
-            dev: ptr::null_mut(),
-            mutex: Box::new(Mutex::new(())),
+            dev: OnceCell::new(),
             gc_thread: None,
             o_flags: 0,
             gc_list: Vec::new(),
@@ -425,13 +435,38 @@ impl PageFtl {
         }
     }
 
-    /// Borrow the backing device. Panics when `dev` is null, which C would
-    /// dereference anyway.
+    /// Install the owned backing device once.
+    ///
+    /// # Panics
+    /// Panics if a backing device is already installed.
+    pub fn install_device(&self, dev: Device) {
+        assert!(
+            self.dev.set(dev).is_ok(),
+            "page FTL already has a backing device"
+        );
+    }
+
+    /// Whether a backing device handle is installed.
     #[must_use]
-    fn dev(&self) -> &device {
-        // SAFETY: open and the fixtures install a live device before any method
-        // that reads it runs. `new` leaves it null and nothing calls this yet.
-        unsafe { self.dev.as_ref().expect("page FTL has no backing device") }
+    pub(crate) fn has_device(&self) -> bool {
+        self.dev.get().is_some()
+    }
+
+    /// Borrow the backing device. Panics when no device is installed.
+    #[must_use]
+    pub(crate) fn dev(&self) -> &Device {
+        self.dev.get().expect("page FTL has no backing device")
+    }
+
+    /// Borrow the backing device mutably.
+    pub(crate) fn dev_mut(&mut self) -> &mut Device {
+        self.dev.get_mut().expect("page FTL has no backing device")
+    }
+
+    /// Total device size in bytes, or `None` when no device is installed.
+    #[must_use]
+    pub fn device_total_size(&self) -> Option<usize> {
+        self.dev.get().map(Device::total_size)
     }
 
     /// C's `page_ftl_get_map_size`: bytes in the L2P table.
@@ -478,7 +513,8 @@ impl PageFtl {
     /// C's `page_ftl_get_free_pages`: sum of every segment's free-page count.
     #[must_use]
     pub fn free_pages(&self) -> usize {
-        self.segments[..self.user_segments()]
+        let user = self.user_segments().min(self.segments.len());
+        self.segments[..user]
             .iter()
             .map(|seg| seg.free_pages() as usize)
             .sum()
@@ -488,46 +524,6 @@ impl PageFtl {
 impl Default for PageFtl {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// C's `pthread_mutex_lock(&pgftl->mutex)` / `unlock`, as an RAII guard.
-///
-/// The native layer models `pgftl->mutex` as an exclusive `&mut PageFtl`
-/// borrow, which only excludes another thread if whoever takes it also holds
-/// the mutex. Every entry point two C threads can reach takes one first.
-/// without it two callers could borrow the same FTL and hand out the same free
-/// page, which C's lock in `page_ftl_get_free_page`'s callers prevents
-/// (`ftl/page/page-write.c:187-189`).
-///
-/// [`page_core::open`] sets up before the collector exists and
-/// [`page_core::close`] takes the handle under the mutex, releasing it before
-/// the join. The operations `open` runs before the collector exists take their
-/// borrow directly. The guard releases the mutex on drop, so it is held for
-/// the lock's whole life even though nothing reads it.
-pub struct PageFtlLock<'a> {
-    _guard: MutexGuard<'a, ()>,
-    pgftl: &'a mut PageFtl,
-}
-
-impl<'a> PageFtlLock<'a> {
-    /// Take the FTL's mutex and borrow the FTL behind it.
-    ///
-    /// # Safety
-    /// `pgftl` is a live, opened FTL that no other thread holds the mutex of,
-    /// and it stays alive and unmoved until the lock is dropped.
-    #[must_use]
-    pub unsafe fn acquire(pgftl: *mut PageFtl) -> PageFtlLock<'a> {
-        PageFtlLock {
-            _guard: lock_recover(&(*pgftl).mutex),
-            pgftl: &mut *pgftl,
-        }
-    }
-
-    /// The FTL behind the lock.
-    #[must_use]
-    pub fn get(&mut self) -> &mut PageFtl {
-        self.pgftl
     }
 }
 
@@ -546,7 +542,7 @@ const SPIN_ATTEMPTS: usize = 1024;
 /// A panic unwinding through an `extern "C"` entry point aborts, so only the
 /// collector can poison a lock here. `page_core::close` logs that thread's
 /// result and leaves the journal for recovery.
-fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     for _ in 0..SPIN_ATTEMPTS {
         match mutex.try_lock() {
             Ok(guard) => return guard,
@@ -569,24 +565,24 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DEVICE_PAGE_SIZE;
-    use core::mem::MaybeUninit;
+    use crate::device::ramdisk::Ramdisk;
+    use crate::device::{Device, Geometry, DEVICE_PAGE_SIZE};
 
     #[test]
     fn geometry_helpers_match_c() {
-        let mut dev = unsafe { MaybeUninit::<device>::zeroed().assume_init() };
-        dev.info.nr_bus = 2;
-        dev.info.nr_chips = 2;
-        dev.info.package.nr_blocks = 4;
-        dev.info.package.block.nr_pages = 128;
-        dev.info.package.block.page.size = DEVICE_PAGE_SIZE;
-
-        let mut pgftl = PageFtl::new();
-        pgftl.dev = &mut dev;
-
-        // 4 segments * (2*2*128) pages * 8192 bytes.
+        let mut dev = Device::new(Ramdisk::new());
+        dev.board_mut().set_geometry(Geometry {
+            nr_bus: 2,
+            nr_chips: 2,
+            nr_blocks: 4,
+            pages_per_block: 128,
+            page_size: DEVICE_PAGE_SIZE,
+        });
         let total = 4 * 512 * DEVICE_PAGE_SIZE;
         assert_eq!(dev.total_size(), total);
+
+        let pgftl = PageFtl::new();
+        pgftl.install_device(dev);
         assert_eq!(pgftl.map_size(), (total / DEVICE_PAGE_SIZE + 1) * 4);
         assert_eq!(pgftl.map_entries(), total / DEVICE_PAGE_SIZE + 1);
         assert_eq!(pgftl.lpn(DEVICE_PAGE_SIZE + 7), 1);
@@ -621,11 +617,13 @@ mod tests {
 
     #[test]
     fn free_pages_sums_segments_and_sets_use_bit() {
-        let mut dev = unsafe { MaybeUninit::<device>::zeroed().assume_init() };
-        dev.info.package.nr_blocks = 1;
-
+        let mut dev = Device::new(Ramdisk::new());
+        dev.board_mut().set_geometry(Geometry {
+            nr_blocks: 1,
+            ..Geometry::default()
+        });
         let mut pgftl = PageFtl::new();
-        pgftl.dev = &mut dev;
+        pgftl.install_device(dev);
         pgftl.segments = vec![PageFtlSegment::new(vec![0u64; 1], 3)];
 
         assert_eq!(pgftl.free_pages(), 3);

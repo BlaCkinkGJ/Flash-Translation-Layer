@@ -39,8 +39,8 @@ make check           # cppcheck, flawfinder and lizard over the headers
 make consumer-check  # the C ABI gate, -Wall -Wextra -Werror
 make cargo-clippy    # = cargo clippy --all-targets -- -D warnings
 make cargo-fmt       # = cargo fmt --all -- --check
-make config          # regenerate src/ftl_config.rs and include/ftl-config.h
-make check-config    # drift gate over the two generated files
+make config          # regenerate src/ftl_config.rs
+make check-config    # drift gate over the generated file
 ```
 
 `make cargo-loom` model-checks the completion handshake and `make cargo-miri`

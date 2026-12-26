@@ -1,113 +1,120 @@
-//! The handshake between an I/O completion callback and the thread waiting on
-//! it, kept here so the Loom model drives the production code.
+//! Handshake between an asynchronous backend completion and its waiter.
 //!
-//! A request carries its own mutex, condition variable and finished word,
-//! because C reads them directly (`struct device_request` in `include/device.h`).
-//! [`Completion`] is what the protocol needs, [`finish`] and [`wait`] are the
-//! protocol, and [`RawCompletion`] is the pthread form. Under `cfg(loom)` the
-//! tests below run the same [`finish`] and [`wait`] over Loom primitives.
+//! The trait in this module keeps the protocol small so the Loom model under
+//! `cfg(loom)` can run the same `finish` and `wait` operations over its own
+//! synchronization types. Production code uses [`ThreadCompletion`], a small
+//! native wrapper around `Mutex`, `Condvar` and an atomic finished flag.
 
-/// The lock, the condition variable and the finished word of one request.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+
+/// The lock, condition variable and finished flag of one completion.
 pub trait Completion {
-    /// The lock guard, held from [`Completion::lock`] to
-    /// [`Completion::unlock`] and across [`Completion::cond_wait`].
+    /// The lock guard held around the finished flag check.
     type Guard<'a>
     where
         Self: 'a;
 
     /// Take the lock.
-    fn lock<'a>(&'a self) -> Self::Guard<'a>;
-    /// Wait on the condition variable, which releases the lock while it waits
-    /// and returns it held.
+    fn lock(&self) -> Self::Guard<'_>;
+    /// Wait for a signal while the lock is held.
     fn cond_wait<'a>(&'a self, guard: Self::Guard<'a>) -> Self::Guard<'a>;
     /// Release the lock.
     fn unlock(&self, guard: Self::Guard<'_>);
     /// Wake one waiter.
     fn cond_signal(&self);
-    /// Read the finished word. Only called while the lock is held.
-    fn finished(&self) -> bool;
-    /// Set the finished word. Only called while the lock is held.
+    /// Whether the operation is finished.
+    fn is_finished(&self) -> bool;
+    /// Mark the operation finished.
     fn set_finished(&self);
 }
 
-/// Signal the waiter, then mark the request finished, under the lock. C's
-/// `page_ftl_read_end_rq` does this (`ftl/page/page-read.c:36-41`). The signal
-/// is skipped when already finished, so a second callback cannot lose a wakeup.
+/// Signal a waiter if the completion is not already finished.
 pub fn finish<C: Completion>(completion: &C) {
     let guard = completion.lock();
-    if !completion.finished() {
+    if !completion.is_finished() {
         completion.cond_signal();
     }
     completion.set_finished();
     completion.unlock(guard);
 }
 
-/// Wait until the request is finished. C waits on the condition variable under
-/// the lock.
+/// Block until the completion is finished.
 pub fn wait<C: Completion>(completion: &C) {
     let mut guard = completion.lock();
-    while !completion.finished() {
+    while !completion.is_finished() {
         guard = completion.cond_wait(guard);
     }
     completion.unlock(guard);
 }
 
-/// [`Completion`] over a C-visible [`device_request`], whose pthread types C
-/// laid out. The pointer is crate visible, so safe code outside cannot build
-/// one around an arbitrary address.
-///
-/// [`device_request`]: crate::device::device_request
-pub struct RawCompletion(pub(crate) *mut crate::device::device_request);
+/// Native completion used by an asynchronous backend.
+pub(crate) struct ThreadCompletion {
+    finished: AtomicBool,
+    lock: Mutex<()>,
+    cond: Condvar,
+}
 
-impl Completion for RawCompletion {
-    type Guard<'a> = ();
-
-    fn lock(&self) {
-        // SAFETY: `RawCompletion` wraps a live request whose mutex C initialized.
-        unsafe { libc::pthread_mutex_lock(core::ptr::addr_of_mut!((*self.0).mutex)) };
-    }
-
-    fn cond_wait(&self, _guard: ()) {
-        // SAFETY: the mutex is held and the request's condvar is initialized.
-        unsafe {
-            libc::pthread_cond_wait(
-                core::ptr::addr_of_mut!((*self.0).cond),
-                core::ptr::addr_of_mut!((*self.0).mutex),
-            )
-        };
-    }
-
-    fn unlock(&self, _guard: ()) {
-        // SAFETY: this call releases the mutex the guard holds.
-        unsafe { libc::pthread_mutex_unlock(core::ptr::addr_of_mut!((*self.0).mutex)) };
-    }
-
-    fn cond_signal(&self) {
-        // SAFETY: the request's condvar is initialized and the mutex is held.
-        unsafe { libc::pthread_cond_signal(core::ptr::addr_of_mut!((*self.0).cond)) };
-    }
-
-    fn finished(&self) -> bool {
-        // SAFETY: `is_finish` lives inside the live request and C accesses it
-        // atomically.
-        unsafe {
-            core::sync::atomic::AtomicI32::from_ptr((*self.0).is_finish.get())
-                .load(core::sync::atomic::Ordering::SeqCst)
-                != 0
+impl ThreadCompletion {
+    /// A completion with no finished signal yet.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            finished: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cond: Condvar::new(),
         }
     }
 
-    fn set_finished(&self) {
-        // SAFETY: `is_finish` lives inside the live request and C accesses it
-        // atomically.
-        unsafe {
-            core::sync::atomic::AtomicI32::from_ptr((*self.0).is_finish.get())
-                .store(1, core::sync::atomic::Ordering::SeqCst)
-        };
+    /// Mark the operation complete and wake the waiter.
+    pub(crate) fn finish(&self) {
+        finish(self);
+    }
+
+    /// Block until the operation is complete.
+    pub(crate) fn wait(&self) {
+        wait(self);
     }
 }
 
-/// Loom runs the production [`finish`] and [`wait`] against its own scheduler.
+impl Default for ThreadCompletion {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Completion for ThreadCompletion {
+    type Guard<'a> = MutexGuard<'a, ()>;
+
+    fn lock(&self) -> Self::Guard<'_> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn cond_wait<'a>(&'a self, guard: Self::Guard<'a>) -> Self::Guard<'a> {
+        self.cond
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn unlock(&self, guard: Self::Guard<'_>) {
+        drop(guard);
+    }
+
+    fn cond_signal(&self) {
+        self.cond.notify_one();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    fn set_finished(&self) {
+        self.finished.store(true, Ordering::SeqCst);
+    }
+}
+
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::{finish, wait, Completion};
@@ -134,7 +141,7 @@ mod loom_tests {
     impl Completion for ModelCompletion {
         type Guard<'a> = loom::sync::MutexGuard<'a, ()>;
 
-        fn lock<'a>(&'a self) -> Self::Guard<'a> {
+        fn lock(&self) -> Self::Guard<'_> {
             self.lock.lock().unwrap()
         }
 
@@ -150,7 +157,7 @@ mod loom_tests {
             self.cond.notify_one();
         }
 
-        fn finished(&self) -> bool {
+        fn is_finished(&self) -> bool {
             self.finished.load(Ordering::SeqCst)
         }
 
@@ -159,13 +166,10 @@ mod loom_tests {
         }
     }
 
-    /// The waiter either sees the flag before it waits, or the signal wakes it.
-    /// A lost wakeup would hang Loom instead of failing it.
     #[test]
     fn a_waiter_never_misses_the_finish() {
         loom::model(|| {
             let completion = Arc::new(ModelCompletion::new());
-
             let producer = completion.clone();
             let callback = loom::thread::spawn(move || finish(&*producer));
 
@@ -175,14 +179,10 @@ mod loom_tests {
         });
     }
 
-    /// Two callbacks on one request, which the device API allows, must not
-    /// unlock a waiter that is already gone or signal twice on a finished
-    /// request.
     #[test]
     fn a_second_finish_keeps_the_request_finished() {
         loom::model(|| {
             let completion = Arc::new(ModelCompletion::new());
-
             let first = completion.clone();
             let one = loom::thread::spawn(move || finish(&*first));
             let second = completion.clone();

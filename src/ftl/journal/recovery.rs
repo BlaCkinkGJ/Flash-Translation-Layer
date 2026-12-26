@@ -77,7 +77,7 @@ struct Checkpoint {
 /// it. That separates an incomplete tail from corruption in the middle of the
 /// journal.
 fn check_no_record_after(
-    pgftl: &PageFtl,
+    pgftl: &mut PageFtl,
     segment: usize,
     start: usize,
     base_seq: u64,
@@ -102,7 +102,7 @@ fn check_no_record_after(
 }
 
 fn read_checkpoint_body(
-    pgftl: &PageFtl,
+    pgftl: &mut PageFtl,
     slot_start: usize,
     slot_segments: usize,
     pages: usize,
@@ -131,7 +131,7 @@ fn read_checkpoint_body(
 }
 
 fn read_checkpoint(
-    pgftl: &PageFtl,
+    pgftl: &mut PageFtl,
     slot: usize,
     slot_start: usize,
     slot_segments: usize,
@@ -204,7 +204,7 @@ struct CheckpointSelection {
     invalid: Option<io::Error>,
 }
 
-fn load_checkpoints(pgftl: &PageFtl, layout: &Layout) -> io::Result<CheckpointSelection> {
+fn load_checkpoints(pgftl: &mut PageFtl, layout: &Layout) -> io::Result<CheckpointSelection> {
     layout.checkpoint_slots.iter().enumerate().try_fold(
         CheckpointSelection {
             selected: None,

@@ -1,4 +1,3 @@
-use core::ffi::c_void;
 use std::collections::HashSet;
 use std::io;
 
@@ -218,17 +217,8 @@ pub(super) fn paddr_parts(paddr: u32) -> (usize, usize) {
 }
 
 fn checksum_parts(first: &[u8], second: &[u8]) -> u32 {
-    // SAFETY: both slices are live and `crc32` reads exactly their lengths.
-    let crc = unsafe { crc32::crc32(first.as_ptr().cast::<c_void>(), first.len(), CRC32_INIT) };
-    // SAFETY: `second` is live and the final xor is undone for the
-    // incremental form documented by `crc32`.
-    unsafe {
-        crc32::crc32(
-            second.as_ptr().cast::<c_void>(),
-            second.len(),
-            crc ^ CRC32_INIT,
-        )
-    }
+    let crc = crc32::crc32(first, CRC32_INIT);
+    crc32::crc32(second, crc ^ CRC32_INIT)
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {

@@ -9,13 +9,11 @@
 //! the readers got back (`:240-252`). This program keeps that order.
 //!
 //! The point of a binary is the consumer side of the exported symbols.
-//! `tests/integration.rs` drives the same entry points from inside the crate,
-//! while `make integration-test` links this program against the crate the way a
-//! C consumer does. The entry points are `ffi_module_init` / `ffi_module_exit`
-//! and `ffi_flash_read` / `ffi_flash_write`. `open`, `ioctl` and `close` go
-//! through `flash->f_op`. C spells the data path `flash->f_op->read` / `->write`
-//! rather than the wrapper pair, the one place this port calls a different
-//! symbol to reach the same operation.
+//! `tests/integration.rs` covers the native `FlashHandle` path from inside the
+//! crate, while `make integration-test` links this program against the crate
+//! the way a C consumer does. The entry points are `ffi_module_init` /
+//! `ffi_module_exit`, and every operation, including `open`, `write`, `read`,
+//! `ioctl` and `close`, goes through `flash->f_op` like the C consumer.
 //!
 //! Deviations from `integration-test.c`:
 //! - The compile time device selection is gone: this is the ramdisk build the
@@ -43,11 +41,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ftl_rust::device::DeviceModule;
-use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page_interface;
+use ftl_rust::ffi_flash::flash_device;
+use ftl_rust::ffi_module::{ffi_module_exit, ffi_module_init};
 use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
-use ftl_rust::module::{self, PAGE_FTL_MODULE};
+use ftl_rust::module::PAGE_FTL_MODULE;
 use libc::{off_t, ssize_t};
+
+/// Drive the flash table's `read` hook for `buffer` at `offset`.
+unsafe fn flash_read(flash: *mut flash_device, buffer: &mut [u8], offset: off_t) -> ssize_t {
+    let read = (*(*flash).f_op).read.expect("page FTL installs read");
+    read(flash, buffer.as_mut_ptr().cast(), buffer.len(), offset)
+}
+
+/// Drive the flash table's `write` hook for `buffer` at `offset`.
+unsafe fn flash_write(flash: *mut flash_device, buffer: &mut [u8], offset: off_t) -> ssize_t {
+    let write = (*(*flash).f_op).write.expect("page FTL installs write");
+    write(flash, buffer.as_mut_ptr().cast(), buffer.len(), offset)
+}
 
 /// C's `BLOCK_SIZE`, the transfer size of every request
 /// (`integration-test.c:37`).
@@ -170,14 +180,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         // Safety: `flash` is the live handle the module init returned and stays
         // open until every worker has joined, and `buffer` is `BLOCK_SIZE`
         // writable bytes.
-        let ret = unsafe {
-            page_interface::ffi_flash_read(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
+        let ret = unsafe { flash_read(flash, &mut buffer, offset as off_t) };
         let first = i64::from_ne_bytes(buffer[..8].try_into().expect("8 bytes"));
 
         // C retries the same offset on a device error or a zero first word past
@@ -227,14 +230,7 @@ fn write_thread(flash: SharedFlash, seed: u64) {
 
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
-        let ret = unsafe {
-            page_interface::ffi_flash_write(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
+        let ret = unsafe { flash_write(flash, &mut buffer, offset as off_t) };
         assert_eq!(
             ret, BLOCK_SIZE as ssize_t,
             "write failed (offset: {offset})"
@@ -262,14 +258,7 @@ fn overwrite_thread(flash: SharedFlash) {
 
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
-        let ret = unsafe {
-            page_interface::ffi_flash_write(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
+        let ret = unsafe { flash_write(flash, &mut buffer, offset as off_t) };
         assert_eq!(
             ret, BLOCK_SIZE as ssize_t,
             "overwrite failed (offset: {offset})"
@@ -306,9 +295,7 @@ fn main() {
 
     // Safety: `flash` is a writable out parameter and `DeviceModule::Ramdisk`
     // is C's `RAMDISK_MODULE` (`integration-test.c:190`).
-    let ret = unsafe {
-        module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64)
-    };
+    let ret = unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64) };
     assert_eq!(ret, 0, "module init failed");
     assert!(!flash.is_null(), "module init left no handle");
 
@@ -336,11 +323,7 @@ fn main() {
     assert_eq!(unsafe { close(flash) }, 0, "close failed");
 
     // Safety: `flash` came from the module init and is now closed.
-    assert_eq!(
-        unsafe { module::ffi_module_exit(flash) },
-        0,
-        "module exit failed"
-    );
+    assert_eq!(unsafe { ffi_module_exit(flash) }, 0, "module exit failed");
 
     if !report_missing_blocks() {
         // C exits 0 here too, which a CI step cannot use. See the deviations

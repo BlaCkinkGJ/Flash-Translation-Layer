@@ -9,7 +9,7 @@ use super::storage::{erase_segment, flush_device, write_page};
 use super::{CHECKPOINT_HEADER_BYTES, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN, KIND_ERASE_DONE};
 
 fn write_checkpoint(
-    pgftl: &PageFtl,
+    pgftl: &mut PageFtl,
     slot_start: usize,
     slot_segments: usize,
     generation: u64,

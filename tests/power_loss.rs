@@ -7,10 +7,9 @@
 //! the same file and checks every acknowledged page byte for byte.
 #![cfg(all(unix, not(feature = "no-journal")))]
 
-use core::ffi::{c_char, c_int, c_void};
-use core::mem::MaybeUninit;
-use core::slice;
+use core::ffi::c_int;
 use std::collections::BTreeMap;
+use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
@@ -21,10 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ftl_rust::device::{
-    device, device_address, device_request, DeviceDirection, DeviceOperations, Request,
-    DEVICE_PAGE_SIZE, PADDR_EMPTY,
+    device_address, Board, Device, DeviceBackend, Geometry, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
-use ftl_rust::ftl::{page_core, page_gc, page_read, page_write, PageFtl};
+use ftl_rust::ftl::{page_core, page_gc, page_read, page_write, PageFtl, PageRequest};
 
 const NR_USER_SEGMENTS: usize = 12;
 const NR_SEGMENTS: usize = NR_USER_SEGMENTS + 3;
@@ -274,37 +272,29 @@ fn persist_partial_erase(state: &mut FileFlashState, segment: usize) {
     let _ = state.file.sync_data();
 }
 
-impl DeviceOperations for FileFlash {
-    unsafe fn open(&self, dev: *mut device, _name: *const c_char, _flags: c_int) -> c_int {
+impl DeviceBackend for FileFlash {
+    fn open(&mut self, board: &mut Board, _name: Option<&CStr>, _flags: c_int) -> c_int {
         let state = self.state.lock().expect("file flash state lock");
-        // SAFETY: `dev` is the live device this backend was installed into.
-        unsafe {
-            (*dev).info.nr_bus = 1;
-            (*dev).info.nr_chips = 1;
-            (*dev).info.package.block.nr_pages = state.pages_per_segment;
-            (*dev).info.package.block.page.size = state.page_size;
-            (*dev).info.package.nr_blocks = state.nr_segments;
-            (*dev).badseg_bitmap = core::ptr::null_mut();
-        }
+        board.set_geometry(Geometry {
+            nr_bus: 1,
+            nr_chips: 1,
+            nr_blocks: state.nr_segments,
+            pages_per_block: state.pages_per_segment,
+            page_size: state.page_size,
+        });
+        board.allocate_badseg_bitmap();
         0
     }
 
-    unsafe fn write(&self, _dev: *mut device, request: *mut device_request) -> isize {
+    fn write(&mut self, _board: &Board, paddr: device_address, data: &[u8]) -> isize {
         let mut state = self.state.lock().expect("file flash state lock");
-        // SAFETY: `request` is a live request for this call.
-        let request = unsafe { &mut *request };
-        if request.data.is_null() || request.direction() != Some(DeviceDirection::Write) {
+        if data.len() != state.page_size {
             return -(libc::EINVAL as isize);
         }
-        if request.data_len != state.page_size {
-            return -(libc::EINVAL as isize);
-        }
-        let Some((segment, page)) = locate(&state, request.paddr) else {
+        let Some((segment, page)) = locate(&state, paddr) else {
             return -(libc::EINVAL as isize);
         };
         let page_size = state.page_size;
-        // SAFETY: the request contract gives `data` `data_len` readable bytes.
-        let source = unsafe { slice::from_raw_parts(request.data as *const u8, page_size) };
         let index = state.index(segment, page);
         if state.programmed[index] != 0 {
             persist_double_program(&mut state);
@@ -312,54 +302,34 @@ impl DeviceOperations for FileFlash {
         }
         if let Some(mode) = fault_fires(&mut state, &self.stats) {
             if mode == CrashMode::Partial {
-                persist_partial_write(&mut state, index, source);
+                persist_partial_write(&mut state, index, data);
             }
             kill_now();
         }
         state.programmed[index] = 1;
         state.meta_dirty = true;
-        state.pages[index * page_size..(index + 1) * page_size].copy_from_slice(source);
+        state.pages[index * page_size..(index + 1) * page_size].copy_from_slice(data);
         state.dirty_pages[index] = true;
-        // SAFETY: `request` is live and its callback, when present, is valid.
-        if let Some(end_rq) = request.end_rq {
-            unsafe { end_rq(request) };
-        }
         page_size as isize
     }
 
-    unsafe fn read(&self, _dev: *mut device, request: *mut device_request) -> isize {
+    fn read(&self, _board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         let state = self.state.lock().expect("file flash state lock");
-        // SAFETY: `request` is a live request for this call.
-        let request = unsafe { &mut *request };
-        if request.data.is_null() || request.direction() != Some(DeviceDirection::Read) {
+        if data.len() != state.page_size {
             return -(libc::EINVAL as isize);
         }
-        if request.data_len != state.page_size {
-            return -(libc::EINVAL as isize);
-        }
-        let Some((segment, page)) = locate(&state, request.paddr) else {
+        let Some((segment, page)) = locate(&state, paddr) else {
             return -(libc::EINVAL as isize);
         };
         let page_size = state.page_size;
         let index = state.index(segment, page);
-        // SAFETY: the request contract gives `data` `data_len` writable bytes.
-        let destination = unsafe { slice::from_raw_parts_mut(request.data as *mut u8, page_size) };
-        destination.copy_from_slice(&state.pages[index * page_size..(index + 1) * page_size]);
-        // SAFETY: `request` is live and its callback, when present, is valid.
-        if let Some(end_rq) = request.end_rq {
-            unsafe { end_rq(request) };
-        }
+        data.copy_from_slice(&state.pages[index * page_size..(index + 1) * page_size]);
         page_size as isize
     }
 
-    unsafe fn erase(&self, _dev: *mut device, request: *mut device_request) -> c_int {
+    fn erase(&mut self, _board: &mut Board, paddr: device_address) -> c_int {
         let mut state = self.state.lock().expect("file flash state lock");
-        // SAFETY: `request` is a live request for this call.
-        let request = unsafe { &mut *request };
-        if request.direction() != Some(DeviceDirection::Erase) {
-            return -libc::EINVAL;
-        }
-        let segment = request.paddr.block() as usize;
+        let segment = paddr.block() as usize;
         if segment >= state.nr_segments {
             return -libc::EINVAL;
         }
@@ -377,18 +347,14 @@ impl DeviceOperations for FileFlash {
             state.dirty_pages[index] = true;
         }
         state.meta_dirty = true;
-        // SAFETY: `request` is live and its callback, when present, is valid.
-        if let Some(end_rq) = request.end_rq {
-            unsafe { end_rq(request) };
-        }
         0
     }
 
-    unsafe fn close(&self, _dev: *mut device) -> c_int {
+    fn close(&mut self, _board: &mut Board) -> c_int {
         0
     }
 
-    unsafe fn flush(&self, _dev: *mut device) -> c_int {
+    fn flush(&mut self, _board: &Board) -> c_int {
         let mut state = self.state.lock().expect("file flash state lock");
         if let Some(mode) = fault_fires(&mut state, &self.stats) {
             if mode == CrashMode::Partial {
@@ -403,50 +369,38 @@ impl DeviceOperations for FileFlash {
     }
 }
 
-fn test_device(path: &Path, fault: Option<Fault>, stats: Arc<Stats>) -> *mut device {
-    let backend = FileFlash::new(path, fault, stats).expect("open file flash");
-    let mut dev = Box::new(unsafe { MaybeUninit::<device>::zeroed().assume_init() });
-    // SAFETY: `dev` is a fresh zeroed device with no backend installed yet.
-    unsafe { dev.install_backend(backend) };
-    Box::into_raw(dev)
-}
-
 struct Ftl {
     pgftl: Box<PageFtl>,
 }
 
 impl Ftl {
     fn open(path: &Path, fault: Option<Fault>, stats: Arc<Stats>) -> Self {
-        let dev = test_device(path, fault, stats);
+        let backend = FileFlash::new(path, fault, stats).expect("open file flash");
         let mut pgftl = Box::new(PageFtl::new());
-        pgftl.dev = dev;
-        // SAFETY: `pgftl` is live and unmoved for the call.
-        let ret =
-            unsafe { page_core::open(core::ptr::addr_of_mut!(*pgftl), core::ptr::null(), FLAGS) };
+        pgftl.install_device(Device::new(backend));
+        let ret = page_core::open_without_collector(pgftl.as_mut(), None, FLAGS);
         assert_eq!(ret, 0, "page FTL open");
         Self { pgftl }
     }
 
     fn write_byte(&mut self, lpn: usize, byte: u8) -> io::Result<()> {
         let mut data = vec![byte; DEVICE_PAGE_SIZE];
-        let mut request = Request::new()?;
-        request.flag = DeviceDirection::Write.into();
-        request.sector = lpn * DEVICE_PAGE_SIZE;
-        request.data_len = data.len();
-        request.data = data.as_mut_ptr().cast::<c_void>();
-        request.end_rq = None;
+        let mut request = PageRequest::new(
+            ftl_rust::device::DeviceDirection::Write,
+            lpn * DEVICE_PAGE_SIZE,
+            &mut data,
+        );
         page_write::write_page(&mut self.pgftl, &mut request).map(|_| ())
     }
 
     fn read_page(&mut self, lpn: usize) -> Vec<u8> {
         let mut data = vec![0u8; DEVICE_PAGE_SIZE];
-        let mut request = Request::new().expect("allocate read request");
-        request.flag = DeviceDirection::Read.into();
-        request.sector = lpn * DEVICE_PAGE_SIZE;
-        request.data_len = data.len();
-        request.data = data.as_mut_ptr().cast::<c_void>();
-        request.end_rq = None;
-        page_read::read_page(&mut self.pgftl, &mut request).expect("read page");
+        let mut request = PageRequest::new(
+            ftl_rust::device::DeviceDirection::Read,
+            lpn * DEVICE_PAGE_SIZE,
+            &mut data,
+        );
+        page_read::read_page(&self.pgftl, &mut request).expect("read page");
         data
     }
 

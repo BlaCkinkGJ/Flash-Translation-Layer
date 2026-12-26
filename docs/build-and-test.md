@@ -53,7 +53,7 @@ one enables.
 
 ```bash
 make clean && make -j$(nproc)   # archive, integration-test.out, benchmark.out
-make config                       # regenerate the two files from ftl.yaml
+make config                       # regenerate src/ftl_config.rs from ftl.yaml
 make check-config                 # drift gate plus the generator's tests
 make clean && make test USE_LOG_SILENT=1  # Rust tests
 make integration-test                     # end-to-end, takes minutes
@@ -73,18 +73,21 @@ cargo test --features nbd --bin nbd-ftl         # its unit tests
 ```
 
 `ftl.yaml` is the source of truth the generator reads. Its rules, and the
-`make config` / `make check-config` contract over the two committed files it
-generates, are in [tools/AGENTS.md](../tools/AGENTS.md).
+`make config` / `make check-config` contract over the generated file, are in
+[tools/AGENTS.md](../tools/AGENTS.md).
 
 ## Testing
 
 Rust tests are unit tests beside the code plus `tests/integration.rs` and
 `tests/power_loss.rs`, run by `make test` (`cargo test --all-targets` with the
-derived feature flags). The page FTL unit tests run over the ramdisk and the
-in-memory fault backend in `src/device/test_flash.rs`, which checks every
-journal, write and GC boundary. The feature-gated file backend adds
-`cargo test --features file` coverage for its own persistence and for Page FTL
-journal and checkpoint recovery over the file. `tests/power_loss.rs` keeps
+derived feature flags). `tests/integration.rs` drives the native `FlashHandle`
+API over the ramdisk. The `integration-test` binary exercises the exported C
+table through `flash->f_op` and is run by `make integration-test`. The page FTL
+unit tests run over the ramdisk and the in-memory fault backend in
+`src/device/test_flash.rs`, which checks every journal, write and GC boundary.
+The feature-gated file backend adds `cargo test --features file` coverage for
+its own persistence and for Page FTL journal and checkpoint recovery over the
+file. `tests/power_loss.rs` keeps
 flash contents in a formatted file across processes and kills real child
 processes with `SIGKILL` at every mutating device operation, then reopens the
 file in a verifier child and checks every acknowledged page.
