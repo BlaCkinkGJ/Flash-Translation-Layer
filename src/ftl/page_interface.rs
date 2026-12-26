@@ -100,7 +100,7 @@ impl Ftl for PageFtl {
         unsafe { page_core::open(self as *mut Self, name, flags) }
     }
 
-    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize {
+    fn write(&mut self, mut buffer: &mut [u8], offset: usize) -> isize {
         if !matches!(
             self.o_flags & libc::O_ACCMODE,
             libc::O_WRONLY | libc::O_RDWR
@@ -115,30 +115,31 @@ impl Ftl for PageFtl {
         let page_size = self.dev().page_size();
         let buffer_start = buffer.as_ptr() as usize;
         let mut size = 0usize;
-        let mut remain = buffer.len();
-        let mut ptr = buffer.as_mut_ptr();
         let mut sector = offset;
 
-        while remain > 0 {
+        while !buffer.is_empty() {
+            let remain = buffer.len();
             let pos = self.page_offset(sector);
             let submit_size = if pos + remain < page_size {
                 remain
             } else {
                 page_size - pos
             };
-            // SAFETY: `ptr` is inside the caller's `remain`-byte buffer.
-            let data = unsafe { core::slice::from_raw_parts_mut(ptr, submit_size) };
-            let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
-            pr_debug!(
-                "{} (length: {}, buffer: {}, remain:{})",
-                request.sector(),
-                request.data_len(),
-                ptr as usize - buffer_start,
-                remain
-            );
-            let write_size = match page_core::submit_request(self, &mut request) {
-                Ok(write_size) => write_size,
-                Err(_) => return size as isize,
+            let (data, rest) = buffer.split_at_mut(submit_size);
+            let buffer_offset = data.as_ptr() as usize - buffer_start;
+            let write_size = {
+                let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
+                pr_debug!(
+                    "{} (length: {}, buffer: {}, remain:{})",
+                    request.sector(),
+                    request.data_len(),
+                    buffer_offset,
+                    remain
+                );
+                match page_core::submit_request(self, &mut request) {
+                    Ok(write_size) => write_size,
+                    Err(_) => return size as isize,
+                }
             };
             if write_size as usize != submit_size {
                 pr_err!(
@@ -148,15 +149,13 @@ impl Ftl for PageFtl {
                 return size as isize;
             }
             sector += write_size as usize;
-            remain -= write_size as usize;
-            // SAFETY: `write_size` bytes were consumed inside the buffer.
-            ptr = unsafe { ptr.add(write_size as usize) };
             size += write_size as usize;
+            buffer = rest;
         }
         size as isize
     }
 
-    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
+    fn read(&self, mut buffer: &mut [u8], offset: usize) -> isize {
         if !matches!(
             self.o_flags & libc::O_ACCMODE,
             libc::O_RDONLY | libc::O_RDWR
@@ -170,32 +169,30 @@ impl Ftl for PageFtl {
 
         let page_size = self.dev().page_size();
         let mut size = 0usize;
-        let mut remain = buffer.len();
-        let mut ptr = buffer.as_mut_ptr();
         let mut sector = offset;
 
-        while remain != 0 {
+        while !buffer.is_empty() {
+            let remain = buffer.len();
             let pos = self.page_offset(sector);
             let submit_size = if pos + remain < page_size {
                 remain
             } else {
                 page_size - pos
             };
-            // SAFETY: `ptr` is inside the caller's `remain`-byte buffer.
-            let data = unsafe { core::slice::from_raw_parts_mut(ptr, submit_size) };
-            let mut request = PageRequest::new(DeviceDirection::Read, sector, data);
-            let read_size = match crate::ftl::page_read::read_page(self, &mut request) {
-                Ok(read_size) => read_size,
-                Err(_) => {
-                    pr_err!("page FTL submit request failed");
-                    return -(libc::EINVAL as isize);
+            let (data, rest) = buffer.split_at_mut(submit_size);
+            let read_size = {
+                let mut request = PageRequest::new(DeviceDirection::Read, sector, data);
+                match crate::ftl::page_read::read_page(self, &mut request) {
+                    Ok(read_size) => read_size,
+                    Err(_) => {
+                        pr_err!("page FTL submit request failed");
+                        return -(libc::EINVAL as isize);
+                    }
                 }
             };
             sector += read_size as usize;
-            remain -= read_size as usize;
-            // SAFETY: `read_size` bytes were filled inside the buffer.
-            ptr = unsafe { ptr.add(read_size as usize) };
             size += read_size as usize;
+            buffer = rest;
         }
         size as isize
     }
