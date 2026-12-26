@@ -71,9 +71,9 @@ the raw pointer and converts the C arguments into a slice and
 
 `src/ftl/mod.rs` defines the `PageFtl` structure. Its fields are the L2P table,
 segments, allocation cursor, collector queue, reserved segment count, journal
-state and the owned `Option<Device>`. It also owns the `Arc<Mutex<()>>` shared
-with the flash handle so the collector thread and C callbacks serialize on the
-same lock.
+state and the `OnceCell<Device>` installed once during construction. It also
+owns the `Arc<Mutex<()>>` shared with the flash handle so the collector thread
+and C callbacks serialize on the same lock.
 
 `src/ftl/page_interface.rs` implements `Ftl for PageFtl` and provides the
 backend factory. A read or write splits the caller's slice into one
@@ -89,11 +89,13 @@ FTL pointer and takes the same lock through `PageFtlLock`.
 ### 2.3 Device layer
 
 `src/device/mod.rs` defines the safe `DeviceBackend` trait with methods
-`open`, `write`, `read`, `erase`, `close` and a default `flush`. Methods take
-`&mut self` and safe values: `Board`, `device_address` and byte slices.
+`open`, `write`, `read`, `erase`, `close` and a default `flush`. `read` takes
+`&self`, while the mutating methods take `&mut self`. Methods use safe values:
+`Board`, `device_address` and byte slices.
 
 `Board` owns the geometry and bad-segment bitmap. `Device` owns a `Board` and
-one boxed `DeviceBackend`, and implements the error mapping used by the FTL:
+one boxed `DeviceBackend`. `Device::read_page` takes `&self`, and the other
+operations take `&mut self`. It implements the error mapping used by the FTL:
 negative backend results become negated errno values, short writes become
 `EIO`, and non-negative non-zero erase or flush status becomes `EIO`.
 

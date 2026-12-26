@@ -367,7 +367,7 @@ impl DeviceBackend for ZoneBackend {
         ret
     }
 
-    fn read(&mut self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+    fn read(&self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         let page_size = board.page_size();
         if paddr.lpn == PADDR_EMPTY {
             pr_err!("physical address is not specified");

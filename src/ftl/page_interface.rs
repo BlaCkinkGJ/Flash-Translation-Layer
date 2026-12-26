@@ -30,7 +30,7 @@ use crate::{pr_debug, pr_err};
 
 /// Build a page FTL over `backend` and return it as an erased FTL.
 fn page_ftl<B: DeviceBackend + 'static>(backend: B) -> Box<dyn Ftl> {
-    let mut pgftl = PageFtl::new();
+    let pgftl = PageFtl::new();
     pgftl.install_device(Device::new(backend));
     Box::new(pgftl)
 }
@@ -157,7 +157,7 @@ impl Ftl for PageFtl {
         size as isize
     }
 
-    fn read(&mut self, buffer: &mut [u8], offset: usize) -> isize {
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
         if !matches!(
             self.o_flags & libc::O_ACCMODE,
             libc::O_RDONLY | libc::O_RDWR
@@ -185,7 +185,7 @@ impl Ftl for PageFtl {
             // SAFETY: `ptr` is inside the caller's `remain`-byte buffer.
             let data = unsafe { core::slice::from_raw_parts_mut(ptr, submit_size) };
             let mut request = PageRequest::new(DeviceDirection::Read, sector, data);
-            let read_size = match page_core::submit_request(self, &mut request) {
+            let read_size = match crate::ftl::page_read::read_page(self, &mut request) {
                 Ok(read_size) => read_size,
                 Err(_) => {
                     pr_err!("page FTL submit request failed");
@@ -255,7 +255,7 @@ mod tests {
         let written = Ftl::write(&mut f.pgftl, &mut src, crate::device::DEVICE_PAGE_SIZE - 4);
         assert_eq!(written, 20);
         let mut dst = vec![0u8; 20];
-        let read = Ftl::read(&mut f.pgftl, &mut dst, crate::device::DEVICE_PAGE_SIZE - 4);
+        let read = Ftl::read(&f.pgftl, &mut dst, crate::device::DEVICE_PAGE_SIZE - 4);
         assert_eq!(read, 20);
         assert_eq!(dst, src);
     }
@@ -270,10 +270,7 @@ mod tests {
             -(libc::EINVAL as isize)
         );
         f.pgftl.o_flags = libc::O_CREAT | libc::O_WRONLY;
-        assert_eq!(
-            Ftl::read(&mut f.pgftl, &mut buf, 0),
-            -(libc::EINVAL as isize)
-        );
+        assert_eq!(Ftl::read(&f.pgftl, &mut buf, 0), -(libc::EINVAL as isize));
     }
 
     #[test]

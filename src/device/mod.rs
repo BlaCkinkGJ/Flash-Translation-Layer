@@ -320,7 +320,8 @@ impl Board {
 /// Safe backend interface used by the page FTL.
 ///
 /// Implementations receive the geometry through [`Board`] and transfer whole
-/// pages as slices. Every method owns synchronization through `&mut self`.
+/// pages as slices. Read takes `&self`, while operations that change backend
+/// state take `&mut self`.
 pub trait DeviceBackend: 'static {
     /// Open the backend and initialize its geometry and buffers.
     fn open(&mut self, board: &mut Board, name: Option<&CStr>, flags: c_int) -> c_int;
@@ -329,7 +330,7 @@ pub trait DeviceBackend: 'static {
     fn write(&mut self, board: &Board, paddr: device_address, data: &[u8]) -> isize;
 
     /// Read one page into `data` from `paddr`.
-    fn read(&mut self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize;
+    fn read(&self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize;
 
     /// Erase the segment holding `paddr`.
     fn erase(&mut self, board: &mut Board, paddr: device_address) -> c_int;
@@ -437,7 +438,7 @@ impl Device {
     ///
     /// # Errors
     /// Returns the backend's negated error code when it reports one.
-    pub fn read_page(&mut self, paddr: device_address, buffer: &mut [u8]) -> io::Result<()> {
+    pub fn read_page(&self, paddr: device_address, buffer: &mut [u8]) -> io::Result<()> {
         debug_assert_eq!(buffer.len(), self.page_size());
         let ret = self.backend.read(&self.board, paddr, buffer);
         if ret < 0 {

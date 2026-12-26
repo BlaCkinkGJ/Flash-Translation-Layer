@@ -175,7 +175,7 @@ impl DeviceBackend for Raspberry {
         page_size as isize
     }
 
-    fn read(&mut self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+    fn read(&self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         if paddr.lpn == PADDR_EMPTY {
             pr_err!("physical address is not specified");
             return -(libc::EINVAL as isize);
@@ -393,12 +393,12 @@ mod tests {
         let read_paddr = device_address::from((5 << VIEW_BITS) | 9);
         READ_RESULT.store(libc::EIO, Ordering::SeqCst);
         assert_eq!(
-            DeviceBackend::read(&mut backend, &board, read_paddr, &mut page),
+            DeviceBackend::read(&backend, &board, read_paddr, &mut page),
             libc::EIO as isize
         );
         READ_RESULT.store(0, Ordering::SeqCst);
         assert_eq!(
-            DeviceBackend::read(&mut backend, &board, read_paddr, &mut page),
+            DeviceBackend::read(&backend, &board, read_paddr, &mut page),
             PAGE_SIZE as isize
         );
         assert_eq!(unpack(READ_ADDRESS.load(Ordering::SeqCst)), (5, 9));
@@ -426,7 +426,7 @@ mod tests {
         );
         assert_eq!(
             DeviceBackend::read(
-                &mut backend,
+                &backend,
                 &board,
                 device_address::from(PADDR_EMPTY),
                 &mut page.clone()

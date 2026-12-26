@@ -422,7 +422,7 @@ impl DeviceBackend for Bluedbm {
         ret
     }
 
-    fn read(&mut self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+    fn read(&self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         if self.mio.is_null() {
             pr_err!("memio global structure doesn't exist");
             return -(libc::EFAULT as isize);
@@ -757,7 +757,7 @@ mod tests {
         );
         assert_eq!(
             DeviceBackend::read(
-                &mut backend,
+                &backend,
                 &board,
                 device_address::from(PADDR_EMPTY),
                 &mut data

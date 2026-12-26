@@ -95,7 +95,7 @@ impl DeviceBackend for Ramdisk {
         data.len() as isize
     }
 
-    fn read(&mut self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+    fn read(&self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         let page_size = board.page_size();
         if data.len() != page_size {
             pr_err!(

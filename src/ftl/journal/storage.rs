@@ -8,7 +8,7 @@ fn page_address(segment: usize, page: usize) -> device_address {
 }
 
 pub(super) fn read_page(
-    pgftl: &mut PageFtl,
+    pgftl: &PageFtl,
     segment: usize,
     page: usize,
     buf: &mut [u8],
@@ -17,7 +17,7 @@ pub(super) fn read_page(
     if buf.len() != page_size {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    pgftl.dev_mut().read_page(page_address(segment, page), buf)
+    pgftl.dev().read_page(page_address(segment, page), buf)
 }
 
 pub(super) fn write_page(

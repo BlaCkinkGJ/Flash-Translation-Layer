@@ -58,9 +58,10 @@ pub struct flash_operations {
 
 /// Native interface from the flash layer to an FTL implementation.
 ///
-/// Methods take `&mut self`. The flash handle serializes every call behind one
-/// lock, shared with any collector thread the FTL starts, so an FTL does not
-/// need its own outer synchronization.
+/// Read takes `&self` because it only reads the mapping and device pages.
+/// Mutating methods take `&mut self`. The flash handle serializes every call
+/// behind one lock, shared with any collector thread the FTL starts, so an
+/// FTL does not need its own outer synchronization.
 pub(crate) trait Ftl {
     /// Open the FTL.
     fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int;
@@ -69,7 +70,7 @@ pub(crate) trait Ftl {
     fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize;
 
     /// Read into `buffer` at byte `offset`.
-    fn read(&mut self, buffer: &mut [u8], offset: usize) -> isize;
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize;
 
     /// Run an FTL ioctl command.
     fn ioctl(&mut self, request: c_uint) -> c_int;
@@ -101,7 +102,7 @@ impl<T: Ftl + ?Sized> Ftl for Box<T> {
         (**self).write(buffer, offset)
     }
 
-    fn read(&mut self, buffer: &mut [u8], offset: usize) -> isize {
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
         (**self).read(buffer, offset)
     }
 
@@ -150,6 +151,14 @@ impl FlashAllocation {
         // SAFETY: the handle lock serializes the only access to this cell.
         let slot = unsafe { &mut *self.ftl.get() };
         slot.as_deref_mut().map(body)
+    }
+
+    fn with_ftl_ref<R>(&self, body: impl FnOnce(&(dyn Ftl + 'static)) -> R) -> Option<R> {
+        let _guard = crate::ftl::lock_recover(&self.lock);
+        // SAFETY: the handle lock serializes this shared borrow with every
+        // other access to the cell.
+        let slot = unsafe { &*self.ftl.get() };
+        slot.as_deref().map(body)
     }
 
     /// Run a lifecycle operation without taking the handle lock.
@@ -260,6 +269,13 @@ impl FlashHandle {
         unsafe { self.alloc.as_ref() }.with_ftl(body)
     }
 
+    /// Run `body` on a shared borrow of the installed FTL under the handle
+    /// lock.
+    fn with_ftl_ref<R>(&self, body: impl FnOnce(&(dyn Ftl + 'static)) -> R) -> Option<R> {
+        // SAFETY: the handle owns a live allocation.
+        unsafe { self.alloc.as_ref() }.with_ftl_ref(body)
+    }
+
     /// Open the FTL with `name` and `flags`.
     #[must_use]
     pub fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
@@ -283,7 +299,7 @@ impl FlashHandle {
     /// Read into `buffer` at byte `offset` through the installed FTL.
     #[must_use]
     pub fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
-        self.with_ftl(|ftl| ftl.read(buffer, offset))
+        self.with_ftl_ref(|ftl| ftl.read(buffer, offset))
             .unwrap_or(-(libc::ENODEV as isize))
     }
 
@@ -315,7 +331,7 @@ impl FlashHandle {
     /// Total size of the backing device.
     #[must_use]
     pub fn total_size(&self) -> Option<usize> {
-        self.with_ftl(|ftl| ftl.total_size()).flatten()
+        self.with_ftl_ref(|ftl| ftl.total_size()).flatten()
     }
 }
 
@@ -345,6 +361,24 @@ unsafe fn raw_with_ftl<R>(
     // whose first field is `flash_device`.
     let alloc = unsafe { &*flash.cast::<FlashAllocation>() };
     alloc.with_ftl(body)
+}
+
+/// Run `body` on a shared borrow of the FTL behind a raw flash pointer.
+///
+/// # Safety
+/// `flash` is `NULL` or a live flash handle.
+unsafe fn raw_with_ftl_ref<R>(
+    flash: *mut flash_device,
+    body: impl FnOnce(&(dyn Ftl + 'static)) -> R,
+) -> Option<R> {
+    if flash.is_null() {
+        pr_err!("flash pointer doesn't exist");
+        return None;
+    }
+    // SAFETY: the caller guarantees the pointer is a live `FlashAllocation`
+    // whose first field is `flash_device`.
+    let alloc = unsafe { &*flash.cast::<FlashAllocation>() };
+    alloc.with_ftl_ref(body)
 }
 
 /// Run a lifecycle operation on the FTL behind a raw flash pointer without
@@ -429,8 +463,8 @@ unsafe extern "C" fn shim_read(
     // SAFETY: the caller passed `count` writable bytes at `buffer`.
     let data = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     // SAFETY: the callback receives a live flash pointer from C.
-    unsafe { raw_with_ftl(flash, |ftl| ftl.read(data, offset)) }.unwrap_or(-(libc::EINVAL as isize))
-        as ssize_t
+    unsafe { raw_with_ftl_ref(flash, |ftl| ftl.read(data, offset)) }
+        .unwrap_or(-(libc::EINVAL as isize)) as ssize_t
 }
 
 /// C's `ioctl` callback.
@@ -453,7 +487,7 @@ unsafe extern "C" fn shim_close(flash: *mut flash_device) -> c_int {
 #[must_use]
 pub unsafe fn flash_total_size(flash: *mut flash_device) -> Option<usize> {
     // SAFETY: the caller guarantees a live flash handle.
-    unsafe { raw_with_ftl(flash, |ftl| ftl.total_size()) }.flatten()
+    unsafe { raw_with_ftl_ref(flash, |ftl| ftl.total_size()) }.flatten()
 }
 
 /// Initialize the flash layer, mirroring C's `flash_module_init`.
@@ -508,7 +542,7 @@ mod tests {
         fn write(&mut self, buffer: &mut [u8], _offset: usize) -> isize {
             buffer.len() as isize
         }
-        fn read(&mut self, buffer: &mut [u8], _offset: usize) -> isize {
+        fn read(&self, buffer: &mut [u8], _offset: usize) -> isize {
             buffer.fill(0);
             buffer.len() as isize
         }

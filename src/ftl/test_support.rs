@@ -81,7 +81,7 @@ impl DeviceBackend for TestBackend {
         self.inner.write(board, paddr, data)
     }
 
-    fn read(&mut self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+    fn read(&self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         if TestFaults::enabled(&self.faults.fail_read) {
             return -(libc::EIO as isize);
         }
@@ -225,7 +225,7 @@ impl CoreFixture {
         ));
         faults.keep_geometry.store(true, Ordering::SeqCst);
 
-        let mut pgftl = Box::new(PageFtl::new());
+        let pgftl = Box::new(PageFtl::new());
         pgftl.install_device(dev);
         Self { pgftl, faults }
     }
@@ -266,7 +266,7 @@ pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<u
 /// Read `buf.len()` bytes at absolute byte `sector` through the read path.
 pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usize> {
     let mut request = PageRequest::new(DeviceDirection::Read, sector, buf);
-    page_read::read_page(&mut f.pgftl, &mut request)
+    page_read::read_page(&f.pgftl, &mut request)
 }
 
 /// Read physical page `ppn` straight from the device.

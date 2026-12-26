@@ -313,7 +313,7 @@ impl DeviceBackend for FileFlash {
         page_size as isize
     }
 
-    fn read(&mut self, _board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+    fn read(&self, _board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         let state = self.state.lock().expect("file flash state lock");
         if data.len() != state.page_size {
             return -(libc::EINVAL as isize);
@@ -401,7 +401,7 @@ impl Ftl {
             lpn * DEVICE_PAGE_SIZE,
             &mut data,
         );
-        page_read::read_page(&mut self.pgftl, &mut request).expect("read page");
+        page_read::read_page(&self.pgftl, &mut request).expect("read page");
         data
     }
 

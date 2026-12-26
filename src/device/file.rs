@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 
 use crate::device::{
     device_address, Board, DeviceBackend, Geometry, DEVICE_NR_BLOCKS_BITS, DEVICE_NR_BUS_BITS,
@@ -238,6 +239,29 @@ impl FileState {
     }
 }
 
+/// Read one stored page without moving the shared file cursor.
+fn read_at(state: &FileState, index: usize, data: &mut [u8]) -> io::Result<()> {
+    let mut offset = state.geometry.data_offset + (index * state.geometry.page_size) as u64;
+    let mut filled = 0;
+    while filled < data.len() {
+        match state.file.read_at(&mut data[filled..], offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "file flash read reached end of file",
+                ));
+            }
+            Ok(count) => {
+                filled += count;
+                offset += count as u64;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// Persistent file-backed flash device.
 pub struct FileDevice {
     state: Option<FileState>,
@@ -310,8 +334,8 @@ impl DeviceBackend for FileDevice {
         state.geometry.page_size as isize
     }
 
-    fn read(&mut self, _board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
-        let Some(state) = self.state.as_mut() else {
+    fn read(&self, _board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+        let Some(state) = self.state.as_ref() else {
             pr_err!("file flash is not open");
             return -(libc::EBADF as isize);
         };
@@ -332,13 +356,7 @@ impl DeviceBackend for FileDevice {
                 data.fill(0);
                 Ok(())
             }
-            None => {
-                let offset = state.geometry.data_offset + (index * state.geometry.page_size) as u64;
-                state
-                    .file
-                    .seek(SeekFrom::Start(offset))
-                    .and_then(|_| state.file.read_exact(data))
-            }
+            None => read_at(state, index, data),
         };
         result.map_or_else(
             |err| {

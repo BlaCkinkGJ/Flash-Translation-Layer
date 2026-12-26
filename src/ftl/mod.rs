@@ -22,7 +22,8 @@
 //! - The flash handle owns the lock shared with the FTL and its collector
 //!   thread. [`PageFtlLock`] takes that lock and hands out `&mut PageFtl` for
 //!   the collector pass, while the flash callback holds the same lock and
-//!   passes `&mut PageFtl` to the trait methods. C's `gc_mutex` is dropped.
+//!   passes a shared borrow for reads and `&mut PageFtl` for mutating calls.
+//!   C's `gc_mutex` is dropped.
 //! - The one global lock stays, and serial throughput is its intended ceiling
 //!   (Issue #164). Its handoff spins on `try_lock` before parking so short
 //!   critical sections avoid a wakeup.
@@ -47,9 +48,10 @@
 //! - `read_page` borrows a native [`PageRequest`] and never owns a caller
 //!   allocation. Each device I/O goes through [`crate::device::Device`], which
 //!   maps the backend result to `io::Result`.
-//! - `read_page` takes `&mut PageFtl`, replacing C's
-//!   `pthread_mutex_lock(&pgftl->mutex)` around the `trans_map` read
-//!   (`page-read.c:76-78`).
+//! - `read_page` takes `&PageFtl` and the backend `read` takes `&self`, so a
+//!   read never needs mutable access to the FTL or device. The flash handle
+//!   lock still serializes data-path calls. The installed device lives in a
+//!   `OnceCell` because it is set only during construction.
 //! - `read_page` refuses `lpn >= map_entries()`. C reads `trans_map[lpn]` with
 //!   no bound (`page-read.c:71-78`), so a sector past the table reads one entry
 //!   past its end. The port uses the bound `update_map` already applies.
@@ -221,6 +223,7 @@
 //!   hanging the CI job.
 
 use core::sync::atomic::{AtomicI32, Ordering};
+use std::cell::OnceCell;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
@@ -326,8 +329,8 @@ pub struct PageFtl {
     pub alloc_segnum: u64,
     /// One segment (block) per entry.
     pub segments: Vec<PageFtlSegment>,
-    /// Backing device, owned by the FTL for its whole lifetime.
-    pub(crate) dev: Option<Device>,
+    /// Backing device, installed once for the FTL's whole lifetime.
+    pub(crate) dev: OnceCell<Device>,
     /// Lock shared with the flash handle and the collector thread.
     pub(crate) lock: Arc<Mutex<()>>,
     /// C's `pgftl->gc_thread`, the handle [`page_core::close`] joins. `None`
@@ -356,7 +359,7 @@ impl PageFtl {
             trans_map: Vec::new(),
             alloc_segnum: 0,
             segments: Vec::new(),
-            dev: None,
+            dev: OnceCell::new(),
             lock: Arc::new(Mutex::new(())),
             gc_thread: None,
             o_flags: 0,
@@ -367,32 +370,38 @@ impl PageFtl {
         }
     }
 
-    /// Install the owned backing device.
-    pub fn install_device(&mut self, dev: Device) {
-        self.dev = Some(dev);
+    /// Install the owned backing device once.
+    ///
+    /// # Panics
+    /// Panics if a backing device is already installed.
+    pub fn install_device(&self, dev: Device) {
+        assert!(
+            self.dev.set(dev).is_ok(),
+            "page FTL already has a backing device"
+        );
     }
 
     /// Whether a backing device handle is installed.
     #[must_use]
     pub(crate) fn has_device(&self) -> bool {
-        self.dev.is_some()
+        self.dev.get().is_some()
     }
 
     /// Borrow the backing device. Panics when no device is installed.
     #[must_use]
     pub(crate) fn dev(&self) -> &Device {
-        self.dev.as_ref().expect("page FTL has no backing device")
+        self.dev.get().expect("page FTL has no backing device")
     }
 
     /// Borrow the backing device mutably.
     pub(crate) fn dev_mut(&mut self) -> &mut Device {
-        self.dev.as_mut().expect("page FTL has no backing device")
+        self.dev.get_mut().expect("page FTL has no backing device")
     }
 
     /// Total device size in bytes, or `None` when no device is installed.
     #[must_use]
     pub fn device_total_size(&self) -> Option<usize> {
-        self.dev.as_ref().map(Device::total_size)
+        self.dev.get().map(Device::total_size)
     }
 
     /// C's `page_ftl_get_map_size`: bytes in the L2P table.
@@ -547,7 +556,7 @@ mod tests {
         let total = 4 * 512 * DEVICE_PAGE_SIZE;
         assert_eq!(dev.total_size(), total);
 
-        let mut pgftl = PageFtl::new();
+        let pgftl = PageFtl::new();
         pgftl.install_device(dev);
         assert_eq!(pgftl.map_size(), (total / DEVICE_PAGE_SIZE + 1) * 4);
         assert_eq!(pgftl.map_entries(), total / DEVICE_PAGE_SIZE + 1);

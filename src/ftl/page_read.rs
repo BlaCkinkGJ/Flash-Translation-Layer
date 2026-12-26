@@ -24,7 +24,7 @@ use crate::{pr_err, pr_warn};
 ///
 /// # Panics
 /// When the FTL has no backing device.
-pub fn read_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<usize> {
+pub fn read_page(pgftl: &PageFtl, request: &mut PageRequest) -> io::Result<usize> {
     let page_size = pgftl.dev().page_size();
     let lpn = pgftl.lpn(request.sector());
     let offset = pgftl.page_offset(request.sector());
@@ -58,10 +58,10 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<u
     let whole_page = offset == 0 && data_len == page_size && request.has_data();
     let result = if whole_page {
         let buffer = request.data_mut().expect("whole page has a payload");
-        pgftl.dev_mut().read_page(paddr, buffer)
+        pgftl.dev().read_page(paddr, buffer)
     } else {
         let mut scratch = vec![0u8; page_size];
-        pgftl.dev_mut().read_page(paddr, &mut scratch).map(|()| {
+        pgftl.dev().read_page(paddr, &mut scratch).map(|()| {
             if data_len > 0 {
                 if let Some(dst) = request.data_mut() {
                     dst.copy_from_slice(&scratch[offset..offset + data_len]);
@@ -122,7 +122,7 @@ mod tests {
             -(libc::EIO as isize)
         }
 
-        fn read(&mut self, _board: &Board, _paddr: device_address, _data: &mut [u8]) -> isize {
+        fn read(&self, _board: &Board, _paddr: device_address, _data: &mut [u8]) -> isize {
             -(libc::EIO as isize)
         }
 
@@ -157,7 +157,7 @@ mod tests {
 
     fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usize> {
         let mut request = PageRequest::new(DeviceDirection::Read, sector, buf);
-        read_page(&mut f.pgftl, &mut request)
+        read_page(&f.pgftl, &mut request)
     }
 
     fn assert_pattern(buf: &[u8], sector: usize) {
@@ -248,12 +248,12 @@ mod tests {
 
         let mut buf = vec![0u8; 16];
         let mut request = PageRequest::new(DeviceDirection::Read, 0, &mut buf);
-        let err = read_page(&mut pgftl, &mut request).unwrap_err();
+        let err = read_page(&pgftl, &mut request).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
 
         let mut whole = vec![0u8; DEVICE_PAGE_SIZE];
         let mut request = PageRequest::new(DeviceDirection::Read, 0, &mut whole);
-        let err = read_page(&mut pgftl, &mut request).unwrap_err();
+        let err = read_page(&pgftl, &mut request).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
         assert!(whole.iter().all(|byte| *byte == 0));
     }

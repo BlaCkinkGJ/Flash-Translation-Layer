@@ -189,7 +189,7 @@ impl DeviceBackend for TestFlash {
         state.page_size as isize
     }
 
-    fn read(&mut self, _board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+    fn read(&self, _board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         let mut state = self.state.lock().expect("test flash state lock");
         if data.len() != state.page_size {
             return -(libc::EINVAL as isize);

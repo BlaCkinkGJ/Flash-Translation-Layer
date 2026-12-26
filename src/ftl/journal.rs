@@ -220,7 +220,7 @@ mod tests {
             let mut data = vec![0u8; DEVICE_PAGE_SIZE];
             let mut request =
                 PageRequest::new(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut data);
-            page_read::read_page(&mut self.pgftl, &mut request).expect("read page");
+            page_read::read_page(&self.pgftl, &mut request).expect("read page");
             data
         }
 
@@ -659,7 +659,7 @@ mod tests {
                 let mut request =
                     PageRequest::new(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut data);
                 assert_eq!(
-                    page_read::read_page(&mut pgftl, &mut request).expect("read page"),
+                    page_read::read_page(&pgftl, &mut request).expect("read page"),
                     DEVICE_PAGE_SIZE
                 );
                 assert!(data.iter().all(|&byte| byte == 0x20 + lpn as u8));
@@ -677,7 +677,7 @@ mod tests {
                 let mut request =
                     PageRequest::new(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut data);
                 assert_eq!(
-                    page_read::read_page(&mut pgftl, &mut request).expect("read page"),
+                    page_read::read_page(&pgftl, &mut request).expect("read page"),
                     DEVICE_PAGE_SIZE
                 );
                 assert!(data.iter().all(|&byte| byte == 0x20 + lpn as u8));

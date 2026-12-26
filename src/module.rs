@@ -156,7 +156,7 @@ mod tests {
             buffer.len() as isize
         }
 
-        fn read(&mut self, buffer: &mut [u8], _offset: usize) -> isize {
+        fn read(&self, buffer: &mut [u8], _offset: usize) -> isize {
             buffer.len() as isize
         }
 
