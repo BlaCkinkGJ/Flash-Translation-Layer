@@ -59,6 +59,7 @@ struct flash_operations {
 	int (*ioctl)(struct flash_device *, unsigned int request,
 		     ...); /**< for other instruction sets (barely use) */
 	int (*close)(struct flash_device *); /** close the flash device */
+	int (*flush)(struct flash_device *); /**< flush pending writes */
 };
 
 /**
@@ -99,8 +100,11 @@ FLASH_STATIC_ASSERT(offsetof(struct flash_operations, ioctl) ==
 FLASH_STATIC_ASSERT(offsetof(struct flash_operations, close) ==
 			    4 * sizeof(void *),
 		    "flash_operations close must follow ioctl");
-FLASH_STATIC_ASSERT(sizeof(struct flash_operations) == 5 * sizeof(void *),
-		    "flash_operations must be five pointers, no padding");
+FLASH_STATIC_ASSERT(offsetof(struct flash_operations, flush) ==
+			    5 * sizeof(void *),
+		    "flash_operations flush must follow close");
+FLASH_STATIC_ASSERT(sizeof(struct flash_operations) == 6 * sizeof(void *),
+		    "flash_operations must be six pointers, no padding");
 
 #undef FLASH_STATIC_ASSERT
 
