@@ -5,15 +5,11 @@
 //! state. A fault at mutating operation `crash_at` can either drop the
 //! operation or leave a partially programmed page or interrupted erase.
 
-use core::ffi::{c_char, c_int, c_uint};
-use core::mem::MaybeUninit;
-use core::ptr;
-use core::slice;
+use core::ffi::{c_int, CStr};
 use std::sync::{Arc, Mutex};
 
 use crate::device::{
-    device, device_address, device_request, DeviceDirection, DeviceOperations, DEVICE_PAGE_SIZE,
-    PADDR_EMPTY,
+    device_address, Board, DeviceBackend, Geometry, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
 
 /// How a fault at a mutating operation leaves the storage.
@@ -122,29 +118,6 @@ impl TestFlash {
     }
 }
 
-/// Allocate a device with [`TestFlash`] installed over `state`.
-///
-/// # Safety
-/// The returned device must be released with [`free_test_device`] after the FTL
-/// using it is dropped.
-pub unsafe fn test_device(state: Arc<Mutex<TestFlashState>>) -> *mut device {
-    let mut dev = Box::new(MaybeUninit::<device>::zeroed().assume_init());
-    // SAFETY: `dev` is a fresh zeroed device with no backend installed.
-    dev.install_backend(TestFlash::new(state));
-    Box::into_raw(dev)
-}
-
-/// Release a device allocated by [`test_device`].
-///
-/// # Safety
-/// `dev` came from [`test_device`] and no FTL uses it.
-pub unsafe fn free_test_device(dev: *mut device) {
-    // SAFETY: `dev` came from `test_device` with `TestFlash` installed.
-    (*dev).uninstall_backend::<TestFlash>();
-    // SAFETY: `dev` is the allocation from `Box::into_raw` in `test_device`.
-    drop(Box::from_raw(dev));
-}
-
 /// Whether a fault fires on this mutating operation, updating the counters.
 fn fault_fires(state: &mut TestFlashState) -> Option<CrashMode> {
     if state.crashed {
@@ -173,42 +146,34 @@ fn locate(state: &TestFlashState, paddr: device_address) -> Result<(usize, usize
     Ok((segment, page))
 }
 
-impl DeviceOperations for TestFlash {
-    unsafe fn open(&self, dev: *mut device, _name: *const c_char, _flags: c_int) -> c_int {
+impl DeviceBackend for TestFlash {
+    fn open(&mut self, board: &mut Board, _name: Option<&CStr>, _flags: c_int) -> c_int {
         let state = self.state.lock().expect("test flash state lock");
-        // SAFETY: `dev` is the live device this backend was installed into.
-        unsafe {
-            (*dev).info.nr_bus = 1;
-            (*dev).info.nr_chips = 1;
-            (*dev).info.package.block.nr_pages = state.pages_per_segment;
-            (*dev).info.package.block.page.size = state.page_size;
-            (*dev).info.package.nr_blocks = state.nr_segments;
-            (*dev).badseg_bitmap = ptr::null_mut();
-        }
+        board.set_geometry(Geometry {
+            nr_bus: 1,
+            nr_chips: 1,
+            nr_blocks: state.nr_segments,
+            pages_per_block: state.pages_per_segment,
+            page_size: state.page_size,
+        });
         0
     }
 
-    unsafe fn write(&self, _dev: *mut device, request: *mut device_request) -> isize {
+    fn write(&mut self, _board: &Board, paddr: device_address, data: &[u8]) -> isize {
         let mut state = self.state.lock().expect("test flash state lock");
-        // SAFETY: `request` is a live request for the duration of the call.
-        let request = unsafe { &mut *request };
-        if request.data.is_null() || request.direction() != Some(DeviceDirection::Write) {
+        if data.len() != state.page_size {
             return -(libc::EINVAL as isize);
         }
-        if request.data_len != state.page_size {
-            return -(libc::EINVAL as isize);
-        }
-        let Ok((segment, page)) = locate(&state, request.paddr) else {
+        let Ok((segment, page)) = locate(&state, paddr) else {
             return -(libc::EINVAL as isize);
         };
         let page_size = state.page_size;
         if let Some(mode) = fault_fires(&mut state) {
             if mode == CrashMode::Partial {
                 let half = page_size / 2;
-                let source = unsafe { slice::from_raw_parts(request.data as *const u8, half) };
                 let index = state.index(segment, page);
                 let start = index * page_size;
-                state.pages[start..start + half].copy_from_slice(source);
+                state.pages[start..start + half].copy_from_slice(&data[..half]);
                 state.programmed[index] = true;
             }
             return -(libc::EIO as isize);
@@ -220,54 +185,32 @@ impl DeviceOperations for TestFlash {
         }
         state.programmed[index] = true;
         let start = index * page_size;
-        // SAFETY: the request contract gives `data` `data_len` readable bytes.
-        let source = unsafe { slice::from_raw_parts(request.data as *const u8, page_size) };
-        state.pages[start..start + page_size].copy_from_slice(source);
-        // SAFETY: `request` is live and its callback, when present, is valid.
-        if let Some(end_rq) = request.end_rq {
-            unsafe { end_rq(request) };
-        }
+        state.pages[start..start + page_size].copy_from_slice(data);
         state.page_size as isize
     }
 
-    unsafe fn read(&self, _dev: *mut device, request: *mut device_request) -> isize {
+    fn read(&self, _board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
         let mut state = self.state.lock().expect("test flash state lock");
-        // SAFETY: `request` is a live request for the duration of the call.
-        let request = unsafe { &mut *request };
-        if request.data.is_null() || request.direction() != Some(DeviceDirection::Read) {
-            return -(libc::EINVAL as isize);
-        }
-        if request.data_len != state.page_size {
+        if data.len() != state.page_size {
             return -(libc::EINVAL as isize);
         }
         state.reads += 1;
         if state.read_fail_at == Some(state.reads) {
             return -(libc::EIO as isize);
         }
-        let Ok((segment, page)) = locate(&state, request.paddr) else {
+        let Ok((segment, page)) = locate(&state, paddr) else {
             return -(libc::EINVAL as isize);
         };
         let page_size = state.page_size;
         let index = state.index(segment, page);
         let start = index * page_size;
-        // SAFETY: the request contract gives `data` `data_len` writable bytes.
-        let destination = unsafe { slice::from_raw_parts_mut(request.data as *mut u8, page_size) };
-        destination.copy_from_slice(&state.pages[start..start + page_size]);
-        // SAFETY: `request` is live and its callback, when present, is valid.
-        if let Some(end_rq) = request.end_rq {
-            unsafe { end_rq(request) };
-        }
+        data.copy_from_slice(&state.pages[start..start + page_size]);
         state.page_size as isize
     }
 
-    unsafe fn erase(&self, _dev: *mut device, request: *mut device_request) -> c_int {
+    fn erase(&mut self, _board: &mut Board, paddr: device_address) -> c_int {
         let mut state = self.state.lock().expect("test flash state lock");
-        // SAFETY: `request` is a live request for the duration of the call.
-        let request = unsafe { &mut *request };
-        if request.direction() != Some(DeviceDirection::Erase) {
-            return -libc::EINVAL;
-        }
-        let segment = request.paddr.block() as usize;
+        let segment = paddr.block() as usize;
         if segment >= state.nr_segments {
             return -libc::EINVAL;
         }
@@ -290,36 +233,18 @@ impl DeviceOperations for TestFlash {
             state.pages[start..start + page_size].fill(0);
             state.programmed[index] = false;
         });
-        // SAFETY: `request` is live and its callback, when present, is valid.
-        if let Some(end_rq) = request.end_rq {
-            unsafe { end_rq(request) };
-        }
         0
     }
 
-    unsafe fn close(&self, _dev: *mut device) -> c_int {
+    fn close(&mut self, _board: &mut Board) -> c_int {
         0
     }
 
-    unsafe fn flush(&self, _dev: *mut device) -> c_int {
+    fn flush(&mut self, _board: &Board) -> c_int {
         let mut state = self.state.lock().expect("test flash state lock");
         if fault_fires(&mut state).is_some() {
             return -libc::EIO;
         }
         0
-    }
-}
-
-/// Make an erased request for `request`, used by tests that inspect the
-/// backend directly.
-///
-/// # Safety
-/// `request` is a live request.
-pub unsafe fn set_erase(request: *mut device_request, segment: u16) {
-    // SAFETY: the caller owns `request`.
-    unsafe {
-        (*request).flag = DeviceDirection::Erase as c_uint;
-        (*request).paddr = device_address::from_segment_page(segment, 0);
-        (*request).end_rq = None;
     }
 }

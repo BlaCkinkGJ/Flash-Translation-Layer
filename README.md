@@ -29,7 +29,7 @@ flowchart TB
 
         module --> flash
         module --> ftl
-        ftl -->|"installs PAGE_FOPS"| flash
+        ftl -->|"implements Ftl"| flash
         ftl --> device
         ftl --> shared
         ftl --> crc
@@ -42,6 +42,7 @@ flowchart TB
     end
 
     consumer -->|"ffi_* calls"| module
+    file --> storage
     zone --> storage
     bluedbm --> storage
     raspberry --> storage
@@ -51,7 +52,7 @@ flowchart TB
 | --- | --- |
 | `src/` | Rust crate: device layer, five backends, page FTL |
 | `include/` | C ABI headers |
-| `ftl.yaml` | FTL tuning and per-backend geometry |
+| `ftl.yaml` | GC tuning and per-backend geometry |
 | `tools/` | generator from `ftl.yaml` and its tests |
 | `tests/`, `example/` | cargo integration test and `rw_example` |
 | `benchmark.rs`, `integration-test.rs` | cargo bins at the crate root |
@@ -79,19 +80,19 @@ says what each enables, and
 requirement.
 
 `ftl.yaml` is the source of truth for FTL tuning and backend geometry.
-`make config` regenerates `src/ftl_config.rs` and `include/ftl-config.h`, and
-`make check-config` fails on drift. Do not edit the generated files by hand.
+`make config` regenerates `src/ftl_config.rs`, and `make check-config` fails
+on drift. Do not edit the generated file by hand.
 
 To use the library from C:
 
 ```bash
 sudo make install
-gcc -I/usr/local/include/ftl -DFTL_BACKEND_RAMDISK consumer.c \
+gcc -I/usr/local/include/ftl consumer.c \
     -L/usr/local/lib -lftl_rust -lm -lpthread
 ```
 
-Pass the `FTL_BACKEND_*` macro matching the archive and put the matching
-backend library on the link line. `make consumer-check` compiles and runs a
+Put the backend library matching the archive on the link line.
+`make consumer-check` compiles and runs a
 consumer against a staging install. `make install` depends on the archive, so
 `DESTDIR=<dir>` stages the files without root.
 

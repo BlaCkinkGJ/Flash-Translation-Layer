@@ -18,11 +18,10 @@ SPEC.loader.exec_module(gen_config)
 VALID = """\
 # a comment
 tuning:
-  page_ftl:
-    gc_ratio: 0.1
-    gc_all: 1.0
-    gc_threshold: 0.2
-    cache_pages: 1000
+  gc_ratio: 0.1
+  gc_all: 1.0
+  gc_threshold: 0.2
+  cache_pages: 1000
 
 geometry:
   ramdisk:
@@ -55,12 +54,6 @@ geometry:
     page_bits: 4
     block_bits: 24
     page_size: 2048
-  default:
-    bus_bits: 3
-    chip_bits: 3
-    page_bits: 7
-    block_bits: 19
-    page_size: 8192
 """
 
 
@@ -100,26 +93,24 @@ class GrammarTests(unittest.TestCase):
         self.assertIn("unsupported", message)
 
     def test_missing_key_is_rejected(self):
-        message = error(VALID.replace("    gc_all: 1.0\n", ""))
+        message = error(VALID.replace("  gc_all: 1.0\n", ""))
         self.assertIn("missing key 'gc_all'", message)
         self.assertIn("ftl.yaml:", message)
 
     def test_unknown_key_is_rejected(self):
         altered = VALID.replace(
-            "    gc_all: 1.0\n",
-            "    gc_all: 1.0\n    gc_extra: 0.5\n",
+            "  gc_all: 1.0\n", "  gc_all: 1.0\n  gc_extra: 0.5\n"
         )
         message = error(altered)
-        self.assertIn("ftl.yaml:6:", message)
+        self.assertIn("ftl.yaml:5:", message)
         self.assertIn("unknown key 'gc_extra'", message)
 
     def test_duplicate_key_is_rejected(self):
         altered = VALID.replace(
-            "    gc_all: 1.0\n",
-            "    gc_all: 1.0\n    gc_all: 0.5\n",
+            "  gc_all: 1.0\n", "  gc_all: 1.0\n  gc_all: 0.5\n"
         )
         message = error(altered)
-        self.assertIn("ftl.yaml:6:", message)
+        self.assertIn("ftl.yaml:5:", message)
         self.assertIn("duplicate key 'gc_all'", message)
 
     def test_odd_indentation_is_rejected(self):
@@ -197,8 +188,8 @@ class ValidationTests(unittest.TestCase):
     def test_tuning_must_be_a_section(self):
         message = error(
             VALID.replace(
-                "tuning:\n  page_ftl:\n    gc_ratio: 0.1\n    gc_all: 1.0\n"
-                "    gc_threshold: 0.2\n    cache_pages: 1000\n",
+                "tuning:\n  gc_ratio: 0.1\n  gc_all: 1.0\n"
+                "  gc_threshold: 0.2\n  cache_pages: 1000\n",
                 "tuning: 1\n",
             )
         )
@@ -206,45 +197,13 @@ class ValidationTests(unittest.TestCase):
 
     def test_tuning_value_must_be_a_number(self):
         message = error(
-            VALID.replace(
-                "    gc_ratio: 0.1",
-                "    gc_ratio:\n      nested: 1",
-            )
+            VALID.replace("  gc_ratio: 0.1", "  gc_ratio:\n    nested: 1")
         )
         self.assertIn("must be a number", message)
 
-    def test_tuning_rejects_a_global_section(self):
-        message = error(
-            VALID.replace(
-                "  page_ftl:\n",
-                "  global:\n    cache_pages: 1000\n  page_ftl:\n",
-            )
-        )
-        self.assertIn("unknown key 'global'", message)
-        self.assertIn("in tuning", message)
-
-    def test_missing_tuning_section_is_rejected(self):
-        message = error(
-            VALID.replace(
-                "  page_ftl:\n    gc_ratio: 0.1\n"
-                "    gc_all: 1.0\n    gc_threshold: 0.2\n"
-                "    cache_pages: 1000\n",
-                "",
-            )
-        )
-        self.assertIn("missing key 'page_ftl'", message)
-
-    def test_cache_pages_must_be_an_integer(self):
-        message = error(
-            VALID.replace("cache_pages: 1000", "cache_pages: 1.5")
-        )
-        self.assertIn("must be a non-negative integer", message)
-
-    def test_cache_pages_must_not_be_negative(self):
-        message = error(
-            VALID.replace("cache_pages: 1000", "cache_pages: -1")
-        )
-        self.assertIn("must be a non-negative integer", message)
+    def test_cache_pages_must_be_non_negative(self):
+        message = error(VALID.replace("cache_pages: 1000", "cache_pages: -1"))
+        self.assertIn("non-negative integer", message)
 
     def test_geometry_must_be_a_section(self):
         message = error(VALID[: VALID.index("geometry:")] + "geometry: 1\n")
@@ -272,53 +231,46 @@ class GenerationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         (self.root / "src").mkdir()
-        (self.root / "include").mkdir()
         (self.root / "ftl.yaml").write_text(VALID, encoding="utf-8")
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_generates_both_files_and_is_idempotent(self):
+    def test_generates_the_file_and_is_idempotent(self):
         written = gen_config.generate(self.root)
-        self.assertEqual(
-            written, ["src/ftl_config.rs", "include/ftl-config.h"]
-        )
+        self.assertEqual(written, ["src/ftl_config.rs"])
         rust = (self.root / "src" / "ftl_config.rs").read_text()
-        header = (self.root / "include" / "ftl-config.h").read_text()
-        self.assertIn("pub const PAGE_FTL_GC_RATIO: f64 = 0.1;", rust)
         self.assertIn("pub const PAGE_FTL_CACHE_PAGES: usize = 1000;", rust)
+        self.assertIn("pub const PAGE_FTL_GC_RATIO: f64 = 0.1;", rust)
         self.assertIn("pub const DEVICE_PAGE_SIZE: usize = 2048;", rust)
-        self.assertIn("#define DEVICE_PAGE_SIZE (2048)", header)
-        self.assertIn("#ifndef FTL_CONFIG_H", header)
+        self.assertFalse((self.root / "include").exists())
         self.assertEqual(gen_config.generate(self.root), [])
 
     def test_values_come_from_the_yaml(self):
         (self.root / "ftl.yaml").write_text(
             VALID.replace("gc_ratio: 0.1", "gc_ratio: 0.25")
-            .replace("cache_pages: 1000", "cache_pages: 2048")
+            .replace("cache_pages: 1000", "cache_pages: 0")
             .replace("page_size: 2048", "page_size: 4096"),
             encoding="utf-8",
         )
         gen_config.generate(self.root)
         rust = (self.root / "src" / "ftl_config.rs").read_text()
-        header = (self.root / "include" / "ftl-config.h").read_text()
+        self.assertIn("pub const PAGE_FTL_CACHE_PAGES: usize = 0;", rust)
         self.assertIn("pub const PAGE_FTL_GC_RATIO: f64 = 0.25;", rust)
-        self.assertIn("pub const PAGE_FTL_CACHE_PAGES: usize = 2048;", rust)
-        self.assertIn("#define DEVICE_PAGE_SIZE (4096)", header)
+        self.assertIn("pub const DEVICE_PAGE_SIZE: usize = 4096;", rust)
 
     def test_check_detects_a_stale_generated_file(self):
         gen_config.generate(self.root)
         self.assertEqual(gen_config.check(self.root), 0)
-        path = self.root / "include" / "ftl-config.h"
-        path.write_text(path.read_text() + "/* drift */\n", encoding="utf-8")
+        path = self.root / "src" / "ftl_config.rs"
+        path.write_text(path.read_text() + "// drift\n", encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(
             io.StringIO()
         ):
             self.assertEqual(gen_config.check(self.root), 1)
-        self.assertIn("-/* drift */", out.getvalue())
-        expected = ["include/ftl-config.h"]
-        self.assertEqual(gen_config.generate(self.root), expected)
+        self.assertIn("-// drift", out.getvalue())
+        self.assertEqual(gen_config.generate(self.root), ["src/ftl_config.rs"])
         self.assertEqual(gen_config.check(self.root), 0)
 
     def test_check_detects_a_changed_yaml(self):

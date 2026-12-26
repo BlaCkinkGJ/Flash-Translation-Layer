@@ -64,7 +64,7 @@ struct flash_operations {
 /**
  * @brief layout assertions
  *
- * These pin the offsets the Rust port in `src/flash.rs` mirrors. Its
+ * These pin the offsets the Rust port in `src/ffi_flash.rs` mirrors. Its
  * `layout_matches_c` test asserts the same formulas, so a change to either
  * definition breaks a build instead of corrupting a flash device at runtime.
  */
@@ -77,8 +77,9 @@ struct flash_operations {
 
 FLASH_STATIC_ASSERT(offsetof(struct flash_device, f_op) == 0,
 		    "flash_device must start with the operations pointer");
-FLASH_STATIC_ASSERT(offsetof(struct flash_device, f_private) == sizeof(void *),
-		    "flash_device private data must follow the operations pointer");
+FLASH_STATIC_ASSERT(
+	offsetof(struct flash_device, f_private) == sizeof(void *),
+	"flash_device private data must follow the operations pointer");
 FLASH_STATIC_ASSERT(offsetof(struct flash_device, f_submodule_exit) ==
 			    2 * sizeof(void *),
 		    "flash_device submodule exit must follow the private data");
@@ -104,11 +105,11 @@ FLASH_STATIC_ASSERT(sizeof(struct flash_operations) == 5 * sizeof(void *),
 #undef FLASH_STATIC_ASSERT
 
 /*
- * Task 16: `src/flash.rs` is the only implementation. `interface/flash.c` and
- * its `flash_module_init` / `flash_module_exit` pair are gone. A handle now
- * comes from and goes back here, keeping the free matched to the allocation.
- * The assertions above still pin the shared layout, which lets `f_op`,
- * `f_private` and `f_submodule_exit` cross the boundary.
+ * Task 16: `src/ffi_flash.rs` is the only C boundary implementation.
+ * `interface/flash.c` and its `flash_module_init` / `flash_module_exit` pair
+ * are gone. A handle now comes from and goes back here, keeping the free
+ * matched to the allocation. The assertions above still pin the shared layout,
+ * which lets `f_op`, `f_private` and `f_submodule_exit` cross the boundary.
  */
 int ffi_flash_module_init(struct flash_device **, uint64_t flags);
 int ffi_flash_module_exit(struct flash_device *);

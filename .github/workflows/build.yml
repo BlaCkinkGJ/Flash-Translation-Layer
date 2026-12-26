@@ -74,7 +74,7 @@ jobs:
     # `make test` is the Rust suite (`cargo test --all-targets` with the feature
     # flags the Makefile derives), so it covers the separate `make cargo-test`
     # step the C tests used to need. The `silent` feature is the Rust side of
-    # `USE_LOG_SILENT=1` and issue #75 asks for it.
+    # `USE_LOG_SILENT=1`, and the test step below enables it.
     - name: make test
       run: make clean && make test USE_LOG_SILENT=1
     - name: make cargo-clippy
@@ -91,8 +91,8 @@ jobs:
     - name: cargo build --lib --features bluedbm
       run: cargo build --lib --features bluedbm
     # A test build defines the libmemio symbols itself, so the suite runs
-    # without the hardware library. This is the only place the `bluedbm`
-    # feature's code is exercised.
+    # without the hardware library. The bluedbm job below also measures
+    # coverage of this build.
     - name: cargo test --lib --features bluedbm
       run: cargo test --lib --features bluedbm
     # The no-journal feature replaces journal entry points with no-ops and
@@ -116,10 +116,10 @@ jobs:
         npx -y markdownlint-cli2 "docs/**/*.md" README.md AGENTS.md \
           "{src,include,tools}/**/AGENTS.md"
 
-  # The `bluedbm` feature is compiled by the job above but never run by it, and
-  # the zone job compiles the module out. This job runs the suite, which a test
-  # build can do without libmemio, and measures the coverage of the lines it
-  # covers, which is what the changed line gate in AGENTS.md is read from.
+  # The `bluedbm` job runs the feature suite with coverage, which a test build
+  # can do without libmemio. The coverage artifact is what feeds the changed
+  # line gate in AGENTS.md, so this job measures lines the main build compiles
+  # but does not exercise with coverage.
   bluedbm-feature:
     runs-on: ubuntu-latest
     steps:

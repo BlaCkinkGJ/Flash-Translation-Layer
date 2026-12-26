@@ -5,9 +5,9 @@
 //! device read and its request setup. The cache holds no dirty data, so a
 //! cached page is always identical to the programmed page `trans_map` maps.
 //!
-//! The cache is owned by [`crate::ftl::PageFtl`] and every access happens under
-//! [`crate::ftl::PageFtlLock`], so it has no lock of its own. A write that
-//! changes `trans_map` invalidates the LPN through [`PageCache::invalidate`].
+//! The cache is owned by [`crate::ftl::PageFtl`] and reached through interior
+//! mutability while the flash handle holds its state mutex. A write that changes
+//! `trans_map` invalidates the LPN through [`PageCache::invalidate`].
 //!
 //! Replacement is LRU. `order` holds the insertion and hit order, and
 //! `entries` owns each page buffer.
@@ -35,18 +35,17 @@ struct CacheEntry {
 
 impl PageCache {
     /// A cache holding at most `capacity` pages of `page_size` bytes. Zero for
-    /// either value leaves caching disabled and allocates nothing. Returns
-    /// `None` when the total size does not fit an addressable allocation.
+    /// either value leaves caching disabled and allocates nothing.
     #[must_use]
-    pub fn try_new(capacity: usize, page_size: usize) -> Option<Self> {
-        match (capacity, page_size) {
-            (0, _) | (_, 0) => Some(Self::default()),
-            _ if capacity > isize::MAX as usize / page_size => None,
-            _ => Some(PageCache {
+    pub fn new(capacity: usize, page_size: usize) -> Self {
+        if capacity == 0 || page_size == 0 {
+            Self::default()
+        } else {
+            PageCache {
                 capacity,
                 page_size,
                 ..Self::default()
-            }),
+            }
         }
     }
 
@@ -80,12 +79,13 @@ impl PageCache {
     /// Drop the cached copy of `lpn`, if any. Called when a write changes its
     /// mapping.
     pub fn invalidate(&mut self, lpn: usize) {
-        let _ = self.remove(lpn);
+        drop(self.remove(lpn));
     }
 
     /// Return the cached page for `lpn` when it mirrors `paddr`, promoting it
     /// to most recently used. A cache entry tagged with another paddr is stale
     /// and is dropped.
+    #[must_use]
     pub fn get(&mut self, lpn: usize, paddr: u32) -> Option<&[u8]> {
         let stale = self.entries.get(&lpn)?.paddr != paddr;
         if stale {
@@ -108,32 +108,33 @@ impl PageCache {
     /// the same size. An existing entry for `lpn` is replaced in place. A full
     /// cache evicts the least recently used entry first.
     pub fn insert(&mut self, lpn: usize, paddr: u32, page: &[u8]) {
-        if self.capacity == 0 || page.len() != self.page_size {
+        if self.capacity == 0 || self.page_size == 0 || page.len() != self.page_size {
             return;
         }
 
         let tick = self.tick();
-        if let Some(entry) = self.entries.get_mut(&lpn) {
-            entry.buffer.copy_from_slice(page);
-            entry.paddr = paddr;
-            let old = entry.tick;
-            entry.tick = tick;
-            self.order.remove(&old);
-            self.order.insert(tick, lpn);
-            return;
+        match self.entries.get_mut(&lpn) {
+            Some(entry) => {
+                entry.buffer.copy_from_slice(page);
+                entry.paddr = paddr;
+                let old = entry.tick;
+                entry.tick = tick;
+                self.order.remove(&old);
+            }
+            None => {
+                if self.entries.len() >= self.capacity {
+                    self.evict_lru();
+                }
+                self.entries.insert(
+                    lpn,
+                    CacheEntry {
+                        paddr,
+                        tick,
+                        buffer: page.to_vec(),
+                    },
+                );
+            }
         }
-
-        if self.entries.len() >= self.capacity {
-            self.evict_lru();
-        }
-        self.entries.insert(
-            lpn,
-            CacheEntry {
-                paddr,
-                tick,
-                buffer: page.to_vec(),
-            },
-        );
         self.order.insert(tick, lpn);
     }
 
@@ -163,7 +164,7 @@ mod tests {
     use super::*;
 
     fn cache(capacity: usize) -> PageCache {
-        PageCache::try_new(capacity, 8).expect("small cache")
+        PageCache::new(capacity, 8)
     }
 
     fn page(fill: u8, page_size: usize) -> Vec<u8> {
@@ -172,7 +173,7 @@ mod tests {
 
     #[test]
     fn zero_capacity_disables_the_cache() {
-        let mut cache = PageCache::try_new(0, 8).expect("disabled cache");
+        let mut cache = PageCache::new(0, 8);
         cache.insert(0, 1, &page(7, 8));
         assert_eq!(cache.capacity(), 0);
         assert!(cache.is_empty());
@@ -180,8 +181,11 @@ mod tests {
     }
 
     #[test]
-    fn impossible_capacity_is_rejected() {
-        assert!(PageCache::try_new(usize::MAX, 8).is_none());
+    fn zero_page_size_disables_the_cache() {
+        let mut cache = PageCache::new(2, 0);
+        cache.insert(0, 1, &[]);
+        assert_eq!(cache.capacity(), 0);
+        assert!(cache.is_empty());
     }
 
     #[test]
