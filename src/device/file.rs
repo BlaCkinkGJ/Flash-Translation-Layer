@@ -517,6 +517,7 @@ pub unsafe extern "C" fn ffi_file_device_exit(dev: *mut device) -> c_int {
 mod tests {
     use super::*;
     use crate::device::{ffi_device_module_exit, ffi_device_module_init, DeviceModule, Request};
+    #[cfg(not(feature = "no-journal"))]
     use crate::ftl::{page_core, page_read, page_write, PageFtl};
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -811,6 +812,7 @@ mod tests {
         assert_eq!(unsafe { ffi_device_module_exit(dev) }, 0);
     }
 
+    #[cfg(not(feature = "no-journal"))]
     fn ftl_request(direction: DeviceDirection, sector: usize, data: &mut [u8]) -> Request {
         let mut request = Request::new().expect("allocate request");
         request.flag = direction.into();
@@ -822,6 +824,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "no-journal"))]
     fn page_ftl_recovers_over_file_device() {
         let path = TempPath::new("ftl-recover");
         let name = path.cstring();

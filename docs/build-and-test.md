@@ -42,8 +42,12 @@ Each `USE_*_DEVICE` switch enables the cargo feature of the same name (`file`,
 device table and names the library it needs in `DEVICE_LIBS`. `USE_DEBUG=1`
 builds the debug cargo profile, `USE_LOG_SILENT=1` silences the info logs
 (`silent`) and `USE_LEGACY_RANDOM=1` takes the legacy generator
-(`legacy-random`). The switches live in the `Makefile`, which is authoritative,
-and [docs/guards.md](guards.md) has the table of what each one enables.
+(`legacy-random`). `USE_NO_JOURNAL=1` enables the `no-journal` feature, which
+compiles out the on-device journal and checkpoints for volatile performance
+runs. That mode has no recovery or persistence guarantee and should use a
+fresh ramdisk device. The switches live in the `Makefile`, which is
+authoritative, and [docs/guards.md](guards.md) has the table of what each one
+enables.
 
 ## Targets
 

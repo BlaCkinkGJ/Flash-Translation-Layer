@@ -209,6 +209,28 @@ close compaction, so the next `open()` replays the journal. A failed
 compaction marks the journal broken and also leaves the last durable
 checkpoint and journal for the next `open()` to recover.
 
+## Disabling the journal
+
+Build with the `no-journal` feature to remove the journal and checkpoint layer
+for volatile performance measurements:
+
+```bash
+cargo test --lib --features no-journal
+make USE_NO_JOURNAL=1 benchmark.out
+```
+
+In that build the journal module is compiled out. `open` reserves no segments,
+skips recovery and starts with an empty mapping. Writes and GC skip journal
+records and flush calls. `close` writes no checkpoint. The FTL uses every
+device segment for user data, so its capacity differs from the journaled
+build.
+
+This mode has no recovery or persistence guarantee. The mapping is lost when
+the FTL closes or the process exits. Use a fresh volatile device, typically
+ramdisk, for each run. Do not reuse an existing file or zone image. Without
+the reserved journal segments, a reopened image has no mapping for its
+previously programmed pages.
+
 ## Module layout
 
 | File | Responsibility |

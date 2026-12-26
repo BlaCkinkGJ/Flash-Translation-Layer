@@ -213,6 +213,9 @@
 //!   checkpoint, replays the complete journal prefix, discards an incomplete
 //!   tail, resolves an interrupted erase and rejects corrupt durable state
 //!   instead of opening empty.
+//! - Building with the `no-journal` feature compiles the journal module out.
+//!   That mode reserves no segments, skips recovery and checkpoint writes and
+//!   has no persistence guarantee.
 //! - Segment free page counts, not the mapping, decide `use_bits`. A page an
 //!   overwrite invalidated is still programmed and still counted until the
 //!   erase (`page-write.c:43-47`), so the programmed pages are the prefix below
@@ -281,6 +284,7 @@ use std::thread::JoinHandle;
 use crate::device::device;
 use crate::pr_warn;
 
+#[cfg(not(feature = "no-journal"))]
 pub(crate) mod journal;
 pub mod page_core;
 pub mod page_gc;
@@ -389,9 +393,11 @@ pub struct PageFtl {
     /// Bitmap of segments already queued in `gc_list`.
     pub gc_seg_bits: Vec<u64>,
     /// Reserved device segments at the end of the device, holding the two
-    /// checkpoint slots and the journal. Zero for a directly built test FTL.
+    /// checkpoint slots and the journal. Zero for a directly built test FTL
+    /// and for a build with the `no-journal` feature.
     pub(crate) reserved_segments: usize,
     /// On-device journal and checkpoint state, set by [`page_core::open`].
+    #[cfg(not(feature = "no-journal"))]
     pub(crate) journal: Option<journal::JournalState>,
 }
 
@@ -413,6 +419,7 @@ impl PageFtl {
             gc_list: Vec::new(),
             gc_seg_bits: Vec::new(),
             reserved_segments: 0,
+            #[cfg(not(feature = "no-journal"))]
             journal: None,
         }
     }

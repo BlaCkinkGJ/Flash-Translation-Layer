@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Process-kill recovery tests over a file-backed persistent flash.
 //!
 //! The parent test spawns this test binary as a child worker. The worker
@@ -6,6 +5,7 @@
 //! and the backend kills the process with `SIGKILL` at one exact mutating
 //! device operation boundary. The parent then spawns a verifier worker over
 //! the same file and checks every acknowledged page byte for byte.
+#![cfg(all(unix, not(feature = "no-journal")))]
 
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::MaybeUninit;

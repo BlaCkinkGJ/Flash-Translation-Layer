@@ -47,6 +47,10 @@ silent = []
 # xorshift stream, which is all the C switch gated.
 legacy-random = []
 
+# Disable the on-device journal and checkpoints. This is a volatile benchmark
+# mode with no recovery or persistence guarantee.
+no-journal = []
+
 # NBD block device front end over the page FTL.
 nbd = []
 

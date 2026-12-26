@@ -12,7 +12,7 @@
 //!
 //! [`open`] recovers the newest on-device checkpoint and journal through the
 //! journal module, and [`close`] compacts the journal into a new checkpoint
-//! before releasing the state.
+//! before releasing the state. The `no-journal` feature skips both steps.
 
 use core::ffi::{c_char, c_int};
 use core::mem::size_of;
@@ -28,6 +28,7 @@ use crate::bits;
 #[cfg(test)]
 use crate::device::device_address;
 use crate::device::{device_request, DeviceDirection, PADDR_EMPTY};
+#[cfg(not(feature = "no-journal"))]
 use crate::ftl::journal;
 use crate::ftl::page_gc;
 use crate::ftl::page_read;
@@ -336,6 +337,67 @@ unsafe fn open_impl(
     }
 }
 
+#[cfg(not(feature = "no-journal"))]
+fn reserved_journal_segments(
+    total_segments: usize,
+    pages_per_segment: usize,
+    page_size: usize,
+) -> Option<usize> {
+    journal::reserved_segments(total_segments, pages_per_segment, page_size)
+}
+
+#[cfg(feature = "no-journal")]
+fn reserved_journal_segments(
+    _total_segments: usize,
+    _pages_per_segment: usize,
+    _page_size: usize,
+) -> Option<usize> {
+    Some(0)
+}
+
+#[cfg(not(feature = "no-journal"))]
+fn recover_journal(pgftl: &mut PageFtl) -> c_int {
+    match journal::recover(pgftl) {
+        Ok(state) => {
+            pgftl.journal = Some(state);
+            0
+        }
+        Err(err) => {
+            pr_err!("page FTL recovery failed ({})", err);
+            -(err.raw_os_error().unwrap_or(libc::EIO))
+        }
+    }
+}
+
+#[cfg(feature = "no-journal")]
+fn recover_journal(_pgftl: &mut PageFtl) -> c_int {
+    0
+}
+
+#[cfg(not(feature = "no-journal"))]
+fn compact_journal_on_close(pgftl: &mut PageFtl, collector_panicked: bool) {
+    if collector_panicked {
+        pr_err!("the garbage collection thread panicked, leaving the journal for recovery");
+        return;
+    }
+    let dirty = pgftl
+        .journal
+        .as_ref()
+        .is_some_and(|journal| journal.dirty && !journal.broken);
+    if dirty {
+        if let Err(err) = journal::compact(pgftl) {
+            pr_warn!("checkpoint compaction on close failed ({})", err);
+        }
+    }
+}
+
+#[cfg(feature = "no-journal")]
+fn compact_journal_on_close(_pgftl: &mut PageFtl, collector_panicked: bool) {
+    if collector_panicked {
+        pr_err!("the garbage collection thread panicked");
+    }
+}
+
 /// The part of [`open`] that runs before the collector exists, so it may hold
 /// the `&mut PageFtl`. Returns 0 or the negated errno [`open`] passes to
 /// `close` through its exception path.
@@ -370,7 +432,7 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
     let total_segments = pgftl.dev().nr_segments();
     let pages_per_segment = pgftl.dev().pages_per_segment();
     let page_size = pgftl.dev().page_size();
-    let Some(reserved) = journal::reserved_segments(total_segments, pages_per_segment, page_size)
+    let Some(reserved) = reserved_journal_segments(total_segments, pages_per_segment, page_size)
     else {
         pr_err!(
             "device geometry ({} segments, {} pages per segment, {} byte pages) cannot fit journal and checkpoints",
@@ -400,16 +462,7 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
     pgftl.gc_seg_bits = gc_seg_bits;
 
     pgftl.o_flags = flags;
-    match journal::recover(pgftl) {
-        Ok(state) => {
-            pgftl.journal = Some(state);
-            0
-        }
-        Err(err) => {
-            pr_err!("page FTL recovery failed ({})", err);
-            -(err.raw_os_error().unwrap_or(libc::EIO))
-        }
-    }
+    recover_journal(pgftl)
 }
 
 /// C's `open` exception path: release what the call allocated and report
@@ -455,19 +508,7 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     // The collector is gone, so the rest may borrow the FTL again.
     let pgftl = &mut *pgftl;
 
-    if collector_panicked {
-        pr_err!("the garbage collection thread panicked, leaving the journal for recovery");
-    } else {
-        let dirty = pgftl
-            .journal
-            .as_ref()
-            .is_some_and(|journal| journal.dirty && !journal.broken);
-        if dirty {
-            if let Err(err) = journal::compact(pgftl) {
-                pr_warn!("checkpoint compaction on close failed ({})", err);
-            }
-        }
-    }
+    compact_journal_on_close(pgftl, collector_panicked);
 
     // C's `page_ftl_free_segments` and four `free` calls
     // (`ftl/page/page-core.c:382-405`, `:431-450`) become dropping the owned
@@ -477,7 +518,10 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     pgftl.trans_map = Vec::new();
     pgftl.gc_list = Vec::new();
     pgftl.gc_seg_bits = Vec::new();
-    pgftl.journal = None;
+    #[cfg(not(feature = "no-journal"))]
+    {
+        pgftl.journal = None;
+    }
     pgftl.reserved_segments = 0;
 
     // SAFETY: `dev` is non-null on the left of the condition, and a non-null
@@ -563,8 +607,9 @@ mod tests {
     use crate::ftl::test_support::{self, CoreFixture};
     use core::ffi::c_void;
 
-    /// Two user segments of four pages, plus the three reserved journal
-    /// segments, small enough that a write and an overwrite reach the queue.
+    /// Two user segments of four pages, plus the reserved journal segments
+    /// when the journal is enabled, small enough that a write and overwrite
+    /// reach the queue.
     const NR_SEGMENTS: usize = 2;
     const PAGES_PER_SEGMENT: usize = 4;
     /// Payload length every dispatch test uses.
@@ -626,7 +671,7 @@ mod tests {
         assert!(!unsafe { (*dev).badseg_bitmap }.is_null());
         assert_eq!(
             unsafe { (*dev).info.package.nr_blocks },
-            NR_SEGMENTS + journal::RESERVED_SEGMENTS
+            NR_SEGMENTS + test_support::reserved_segments()
         );
         assert_eq!(
             unsafe { (*dev).info.package.block.nr_pages },
@@ -692,6 +737,26 @@ mod tests {
             0
         );
         assert!(reopened.pgftl.trans_map.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "no-journal")]
+    fn no_journal_mode_uses_full_device() {
+        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
+        assert_eq!(
+            unsafe {
+                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), FLAGS)
+            },
+            0
+        );
+        {
+            let pgftl = f.pgftl.as_mut();
+            assert_eq!(pgftl.reserved_segments, 0);
+            assert_eq!(pgftl.user_segments(), NR_SEGMENTS);
+            assert_eq!(pgftl.map_entries(), NR_SEGMENTS * PAGES_PER_SEGMENT + 1);
+            assert_eq!(pgftl.free_pages(), NR_SEGMENTS * PAGES_PER_SEGMENT);
+        }
+        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
     }
 
     #[test]

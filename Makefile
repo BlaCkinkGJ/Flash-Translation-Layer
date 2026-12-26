@@ -18,6 +18,8 @@ USE_DEBUG = 0
 USE_LOG_SILENT = 0
 # Random Generator Setting
 USE_LEGACY_RANDOM = 0
+# Journal Setting
+USE_NO_JOURNAL = 0
 
 ifeq ($(USE_DEBUG), 1)
 CARGO_PROFILE_FLAG =
@@ -92,6 +94,9 @@ endif
 # more, so the cargo feature is what the switch drives.
 ifeq ($(USE_LEGACY_RANDOM), 1)
 RUST_FEATURES += legacy-random
+endif
+ifeq ($(USE_NO_JOURNAL), 1)
+RUST_FEATURES += no-journal
 endif
 ifeq ($(USE_BLUEDBM_DEVICE), 1)
 RUST_FEATURES += bluedbm

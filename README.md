@@ -118,6 +118,11 @@ block count:
 ./benchmark.out -m pgftl -d ramdisk -t write -j 4 -b 1048576 -n 100
 ```
 
+For volatile performance measurements, build with `--features no-journal` or
+`make USE_NO_JOURNAL=1` to compile out the journal and checkpoints. That mode
+has no recovery or persistence guarantee and should use a fresh ramdisk
+device.
+
 ### NBD block device
 
 Linux systems with the `nbd` driver can expose the page FTL as `/dev/nbdN`.

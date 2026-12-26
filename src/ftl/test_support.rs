@@ -33,6 +33,18 @@ use crate::ftl::{PageFtl, PageFtlSegment};
 /// fixture is built.
 const WORDS_PER_SEGMENT: usize = 64;
 
+/// Segments the page FTL reserves for the journal and checkpoints.
+#[cfg(not(feature = "no-journal"))]
+pub(crate) fn reserved_segments() -> usize {
+    crate::ftl::journal::RESERVED_SEGMENTS
+}
+
+/// Segments the page FTL reserves for the journal and checkpoints.
+#[cfg(feature = "no-journal")]
+pub(crate) fn reserved_segments() -> usize {
+    0
+}
+
 /// A real ramdisk device plus the page FTL state the page paths need.
 pub struct Fixture {
     pub dev: *mut device,
@@ -276,7 +288,7 @@ impl CoreFixture {
             assert_eq!(open_device(dev), 0);
             (*dev).info.nr_bus = 1;
             (*dev).info.nr_chips = 1;
-            (*dev).info.package.nr_blocks = nr_segments + crate::ftl::journal::RESERVED_SEGMENTS;
+            (*dev).info.package.nr_blocks = nr_segments + reserved_segments();
             (*dev).info.package.block.nr_pages = pages_per_segment;
         }
 
