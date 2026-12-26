@@ -1,8 +1,8 @@
 # Source of truth for the page FTL's tuning values and the device geometry.
 #
-# `make` regenerates `src/ftl_config.rs` and `include/ftl-config.h` from this
-# file. `make check-config` fails when either generated file is stale. The
-# generated files are committed, so a plain `cargo build` needs no Python.
+# `make config` regenerates `src/ftl_config.rs` from this file.
+# `make check-config` fails when the generated file is stale. It is committed
+# so a plain `cargo build` needs no Python.
 #
 # Grammar: two-space indentation, `key: value`, `#` comments, integers and
 # plain decimals. `tools/gen_config.py` rejects anything else rather than
@@ -48,13 +48,3 @@ geometry:
     page_bits: 4
     block_bits: 24
     page_size: 2048
-
-  # What `include/ftl-config.h` hands a consumer that defines no FTL_BACKEND_*.
-  # This is the bluedbm set because the header has always defaulted to it, not
-  # the ramdisk set. Do not "fix" it to match the ramdisk section.
-  default:
-    bus_bits: 3
-    chip_bits: 3
-    page_bits: 7
-    block_bits: 19
-    page_size: 8192

@@ -207,10 +207,9 @@ are under `PAGE_FTL_GC_THRESHOLD`. `PAGE_FTL_IOCTL_TRIM` drives
 ## 8. Geometry and configuration
 
 `ftl.yaml` is the source for GC tuning and the four backend geometry sections.
-`make config` regenerates `src/ftl_config.rs` and `include/ftl-config.h`, and
-`make check-config` detects drift. Cargo features mirror the
-`USE_*_DEVICE` Makefile switches. The geometry constants and page size are
-compile-time values shared by the Rust crate and the C header.
+`make config` regenerates `src/ftl_config.rs`, and `make check-config` detects
+drift. Cargo features mirror the `USE_*_DEVICE` Makefile switches. The
+geometry constants and page size are compile-time values in the Rust crate.
 
 C consumers link `libftl_rust.a` and use the headers in `include/`. See
 [docs/c-abi.md](c-abi.md) for the exported symbols and layout assertions.

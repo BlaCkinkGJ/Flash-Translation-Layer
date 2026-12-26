@@ -7,7 +7,7 @@ re-run it.
 
 ## Header guards
 
-Each of the four headers wraps its declarations in `#ifndef FOO_H`. The guard
+Each of the three headers wraps its declarations in `#ifndef FOO_H`. The guard
 keeps a second include in the same translation unit from redefining a struct,
 prototype or macro.
 
@@ -16,18 +16,8 @@ prototype or macro.
 | `FLASH_H` | `include/flash.h` | `make consumer-check` |
 | `MODULE_H` | `include/module.h` | `make consumer-check` |
 | `PAGE_H` | `include/page.h` | `make consumer-check` |
-| `FTL_CONFIG_H` | `include/ftl-config.h` | `make check` |
 
-`make consumer-check` compiles the three headers the consumer includes with
-gcc at `-Werror`. `include/ftl-config.h` is read by cppcheck, flawfinder and
-lizard through `make check` but no compilation includes it, so its guard is
-checked by parsing only.
-
-`include/ftl-config.h` is generated from `ftl.yaml` and guards the geometry
-overridable at compile time: `DEVICE_PAGE_SIZE` and the four
-`DEVICE_NR_*_BITS` macros. Each `#ifndef` supplies a default, so an explicit
-`-DDEVICE_NR_*_BITS` still wins. The Rust build reads the same sections
-through `src/ftl_config.rs`.
+`make consumer-check` compiles all three headers with gcc at `-Werror`.
 
 ## C++ wrappers
 
@@ -47,7 +37,7 @@ $ echo $?
 0
 ```
 
-with `all.cpp` including all four headers. It compiles, which exercises
+with `all.cpp` including all three headers. It compiles, which exercises
 the C++ half of every wrapper and every `static_assert` macro, and a probe
 that calls `ffi_module_init` leaves `U _ffi_module_init` in the object file,
 the unmangled name the archive exports.
@@ -141,8 +131,7 @@ with.
 The switch table lives in the `Makefile`, the geometry and libraries come from
 `ftl.yaml`, and the feature mapping drives `RUST_FEATURES`. The raspberry
 section sets the `1/1/4/24` bit counts and a 2048 byte page. The generated
-`src/ftl_config.rs` and `include/ftl-config.h` come from the same source, so
-the Rust crate and any C consumer using the config header agree on geometry.
+`src/ftl_config.rs` carries those values into the Rust crate.
 
 ## CI jobs
 

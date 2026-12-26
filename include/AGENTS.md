@@ -26,6 +26,6 @@ commands, the permissions and the writing rules. Build and test details live in
 - Logging: one JSON object per line from the Rust side (`src/log.rs`), silenced
   by `USE_LOG_SILENT=1`. Rust log macros have no C header or exported symbols.
 - Warnings: every header line has to keep `make consumer-check`'s
-  `-Wall -Wextra -Werror` clean. The C boundary is only `module.h`, `flash.h`,
-  `page.h` and the generated `ftl-config.h` geometry. Utilities, device backends
-  and the page FTL have no C declarations.
+  `-Wall -Wextra -Werror` clean. The C boundary is only `module.h`, `flash.h`
+  and `page.h`. Utilities, generated config, device backends and the page FTL
+  have no C declarations.

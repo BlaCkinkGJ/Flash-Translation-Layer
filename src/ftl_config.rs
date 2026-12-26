@@ -23,8 +23,7 @@ pub const PAGE_FTL_GC_ALL: f64 = 1.0;
 /// Mirrors C's `PAGE_FTL_GC_THRESHOLD`.
 pub const PAGE_FTL_GC_THRESHOLD: f64 = 0.2;
 
-// The device geometry. The Rust feature arms mirror the C
-// header's FTL_BACKEND_* arms.
+// The device geometry selected by cargo feature.
 
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
 /// `zone` section.

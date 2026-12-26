@@ -30,10 +30,9 @@ pub const PADDR_EMPTY: u32 = u32::MAX;
 /// `DEVICE_NR_*_BITS` and `DEVICE_PAGE_SIZE`, generated from `ftl.yaml` by
 /// `tools/gen_config.py`.
 ///
-/// Geometry stays compile-time: the address shifts and masks derive from it,
-/// and C sees the same numbers through `include/ftl-config.h`. The cargo
-/// feature matches the `USE_*_DEVICE` switch. `make config` regenerates them.
-/// `make check-config` fails when stale.
+/// Geometry stays compile-time: the address shifts and masks derive from it.
+/// The cargo feature matches the `USE_*_DEVICE` switch. `make config`
+/// regenerates them. `make check-config` fails when stale.
 pub use crate::ftl_config::{
     DEVICE_NR_BLOCKS_BITS, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS,
     DEVICE_PAGE_SIZE,

@@ -1,24 +1,24 @@
 # The C ABI
 
 Every implementation in this tree is Rust. The archive the build produces is
-`libftl_rust.a`, and the C surface is the four headers under `include/`.
+`libftl_rust.a`, and the C surface is the three headers under `include/`.
 This document explains that boundary, what a consumer can call, and how the
 tree proves it still works.
 
 ## What remains in the C ABI
 
-The C surface is the flash module boundary plus generated geometry config:
+The C surface is the flash module boundary:
 
 - `include/module.h`: `ffi_module_init` and `ffi_module_exit`.
 - `include/flash.h`: `struct flash_device`, `struct flash_operations`,
   `ffi_flash_module_init` and `ffi_flash_module_exit`.
 - `include/page.h`: `PAGE_FTL_IOCTL_TRIM`, used with `flash->f_op->ioctl`.
-- `include/ftl-config.h`: generated geometry macros from `ftl.yaml`.
 
-The internal `device.h`, backend headers, utility headers and module entry
-points for the FTL and device layers were removed in issue #182. C consumers
-reach the page FTL only through `flash->f_op`, and device backends are selected
-at compile time and initialized inside `ffi_module_init`.
+The internal `device.h`, backend headers, utility headers, generated geometry
+header and module entry points for the FTL and device layers were removed in
+issue #182. C consumers reach the page FTL only through `flash->f_op`, and
+device backends are selected at compile time and initialized inside
+`ffi_module_init`.
 
 ## Why the headers still say `extern "C"`
 
