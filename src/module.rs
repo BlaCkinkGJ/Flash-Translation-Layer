@@ -8,7 +8,8 @@
 use core::ffi::c_int;
 use core::ptr;
 
-use crate::flash::{flash_device, FlashHandle, Ftl};
+use crate::flash::{flash_device, FlashHandle};
+use crate::ftl::Ftl;
 use crate::{pr_err, pr_info};
 
 /// C's `PAGE_FTL_MODULE`, the only module number the header defines.

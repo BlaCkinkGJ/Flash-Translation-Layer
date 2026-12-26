@@ -22,10 +22,9 @@ use crate::device::raspberry;
 #[cfg(feature = "zone")]
 use crate::device::zone;
 use crate::device::{ramdisk, Device, DeviceBackend, DeviceDirection, DeviceModule};
-use crate::flash::Ftl;
 use crate::ftl::page_core;
 use crate::ftl::page_gc;
-use crate::ftl::{PageFtl, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
+use crate::ftl::{Ftl, PageFtl, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
 use crate::{pr_debug, pr_err};
 
 /// Build a page FTL over `backend` and return it as an erased FTL.

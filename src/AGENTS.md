@@ -78,7 +78,7 @@ Rust test beside the backend. Backends export no C symbols and need no header.
 
 ## Adding a new FTL policy
 
-New module under `src/ftl/` implementing the `Ftl` trait. Register its factory
+New module under `src/ftl/` implementing `crate::ftl::Ftl`. Register its factory
 `fn(u64) -> Result<Box<dyn Ftl>, c_int>` in `src/module.rs`. If C selects it by
 module number, add the enum to `include/module.h`. Keep allocation, GC
 ownership and locking in one place, with Rust owning the FTL state and the

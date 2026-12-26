@@ -57,11 +57,12 @@ ABI entry points and layouts.
 `fn(u64) -> Result<Box<dyn Ftl>, c_int>`. The table currently contains the page
 FTL factory `ftl::page_interface::init_module`.
 
-`src/flash.rs` defines the safe `Ftl` trait. It covers `open`, `write`, `read`,
-`ioctl`, `close`, `teardown`, `attach_lock` and `total_size`. `FlashHandle`
-owns a boxed `FlashAllocation` whose first field is the `#[repr(C)]
-flash_device`. The allocation also owns the shared `Arc<Mutex<()>>` and an
-`UnsafeCell<Option<Box<dyn Ftl>>>`.
+`src/ftl/mod.rs` defines the `Ftl` trait, the contract every FTL policy
+implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `teardown`,
+`attach_lock` and `total_size`. `src/flash.rs` consumes that trait: its
+`FlashHandle` owns a boxed `FlashAllocation` whose first field is the
+`#[repr(C)] flash_device`. The allocation also owns the shared
+`Arc<Mutex<()>>` and an `UnsafeCell<Option<Box<dyn Ftl>>>`.
 
 A C call lands in one of the shims stored in `FLASH_OPS`. The shim validates
 the raw pointer and converts the C arguments into a slice and
@@ -157,9 +158,9 @@ Inside the crate the remaining crossings are:
   the returned `FlashHandle` to `*mut flash_device`. `ffi_module_exit`
   recovers the handle and reports teardown status.
 - `src/flash.rs`: the `#[repr(C)]` mirrors, the `ffi_flash_*` init and exit
-  functions,
-  `FLASH_OPS` and the `shim_*` callbacks convert between C pointers and the
-  safe `Ftl` trait. `flash_total_size` is a Rust-only helper for `nbd-ftl`.
+  functions, `FLASH_OPS` and the `shim_*` callbacks convert between C pointers
+  and the `ftl::Ftl` trait. `flash_total_size` is a Rust-only helper for
+  `nbd-ftl`.
 - `src/ftl/page_interface.rs`: `init_module` selects a concrete
   `PageFtl` and returns `Box<dyn Ftl>`. The trait implementation receives
   slices and `Option<&CStr>`, not C pointers.
@@ -178,7 +179,7 @@ real C table through `flash->f_op`.
 2. `flash::shim_read` validates the pointer and offset, builds a mutable slice,
    locks the handle and calls `Ftl::read`.
 3. `PageFtl::read` splits the slice into one `PageRequest` per page and calls
-   `page_core::submit_request`.
+   `page_read::read_page`.
 4. `page_read::read_page` resolves the LPN, looks up `trans_map`, rejects an
    out-of-range LPN or page overflow, zero fills an unmapped page, and reads a
    mapped page through `Device::read_page`.

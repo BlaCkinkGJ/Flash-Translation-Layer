@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use libc::{off_t, size_t, ssize_t};
 
+use crate::ftl::Ftl;
 use crate::pr_err;
 
 /// C's `FLASH_DEFAULT_FLAG`, the only flag the header defines.
@@ -54,77 +55,6 @@ pub struct flash_operations {
     pub ioctl: Option<unsafe extern "C" fn(*mut flash_device, c_uint) -> c_int>,
     /// Close the submodule, C's `close`.
     pub close: Option<unsafe extern "C" fn(*mut flash_device) -> c_int>,
-}
-
-/// Native interface from the flash layer to an FTL implementation.
-///
-/// Read takes `&self` because it only reads the mapping and device pages.
-/// Mutating methods take `&mut self`. The flash handle serializes every call
-/// behind one lock, shared with any collector thread the FTL starts, so an
-/// FTL does not need its own outer synchronization.
-pub(crate) trait Ftl {
-    /// Open the FTL.
-    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int;
-
-    /// Write `buffer` at byte `offset`.
-    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize;
-
-    /// Read into `buffer` at byte `offset`.
-    fn read(&self, buffer: &mut [u8], offset: usize) -> isize;
-
-    /// Run an FTL ioctl command.
-    fn ioctl(&mut self, request: c_uint) -> c_int;
-
-    /// Close the FTL.
-    fn close(&mut self) -> c_int;
-
-    /// Tear the FTL down when the module is released.
-    fn teardown(&mut self) -> c_int {
-        let _ = self.close();
-        0
-    }
-
-    /// Share the flash handle's lock with background workers.
-    fn attach_lock(&mut self, _lock: Arc<Mutex<()>>) {}
-
-    /// Native callers can query the backing device size without the C ABI.
-    fn total_size(&self) -> Option<usize> {
-        None
-    }
-}
-
-impl<T: Ftl + ?Sized> Ftl for Box<T> {
-    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
-        (**self).open(name, flags)
-    }
-
-    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize {
-        (**self).write(buffer, offset)
-    }
-
-    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
-        (**self).read(buffer, offset)
-    }
-
-    fn ioctl(&mut self, request: c_uint) -> c_int {
-        (**self).ioctl(request)
-    }
-
-    fn close(&mut self) -> c_int {
-        (**self).close()
-    }
-
-    fn teardown(&mut self) -> c_int {
-        (**self).teardown()
-    }
-
-    fn attach_lock(&mut self, lock: Arc<Mutex<()>>) {
-        (**self).attach_lock(lock)
-    }
-
-    fn total_size(&self) -> Option<usize> {
-        (**self).total_size()
-    }
 }
 
 /// C-visible operations table installed on every live flash handle.

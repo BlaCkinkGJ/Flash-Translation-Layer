@@ -222,13 +222,86 @@
 //!   C's reader spins forever (`:60-65`), so a lost block fails instead of
 //!   hanging the CI job.
 
+use core::ffi::{c_int, c_uint};
 use core::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
+use std::ffi::CStr;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
 use crate::device::Device;
 use crate::pr_warn;
+
+/// Native interface from the flash layer to an FTL implementation.
+///
+/// Read takes `&self` because it only reads the mapping and device pages.
+/// Mutating methods take `&mut self`. The flash handle serializes every call
+/// behind one lock, shared with any collector thread the FTL starts, so an
+/// FTL does not need its own outer synchronization.
+pub(crate) trait Ftl {
+    /// Open the FTL.
+    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int;
+
+    /// Write `buffer` at byte `offset`.
+    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize;
+
+    /// Read into `buffer` at byte `offset`.
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize;
+
+    /// Run an FTL ioctl command.
+    fn ioctl(&mut self, request: c_uint) -> c_int;
+
+    /// Close the FTL.
+    fn close(&mut self) -> c_int;
+
+    /// Tear the FTL down when the module is released.
+    fn teardown(&mut self) -> c_int {
+        let _ = self.close();
+        0
+    }
+
+    /// Share the flash handle's lock with background workers.
+    fn attach_lock(&mut self, _lock: Arc<Mutex<()>>) {}
+
+    /// Native callers can query the backing device size without the C ABI.
+    fn total_size(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl<T: Ftl + ?Sized> Ftl for Box<T> {
+    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
+        (**self).open(name, flags)
+    }
+
+    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize {
+        (**self).write(buffer, offset)
+    }
+
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
+        (**self).read(buffer, offset)
+    }
+
+    fn ioctl(&mut self, request: c_uint) -> c_int {
+        (**self).ioctl(request)
+    }
+
+    fn close(&mut self) -> c_int {
+        (**self).close()
+    }
+
+    fn teardown(&mut self) -> c_int {
+        (**self).teardown()
+    }
+
+    fn attach_lock(&mut self, lock: Arc<Mutex<()>>) {
+        (**self).attach_lock(lock)
+    }
+
+    fn total_size(&self) -> Option<usize> {
+        (**self).total_size()
+    }
+}
 
 #[cfg(not(feature = "no-journal"))]
 pub(crate) mod journal;
