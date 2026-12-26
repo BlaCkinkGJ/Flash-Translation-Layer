@@ -16,30 +16,29 @@ pub fn crc32(buf: &[u8], initial: u32) -> u32 {
         return initial ^ 0xFFFFFFFF;
     }
 
-    let mut crc = initial;
     let tables = crc32_tables();
 
     // Slice by 8: consume whole 8-byte chunks first.
     let (chunks, remainder) = buf.as_chunks::<8>();
-    for chunk in chunks {
+    let crc = chunks.iter().fold(initial, |crc, chunk| {
         let one = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let two = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
 
-        crc = tables[7][(one & 0xFF) as usize]
+        tables[7][(one & 0xFF) as usize]
             ^ tables[6][((one >> 8) & 0xFF) as usize]
             ^ tables[5][((one >> 16) & 0xFF) as usize]
             ^ tables[4][(one >> 24) as usize]
             ^ tables[3][(two & 0xFF) as usize]
             ^ tables[2][((two >> 8) & 0xFF) as usize]
             ^ tables[1][((two >> 16) & 0xFF) as usize]
-            ^ tables[0][(two >> 24) as usize];
-    }
+            ^ tables[0][(two >> 24) as usize]
+    });
 
     // The remainder is shorter than 8 bytes, so take it one byte at a time.
-    for &byte in remainder {
+    let crc = remainder.iter().fold(crc, |crc, &byte| {
         let index = ((crc ^ (byte as u32)) & 0xFF) as usize;
-        crc = tables[0][index] ^ (crc >> 8);
-    }
+        tables[0][index] ^ (crc >> 8)
+    });
 
     crc ^ 0xFFFFFFFF
 }

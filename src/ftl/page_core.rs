@@ -85,10 +85,10 @@ fn init_segment(pgftl: &mut PageFtl) -> c_int {
         return -libc::ENOMEM;
     }
 
-    for segnum in 0..nr_segments {
+    let initialized = (0..nr_segments).try_for_each(|segnum| {
         let Some(use_bits) = alloc_bitmap(pages_per_segment) else {
             pr_err!("initialize the use bitmap failed (segnum: {})", segnum);
-            return -libc::ENOMEM;
+            return Err(-libc::ENOMEM);
         };
         segments.push(PageFtlSegment::new(use_bits, pages_per_segment as i32));
         pr_debug!(
@@ -97,10 +97,15 @@ fn init_segment(pgftl: &mut PageFtl) -> c_int {
             pages_per_segment,
             pages_per_segment / 8
         );
-    }
-    pgftl.segments = segments;
-
-    0
+        Ok(())
+    });
+    initialized.map_or_else(
+        |err| err,
+        |()| {
+            pgftl.segments = segments;
+            0
+        },
+    )
 }
 
 /// C's `page_ftl_init_map` (`ftl/page/page-core.c:213`): allocate the L2P table
@@ -191,16 +196,16 @@ pub(crate) fn spawn_collector(
 /// C's `page_ftl_gc_thread` (`ftl/page/page-core.c:33`): sleep, then run one
 /// [`gc_thread_iteration`] until the stop flag is raised or a pass fails.
 fn gc_thread_main(state: Arc<Mutex<PageFtl>>, stop: Arc<AtomicBool>) {
-    loop {
+    std::iter::repeat_with(|| {
         std::thread::sleep(GC_THREAD_INTERVAL);
         if stop.load(Ordering::SeqCst) {
-            break;
+            return false;
         }
         let mut pgftl = crate::ftl::lock_recover(&state);
-        if !gc_thread_iteration(&mut pgftl) {
-            break;
-        }
-    }
+        gc_thread_iteration(&mut pgftl)
+    })
+    .take_while(|&keep_going| keep_going)
+    .for_each(drop);
 }
 
 /// C's `page_ftl_open` setup without a collector thread.

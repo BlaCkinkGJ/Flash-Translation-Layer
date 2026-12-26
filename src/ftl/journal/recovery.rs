@@ -24,9 +24,7 @@ pub(super) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
     let replay = replay_records(pgftl, &layout, &mut recovery)?;
 
     if !replay.had_records && !recovery.have_checkpoint {
-        if let Some(err) = invalid {
-            return Err(err);
-        }
+        invalid.map_or(Ok(()), Err)?;
     }
 
     recovery.resolve_pending_erases(pgftl)?;
@@ -37,10 +35,13 @@ pub(super) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
     // torn tail or a partially interrupted erase. Erase it so no programmed
     // page can sit below the next append. A fresh device with no checkpoint
     // and an erased first page needs no erase.
-    if replay.needs_erase(recovery.have_checkpoint) {
-        storage::erase_segment(pgftl, layout.journal_segment)?;
-        storage::flush_device(pgftl)?;
-    }
+    replay
+        .needs_erase(recovery.have_checkpoint)
+        .then(|| {
+            storage::erase_segment(pgftl, layout.journal_segment)
+                .and_then(|()| storage::flush_device(pgftl))
+        })
+        .transpose()?;
 
     Ok(JournalState {
         checkpoint_slots: layout.checkpoint_slots,
@@ -282,43 +283,49 @@ impl RecoveryState {
     fn apply_record(&mut self, payload: RecordPayload) -> io::Result<()> {
         let user = self.used.len();
         match payload {
-            RecordPayload::Claim { paddr } => {
-                let (segnum, pagenum) = codec::paddr_parts(paddr);
-                if segnum >= user || pagenum >= self.pages {
-                    return Err(codec::corrupted());
-                }
-                if pagenum >= self.used[segnum] {
-                    if pagenum != self.used[segnum] {
-                        return Err(codec::corrupted());
-                    }
-                    self.used[segnum] += 1;
-                }
-                self.alloc = segnum as u64;
-            }
-            RecordPayload::Commit { lpn, paddr } => {
-                if lpn >= self.trans_map.len() {
-                    return Err(codec::corrupted());
-                }
-                let (segnum, pagenum) = codec::paddr_parts(paddr);
-                if segnum >= user || pagenum >= self.used[segnum] {
-                    return Err(codec::corrupted());
-                }
-                self.trans_map[lpn] = paddr;
-            }
-            RecordPayload::EraseBegin { segnum } => {
-                if segnum >= user {
-                    return Err(codec::corrupted());
-                }
-                self.pending[segnum] = true;
-            }
-            RecordPayload::EraseDone { segnum } => {
-                if segnum >= user {
-                    return Err(codec::corrupted());
-                }
-                self.pending[segnum] = false;
-                self.used[segnum] = 0;
-            }
+            RecordPayload::Claim { paddr } => self.apply_claim(paddr, user),
+            RecordPayload::Commit { lpn, paddr } => self.apply_commit(lpn, paddr, user),
+            RecordPayload::EraseBegin { segnum } => self
+                .pending
+                .get_mut(segnum)
+                .map(|pending| *pending = true)
+                .ok_or_else(codec::corrupted),
+            RecordPayload::EraseDone { segnum } => self
+                .pending
+                .get_mut(segnum)
+                .map(|pending| *pending = false)
+                .ok_or_else(codec::corrupted)
+                .inspect(|()| {
+                    self.used[segnum] = 0;
+                }),
         }
+    }
+
+    fn apply_claim(&mut self, paddr: u32, user: usize) -> io::Result<()> {
+        let (segnum, pagenum) = codec::paddr_parts(paddr);
+        if segnum >= user || pagenum >= self.pages {
+            return Err(codec::corrupted());
+        }
+        let used = self.used[segnum];
+        if pagenum > used {
+            return Err(codec::corrupted());
+        }
+        if pagenum == used {
+            self.used[segnum] += 1;
+        }
+        self.alloc = segnum as u64;
+        Ok(())
+    }
+
+    fn apply_commit(&mut self, lpn: usize, paddr: u32, user: usize) -> io::Result<()> {
+        if lpn >= self.trans_map.len() {
+            return Err(codec::corrupted());
+        }
+        let (segnum, pagenum) = codec::paddr_parts(paddr);
+        if segnum >= user || pagenum >= self.used[segnum] {
+            return Err(codec::corrupted());
+        }
+        self.trans_map[lpn] = paddr;
         Ok(())
     }
 

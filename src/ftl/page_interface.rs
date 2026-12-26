@@ -180,7 +180,7 @@ impl Ftl for PageFtl {
         page_core::open_without_collector(self, name, flags)
     }
 
-    fn write(&mut self, mut buffer: &mut [u8], offset: usize) -> isize {
+    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize {
         if !matches!(
             self.o_flags & libc::O_ACCMODE,
             libc::O_WRONLY | libc::O_RDWR
@@ -191,51 +191,51 @@ impl Ftl for PageFtl {
             );
             return -(libc::EINVAL as isize);
         }
-
         let page_size = self.dev().page_size();
-        let buffer_start = buffer.as_ptr() as usize;
-        let mut size = 0usize;
-        let mut sector = offset;
-
-        while !buffer.is_empty() {
-            let remain = buffer.len();
-            let pos = self.page_offset(sector);
-            let submit_size = if pos + remain < page_size {
-                remain
-            } else {
-                page_size - pos
-            };
-            let (data, rest) = buffer.split_at_mut(submit_size);
-            let buffer_offset = data.as_ptr() as usize - buffer_start;
-            let write_size = {
-                let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
-                pr_debug!(
-                    "{} (length: {}, buffer: {}, remain:{})",
-                    request.sector(),
-                    request.data_len(),
-                    buffer_offset,
-                    remain
-                );
-                match page_core::submit_request(self, &mut request) {
-                    Ok(write_size) => write_size,
-                    Err(_) => return size as isize,
-                }
-            };
-            if write_size as usize != submit_size {
-                pr_err!(
-                    "page FTL submit request failed (write size: {})",
-                    write_size
-                );
-                return size as isize;
-            }
-            sector += write_size as usize;
-            size += write_size as usize;
-            buffer = rest;
+        if buffer.is_empty() {
+            return 0;
         }
-        size as isize
+
+        let buffer_start = buffer.as_ptr() as usize;
+        let buffer_len = buffer.len();
+        let first_len = (page_size - self.page_offset(offset)).min(buffer_len);
+        let (first, rest) = buffer.split_at_mut(first_len);
+        std::iter::once(first)
+            .chain(rest.chunks_mut(page_size))
+            .try_fold(
+                (0usize, offset, buffer_len),
+                |(size, sector, remaining), data| -> Result<(usize, usize, usize), usize> {
+                    let submit_size = data.len();
+                    let buffer_offset = data.as_ptr() as usize - buffer_start;
+                    let write_size = {
+                        let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
+                        pr_debug!(
+                            "{} (length: {}, buffer: {}, remain:{})",
+                            request.sector(),
+                            request.data_len(),
+                            buffer_offset,
+                            remaining
+                        );
+                        page_core::submit_request(self, &mut request).map_err(|_| size)?
+                    };
+                    if write_size as usize != submit_size {
+                        pr_err!(
+                            "page FTL submit request failed (write size: {})",
+                            write_size
+                        );
+                        return Err(size);
+                    }
+                    Ok((
+                        size + write_size as usize,
+                        sector + write_size as usize,
+                        remaining - submit_size,
+                    ))
+                },
+            )
+            .map_or_else(|size| size, |(size, _, _)| size) as isize
     }
 
-    fn read(&self, mut buffer: &mut [u8], offset: usize) -> isize {
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
         if !matches!(
             self.o_flags & libc::O_ACCMODE,
             libc::O_RDONLY | libc::O_RDWR
@@ -246,35 +246,28 @@ impl Ftl for PageFtl {
             );
             return -(libc::EINVAL as isize);
         }
-
         let page_size = self.dev().page_size();
-        let mut size = 0usize;
-        let mut sector = offset;
-
-        while !buffer.is_empty() {
-            let remain = buffer.len();
-            let pos = self.page_offset(sector);
-            let submit_size = if pos + remain < page_size {
-                remain
-            } else {
-                page_size - pos
-            };
-            let (data, rest) = buffer.split_at_mut(submit_size);
-            let read_size = {
-                let mut request = PageRequest::new(DeviceDirection::Read, sector, data);
-                match crate::ftl::page_read::read_page(self, &mut request) {
-                    Ok(read_size) => read_size,
-                    Err(_) => {
-                        pr_err!("page FTL submit request failed");
-                        return -(libc::EINVAL as isize);
-                    }
-                }
-            };
-            sector += read_size as usize;
-            size += read_size as usize;
-            buffer = rest;
+        if buffer.is_empty() {
+            return 0;
         }
-        size as isize
+
+        let first_len = (page_size - self.page_offset(offset)).min(buffer.len());
+        let (first, rest) = buffer.split_at_mut(first_len);
+        std::iter::once(first)
+            .chain(rest.chunks_mut(page_size))
+            .try_fold(
+                (0usize, offset),
+                |(size, sector), data| -> Result<(usize, usize), isize> {
+                    let mut request = PageRequest::new(DeviceDirection::Read, sector, data);
+                    crate::ftl::page_read::read_page(self, &mut request)
+                        .map(|read_size| (size + read_size, sector + read_size))
+                        .map_err(|_| {
+                            pr_err!("page FTL submit request failed");
+                            -(libc::EINVAL as isize)
+                        })
+                },
+            )
+            .map_or_else(|code| code, |(size, _)| size as isize)
     }
 
     fn ioctl(&mut self, request: c_uint) -> c_int {

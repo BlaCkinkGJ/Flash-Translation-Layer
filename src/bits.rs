@@ -36,29 +36,27 @@ fn find_first_bit_matching(bits: &[u64], size: u64, idx: u64, want: bool) -> u64
     if idx >= size {
         return BITS_NOT_FOUND;
     }
-    let mut start = idx;
-    while start < size {
-        let bucket_idx = start as usize / BITS_PER_UINT64;
-        let bucket = bits[bucket_idx];
-        // Mask off bits below `idx` so the result is never `< idx`.
-        let lo = if start == idx {
-            (start % BITS_PER_UINT64 as u64) as u32
-        } else {
-            0
-        };
-        let mask = if lo == 0 { u64::MAX } else { u64::MAX << lo };
-        let probe = if want {
-            bucket & mask
-        } else {
-            (!bucket) & mask
-        };
-        if probe != 0 {
+    let first_bucket = idx as usize / BITS_PER_UINT64;
+    let end_bucket = size.div_ceil(BITS_PER_UINT64 as u64) as usize;
+    (first_bucket..end_bucket)
+        .find_map(|bucket_idx| {
+            let bucket = bits[bucket_idx];
+            // Mask off bits below `idx` so the result is never `< idx`.
+            let lo = if bucket_idx == first_bucket {
+                (idx % BITS_PER_UINT64 as u64) as u32
+            } else {
+                0
+            };
+            let mask = if lo == 0 { u64::MAX } else { u64::MAX << lo };
+            let probe = if want {
+                bucket & mask
+            } else {
+                (!bucket) & mask
+            };
             let pos = (bucket_idx as u64) * BITS_PER_UINT64 as u64 + probe.trailing_zeros() as u64;
-            return if pos < size { pos } else { BITS_NOT_FOUND };
-        }
-        start = (bucket_idx as u64 + 1) * BITS_PER_UINT64 as u64;
-    }
-    BITS_NOT_FOUND
+            (probe != 0 && pos < size).then_some(pos)
+        })
+        .unwrap_or(BITS_NOT_FOUND)
 }
 
 /// First `1` bit at or after `idx`. Returns `BITS_NOT_FOUND` when none, and

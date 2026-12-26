@@ -6,6 +6,7 @@
 
 use core::sync::atomic::Ordering;
 use std::io;
+use std::ops::ControlFlow;
 
 use crate::bits;
 use crate::device::{device_address, DeviceDirection};
@@ -93,21 +94,22 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
 
 /// Move every valid page of `segnum` to a free page elsewhere.
 fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
-    while let Some(&lpn) = pgftl.segments[segnum].lpn_list.last() {
-        let mut buffer = match read_valid_page(pgftl, lpn) {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                pr_err!("read valid page failed");
-                return Err(err);
-            }
-        };
-        if let Err(err) = write_valid_page(pgftl, lpn, &mut buffer) {
+    let lpns: Vec<usize> = pgftl.segments[segnum]
+        .lpn_list
+        .iter()
+        .rev()
+        .copied()
+        .collect();
+    lpns.into_iter().try_for_each(|lpn| {
+        let mut buffer = read_valid_page(pgftl, lpn).inspect_err(|_| {
+            pr_err!("read valid page failed");
+        })?;
+        write_valid_page(pgftl, lpn, &mut buffer).inspect_err(|_| {
             pr_err!("write valid page failed");
-            return Err(err);
-        }
+        })?;
         debug_assert!(!pgftl.segments[segnum].lpn_list.contains(&lpn));
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Garbage collect one segment.
@@ -155,19 +157,27 @@ pub fn gc_from_list(
     let nr_segments = pgftl.user_segments();
     let nr_gc_segments = (nr_segments as f64 * gc_ratio) as usize;
 
-    let mut idx = 0usize;
-    while idx < nr_gc_segments {
-        let ret = page_core::submit_request(pgftl, request)?;
-        if ret != 0 {
-            pr_err!("garbage collection from list failed");
-            return Ok(ret);
-        }
-        if pgftl.gc_list.is_empty() {
-            break;
-        }
-        idx += 1;
-    }
-    Ok(idx as isize)
+    let outcome = (0..nr_gc_segments).try_fold(
+        ControlFlow::<isize, usize>::Continue(0),
+        |state, _| -> io::Result<ControlFlow<isize, usize>> {
+            let ControlFlow::Continue(idx) = state else {
+                return Ok(state);
+            };
+            let ret = page_core::submit_request(pgftl, request)?;
+            if ret != 0 {
+                pr_err!("garbage collection from list failed");
+                return Ok(ControlFlow::Break(ret));
+            }
+            if pgftl.gc_list.is_empty() {
+                return Ok(ControlFlow::Break(idx as isize));
+            }
+            Ok(ControlFlow::Continue(idx + 1))
+        },
+    )?;
+    Ok(match outcome {
+        ControlFlow::Break(value) => value,
+        ControlFlow::Continue(idx) => idx as isize,
+    })
 }
 
 #[cfg(test)]

@@ -27,50 +27,47 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
     let nr_segments = pgftl.user_segments();
     let pages_per_segment = pgftl.dev().pages_per_segment();
 
-    let mut idx = 0usize;
-    loop {
-        if idx == nr_segments {
-            pr_err!("cannot find the free page in the device");
-            return None;
-        }
-        let segnum = (pgftl.alloc_segnum as usize + idx) % nr_segments;
-        idx += 1;
+    (0..nr_segments)
+        .find_map(|offset| {
+            let segnum = (pgftl.alloc_segnum as usize + offset) % nr_segments;
+            if pgftl.dev().is_bad_segment(segnum) {
+                return None;
+            }
 
-        if pgftl.dev().is_bad_segment(segnum) {
-            continue;
-        }
+            let nr_free_pages = pgftl.segments[segnum].free_pages();
+            if nr_free_pages == 0 {
+                return None;
+            }
+            pgftl.alloc_segnum = segnum as u64;
 
-        let nr_free_pages = pgftl.segments[segnum].free_pages();
-        if nr_free_pages == 0 {
-            continue;
-        }
-        pgftl.alloc_segnum = segnum as u64;
-
-        let page = bits::find_first_zero_bit(
-            &pgftl.segments[segnum].use_bits,
-            pages_per_segment as u64,
-            0,
-        );
-        if page == bits::BITS_NOT_FOUND {
-            pr_warn!(
-                "nr_free_pages and use_bits bitmap are not synchronized(nr_free_pages: {}, page: {})",
-                nr_free_pages,
-                page
+            let page = bits::find_first_zero_bit(
+                &pgftl.segments[segnum].use_bits,
+                pages_per_segment as u64,
+                0,
             );
-            continue;
-        }
+            if page == bits::BITS_NOT_FOUND {
+                pr_warn!(
+                    "nr_free_pages and use_bits bitmap are not synchronized(nr_free_pages: {}, page: {})",
+                    nr_free_pages,
+                    page
+                );
+                return None;
+            }
 
-        let paddr = device_address::from_segment_page(segnum as u16, page as u32);
-        pgftl.segments[segnum].set_use_bit(page);
-        pgftl.segments[segnum]
-            .nr_free_pages
-            .fetch_sub(1, Ordering::SeqCst);
-        pgftl.segments[segnum]
-            .nr_valid_pages
-            .fetch_add(1, Ordering::SeqCst);
-
-        return Some(paddr);
-    }
+            let paddr = device_address::from_segment_page(segnum as u16, page as u32);
+            pgftl.segments[segnum].set_use_bit(page);
+            pgftl.segments[segnum]
+                .nr_free_pages
+                .fetch_sub(1, Ordering::SeqCst);
+            pgftl.segments[segnum]
+                .nr_valid_pages
+                .fetch_add(1, Ordering::SeqCst);
+            Some(paddr)
+        })
+        .or_else(|| {
+            pr_err!("cannot find the free page in the device");
+            None
+        })
 }
 
 /// Store `ppn` for the logical page holding `sector`.
