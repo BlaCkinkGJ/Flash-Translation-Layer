@@ -108,7 +108,7 @@ feature is the Rust side of `-DENABLE_LOG_SILENT` and swaps `pr_info!`,
 `pr_warn!` and `pr_err!` for no-ops (`src/log.rs:50-83`), which CI builds with
 `make clean && make test USE_LOG_SILENT=1`
 (`.github/workflows/build.yml:78-79`). `legacy-random` drops the `getentropy`
-seed (`benchmark.rs:509-510`). The four backend features select a backend module
+seed (`benchmark.rs:514-515`). The four backend features select a backend module
 into the tree through `src/device/mod.rs` and the page FTL factory.
 `no-journal` swaps the journal module for its no-op entry points, and `file`
 adds the persistent file backend. The `nbd` feature only enables the `nbd-ftl`
@@ -184,7 +184,7 @@ lock deadlocks the model, which is what makes the job worth its minutes.
 `memory-safety-checker` (`.github/workflows/build.yml:254-267`)
 installs nightly with the Miri component and runs `make cargo-miri`, which
 puts the page FTL paths (read, write, GC, map, core and interface) and the
-container, module and bit helpers under Miri with Tree Borrows. It catches a
+CRC32 and bit helpers under Miri with Tree Borrows. It catches a
 raw pointer used outside the borrow
 it came from, which is the shape of every buffer handoff these paths make. The
 `device::` tests are not in the loop.

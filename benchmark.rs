@@ -194,18 +194,16 @@ fn option(flag: u8) -> Option<Argument> {
     if flag == b':' {
         return None;
     }
-    let mut index = 0;
-    while index < OPTSTRING.len() {
-        if OPTSTRING[index] == flag {
-            return Some(if OPTSTRING.get(index + 1) == Some(&b':') {
+    OPTSTRING
+        .iter()
+        .position(|&candidate| candidate == flag)
+        .map(|index| {
+            if OPTSTRING.get(index + 1) == Some(&b':') {
                 Argument::Required
             } else {
                 Argument::Free
-            });
-        }
-        index += 1;
-    }
-    None
+            }
+        })
 }
 
 /// Which failure C's `getopt` `?` reports.
@@ -248,9 +246,13 @@ impl<'a> Getopt<'a> {
             offset: 0,
         }
     }
+}
+
+impl Iterator for Getopt<'_> {
+    type Item = Opt;
 
     /// The next option, or `None` once the options run out.
-    fn next(&mut self) -> Option<Opt> {
+    fn next(&mut self) -> Option<Self::Item> {
         loop {
             if self.index >= self.args.len() {
                 return None;
@@ -309,42 +311,63 @@ impl<'a> Getopt<'a> {
 
 /// C's `init_parameters` with the `getopt` loop inside it. `argv[0]` is the
 /// program name. C's help prints the counts filled so far (the zero state),
-/// since `parm` is assigned only after the option loop. Kept as is.
+/// since `parm` is assigned only after the option loop.
 fn parse_arguments(argv: &[String]) -> Outcome {
     let argv0 = argv.first().map(String::as_str).unwrap_or("benchmark");
-    // C's locals, with C's initial values, before its option loop.
-    let mut module_idx = 0;
-    let mut device_idx = 0;
-    // SAFETY: `sysconf` takes a name from its own list.
-    let mut nr_jobs = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } as i32;
-    let mut workload = Workload::Write;
-    let mut block_sz = PAGE_SIZE;
-    let mut nr_blocks = 1;
-    let mut do_warm_up = true;
-    let mut device_path = String::new();
-
-    let mut options = Getopt::new(argv.get(1..).unwrap_or(&[]));
-    while let Some(option) = options.next() {
+    let initial = Parameters {
+        module_idx: 0,
+        device_idx: 0,
+        // SAFETY: `sysconf` takes a name from its own list.
+        nr_jobs: unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } as i32,
+        workload: Workload::Write,
+        block_sz: PAGE_SIZE,
+        nr_blocks: 1,
+        device_path: String::new(),
+        do_warm_up: true,
+    };
+    let parsed = Getopt::new(argv.get(1..).unwrap_or(&[])).try_fold(initial, |state, option| {
         match option {
-            Opt::Flag(b'w') => do_warm_up = false,
-            Opt::Flag(b'h') => return Outcome::Help,
-            Opt::Value(b'm', name) => match MODULES.iter().position(|(n, _)| *n == name) {
-                Some(index) => module_idx = index,
-                None => return Outcome::Failed(unexpected_argument(&name)),
-            },
-            Opt::Value(b'd', name) => match DEVICES.iter().position(|(n, _)| *n == name) {
-                Some(index) => device_idx = index,
-                None => return Outcome::Failed(unexpected_argument(&name)),
-            },
-            Opt::Value(b't', name) => match Workload::from_name(&name) {
-                Some(parsed) => workload = parsed,
-                None => return Outcome::Failed(unexpected_argument(&name)),
-            },
-            Opt::Value(b'j', value) => nr_jobs = c_atoi(&value),
-            Opt::Value(b'b', value) => block_sz = c_atoi(&value) as usize * size_suffix(&value),
-            Opt::Value(b'n', value) => nr_blocks = c_atoi(&value) as usize * size_suffix(&value),
-            Opt::Value(b'p', value) => device_path = truncated_path(&value),
-            Opt::Error(flag, kind) => return Outcome::Failed(flag_failure(argv0, flag, kind)),
+            Opt::Flag(b'w') => Ok(Parameters {
+                do_warm_up: false,
+                ..state
+            }),
+            Opt::Flag(b'h') => Err(Outcome::Help),
+            Opt::Value(b'm', name) => MODULES
+                .iter()
+                .position(|(option, _)| *option == name)
+                .map(|module_idx| Parameters {
+                    module_idx,
+                    ..state
+                })
+                .ok_or_else(|| Outcome::Failed(unexpected_argument(&name))),
+            Opt::Value(b'd', name) => DEVICES
+                .iter()
+                .position(|(option, _)| *option == name)
+                .map(|device_idx| Parameters {
+                    device_idx,
+                    ..state
+                })
+                .ok_or_else(|| Outcome::Failed(unexpected_argument(&name))),
+            Opt::Value(b't', name) => Workload::from_name(&name)
+                .map(|workload| Parameters { workload, ..state })
+                .ok_or_else(|| Outcome::Failed(unexpected_argument(&name))),
+            Opt::Value(b'j', value) => Ok(Parameters {
+                nr_jobs: c_atoi(&value),
+                ..state
+            }),
+            Opt::Value(b'b', value) => Ok(Parameters {
+                block_sz: c_atoi(&value) as usize * size_suffix(&value),
+                ..state
+            }),
+            Opt::Value(b'n', value) => Ok(Parameters {
+                nr_blocks: c_atoi(&value) as usize * size_suffix(&value),
+                ..state
+            }),
+            Opt::Value(b'p', value) => Ok(Parameters {
+                device_path: truncated_path(&value),
+                ..state
+            }),
+            Opt::Error(flag, kind) => Err(Outcome::Failed(flag_failure(argv0, flag, kind))),
             // Every option letter is either argument free and handled above or
             // argument taking and handled above, which is C's `default:
             // abort();`.
@@ -352,18 +375,12 @@ fn parse_arguments(argv: &[String]) -> Outcome {
                 unreachable!("option -{} is not handled", flag as char)
             }
         }
-    }
+    });
 
-    Outcome::Run(Parameters {
-        module_idx,
-        device_idx,
-        nr_jobs,
-        workload,
-        block_sz,
-        nr_blocks,
-        device_path,
-        do_warm_up,
-    })
+    match parsed {
+        Ok(parameters) => Outcome::Run(parameters),
+        Err(outcome) => outcome,
+    }
 }
 
 /// C's `print_list`: the names of a [`MODULES`] or [`DEVICES`] style table,
@@ -442,57 +459,45 @@ fn flag_failure(argv0: &str, flag: u8, kind: OptError) -> String {
 /// other byte. C's overflow is undefined. This truncates to `c_int` as the
 /// implicit `int` return would on a two's complement target.
 fn c_atoi(text: &str) -> i32 {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    let negative = bytes.get(index) == Some(&b'-');
-    if negative || bytes.get(index) == Some(&b'+') {
-        index += 1;
-    }
-    let mut value: i64 = 0;
-    while index < bytes.len() && bytes[index].is_ascii_digit() {
-        value = value
-            .wrapping_mul(10)
-            .wrapping_add(i64::from(bytes[index] - b'0'));
-        index += 1;
-    }
-    if negative {
-        value = -value;
-    }
-    value as i32
+    let trimmed = text.trim_start_matches(|character: char| character.is_ascii_whitespace());
+    let (negative, digits) = trimmed.strip_prefix('-').map_or_else(
+        || (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+        |rest| (true, rest),
+    );
+    let magnitude = digits
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .fold(0i64, |value, byte| {
+            value.wrapping_mul(10).wrapping_add(i64::from(byte - b'0'))
+        });
+    (if negative { -magnitude } else { magnitude }) as i32
 }
 
 /// C's `get_size_from_character`: the first `M` or `K` in the text picks the
 /// multiplier, and a text with neither means one.
 fn size_suffix(text: &str) -> usize {
-    for byte in text.bytes() {
-        match byte {
-            b'M' | b'm' => return 1 << 20,
-            b'K' | b'k' => return 1 << 10,
-            _ => {}
-        }
-    }
-    1
+    text.bytes()
+        .find_map(|byte| match byte {
+            b'M' | b'm' => Some(1 << 20),
+            b'K' | b'k' => Some(1 << 10),
+            _ => None,
+        })
+        .unwrap_or(1)
 }
 
 /// C's `strncpy(dst, optarg, DEVICE_PATH_SIZE - 1)`. C's byte copy can cut a
 /// character in half. This backs up to the character boundary.
 fn truncated_path(path: &str) -> String {
-    let mut end = path.len().min(DEVICE_PATH_SIZE - 1);
-    while !path.is_char_boundary(end) {
-        end -= 1;
-    }
-    path[..end].to_string()
+    let limit = path.len().min(DEVICE_PATH_SIZE - 1);
+    path[..path.floor_char_boundary(limit)].to_string()
 }
 
 /// C's `xorshift64_next`.
 fn xorshift64_next(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
+    let x = *state;
+    let x = x ^ (x << 13);
+    let x = x ^ (x >> 7);
+    let x = x ^ (x << 17);
     *state = x;
     x
 }
@@ -526,11 +531,12 @@ fn get_random_seed() -> u64 {
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     // SAFETY: `pthread_self` takes no argument and returns the calling thread.
     let thread = unsafe { libc::pthread_self() } as u64;
-    let mut seed = (now.tv_sec as u64).wrapping_mul(SEC_TO_NS) ^ (now.tv_nsec as u64) ^ thread;
+    let seed = (now.tv_sec as u64).wrapping_mul(SEC_TO_NS) ^ (now.tv_nsec as u64) ^ thread;
     if seed == 0 {
-        seed = 1;
+        1
+    } else {
+        seed
     }
-    seed
 }
 
 /// C's `shuffling`: one draw per block picks the swap partner. It is C's two
@@ -538,10 +544,10 @@ fn get_random_seed() -> u64 {
 fn shuffling(sequence: &mut [off_t]) {
     let mut state = get_random_seed();
     let nr_blocks = sequence.len();
-    for index in 0..nr_blocks {
+    (0..nr_blocks).for_each(|index| {
         let swap_pos = (xorshift64_next(&mut state) as usize) % nr_blocks;
         sequence.swap(index, swap_pos);
-    }
+    });
 }
 
 /// C's `fill_buffer_random`: the payload of a block, drawn from the caller's
@@ -550,19 +556,17 @@ fn fill_buffer_random(buffer: &mut [u8], seed: &mut u64) {
     if *seed == 0 {
         *seed = get_random_seed();
     }
-    let mut pos = 0;
-    while pos + mem::size_of::<u64>() <= buffer.len() {
+    let (chunks, remainder) = buffer.as_chunks_mut::<{ mem::size_of::<u64>() }>();
+    chunks.iter_mut().for_each(|chunk| {
         let word = xorshift64_next(seed);
-        buffer[pos..pos + mem::size_of::<u64>()].copy_from_slice(&word.to_ne_bytes());
-        pos += mem::size_of::<u64>();
-    }
-    if pos < buffer.len() {
-        let mut word = xorshift64_next(seed);
-        while pos < buffer.len() {
-            buffer[pos] = (word & 0xFF) as u8;
-            word >>= 8;
-            pos += 1;
-        }
+        chunk.copy_from_slice(&word.to_ne_bytes());
+    });
+    if !remainder.is_empty() {
+        let word = xorshift64_next(seed);
+        remainder
+            .iter_mut()
+            .zip(word.to_le_bytes())
+            .for_each(|(byte, value)| *byte = value);
     }
 }
 

@@ -137,13 +137,13 @@ impl DeviceBackend for Raspberry {
             pr_err!("memory allocation failed");
             return -libc::ENOMEM;
         }
-        for block in 0..board.nr_segments() {
+        (0..board.nr_segments()).for_each(|block| {
             // SAFETY: `self.nand.erase` is the libnand entry point.
             let status = unsafe { (self.nand.erase)(block as c_uint) };
             if status != 0 {
                 board.mark_bad_segment(block);
             }
-        }
+        });
         0
     }
 

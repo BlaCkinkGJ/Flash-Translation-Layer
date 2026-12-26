@@ -276,11 +276,9 @@ impl DeviceBackend for ZoneBackend {
             // SAFETY: libzbd allocated `reported` entries with `calloc`.
             unsafe { Vec::from_raw_parts(zones, reported as usize, reported as usize) }
         };
-        for zone in &zones {
-            if zone.type_ != ZBD_ZONE_TYPE_SWR {
-                pr_err!("zone type is not sequential mode");
-                return self.close_after_failed_open(-libc::EINVAL);
-            }
+        if zones.iter().any(|zone| zone.type_ != ZBD_ZONE_TYPE_SWR) {
+            pr_err!("zone type is not sequential mode");
+            return self.close_after_failed_open(-libc::EINVAL);
         }
         self.state.zones = zones;
         0

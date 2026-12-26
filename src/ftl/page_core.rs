@@ -248,11 +248,11 @@ fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     };
     pgftl.reserved_segments = reserved;
 
-    let mut err = init_map(pgftl);
+    let err = init_map(pgftl);
     if err != 0 {
         return err;
     }
-    err = init_segment(pgftl);
+    let err = init_segment(pgftl);
     if err != 0 {
         return err;
     }

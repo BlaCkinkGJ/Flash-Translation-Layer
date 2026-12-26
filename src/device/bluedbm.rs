@@ -173,9 +173,10 @@ impl EraseCounters {
     }
 
     fn reset(&self) {
-        for counter in self.erase.iter().chain(self.badseg.iter()) {
-            counter.store(0, Ordering::SeqCst);
-        }
+        self.erase
+            .iter()
+            .chain(&self.badseg)
+            .for_each(|counter| counter.store(0, Ordering::SeqCst));
         self.dropped.store(0, Ordering::SeqCst);
         self.last_dropped.store(0, Ordering::SeqCst);
     }
@@ -282,7 +283,7 @@ impl Bluedbm {
             return -libc::EINVAL;
         }
         let erase_size = board.pages_per_segment() * board.page_size();
-        for segnum in 0..board.nr_segments() {
+        (0..board.nr_segments()).for_each(|segnum| {
             let lpn = (segnum as u32) << BLUEDBM_BLOCK_SHIFT;
             // SAFETY: `mio` is open and `trim` follows its callback contract.
             unsafe {
@@ -294,7 +295,7 @@ impl Bluedbm {
                     self.context(),
                 );
             }
-        }
+        });
         0
     }
 

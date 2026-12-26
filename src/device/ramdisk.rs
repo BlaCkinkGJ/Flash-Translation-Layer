@@ -129,11 +129,11 @@ impl DeviceBackend for Ramdisk {
         let page_size = board.page_size();
         let nr_pages = board.pages_per_segment();
         let start_lpn = device_address::new(0, 0, segnum as u32, 0).lpn;
-        for lpn in start_lpn..start_lpn + nr_pages as u32 {
+        (start_lpn..start_lpn + nr_pages as u32).for_each(|lpn| {
             let start = lpn as usize * page_size;
             self.buffer[start..start + page_size].fill(0);
             bits::reset_bit(&mut self.is_used, lpn as u64);
-        }
+        });
         0
     }
 

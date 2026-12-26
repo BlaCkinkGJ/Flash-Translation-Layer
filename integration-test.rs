@@ -130,10 +130,10 @@ impl Rng {
     }
 
     fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
+        let x = self.0;
+        let x = x ^ (x << 13);
+        let x = x ^ (x >> 7);
+        let x = x ^ (x << 17);
         self.0 = x;
         x
     }
@@ -161,16 +161,13 @@ fn record_block(value: i64) -> bool {
 /// C's sweep over `is_check` (`integration-test.c:240-248`): report every block
 /// that never came back and say whether the run was complete.
 fn report_missing_blocks() -> bool {
-    let mut is_all_valid = true;
-
-    for (block, seen) in IS_CHECK.iter().enumerate() {
-        if !seen.load(Ordering::Relaxed) {
-            println!("read failed offset: {:<20}", block * BLOCK_SIZE);
-            is_all_valid = false;
-        }
-    }
-
-    is_all_valid
+    IS_CHECK
+        .iter()
+        .enumerate()
+        .filter(|(_, seen)| !seen.load(Ordering::Relaxed))
+        .inspect(|(block, _)| println!("read failed offset: {:<20}", block * BLOCK_SIZE))
+        .count()
+        == 0
 }
 
 /// C's `read_thread` (`integration-test.c:44-77`): sweep the range block by
