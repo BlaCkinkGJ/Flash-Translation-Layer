@@ -18,7 +18,7 @@ use core::ffi::c_int;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::os::unix::fs::FileExt;
 
 use crate::device::{
@@ -114,10 +114,9 @@ fn header_image(geometry: FileGeometry) -> Vec<u8> {
         .collect()
 }
 
-fn format_file(mut file: File, geometry: FileGeometry) -> io::Result<File> {
+fn format_file(file: File, geometry: FileGeometry) -> io::Result<File> {
     file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&header_image(geometry))?;
+    file.write_all_at(&header_image(geometry), 0)?;
     file.set_len(geometry.total_bytes())?;
     file.sync_all()?;
     Ok(file)
@@ -164,10 +163,8 @@ struct FileState {
 }
 
 impl FileState {
-    fn load(mut file: File, geometry: FileGeometry) -> io::Result<Self> {
-        let mut header = vec![0u8; HEADER_BYTES];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut header)?;
+    fn load(file: File, geometry: FileGeometry) -> io::Result<Self> {
+        let header = read_bytes_at(&file, 0, HEADER_BYTES)?;
         if read_u64(&header, 0) != FILE_MAGIC {
             return Err(invalid_data("bad file flash magic"));
         }
@@ -194,9 +191,7 @@ impl FileState {
         if file.metadata()?.len() != geometry.total_bytes() {
             return Err(invalid_data("file flash length mismatch"));
         }
-        let mut programmed = vec![0u8; geometry.page_count];
-        file.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
-        file.read_exact(&mut programmed)?;
+        let programmed = read_bytes_at(&file, HEADER_BYTES as u64, geometry.page_count)?;
         Ok(Self {
             file,
             geometry,
@@ -225,12 +220,11 @@ impl FileState {
         let geometry = self.geometry;
         self.pending.iter().try_for_each(|(&index, data)| {
             let offset = geometry.data_offset + (index * geometry.page_size) as u64;
-            self.file.seek(SeekFrom::Start(offset))?;
-            self.file.write_all(data)
+            self.file.write_all_at(data, offset)
         })?;
         if self.meta_dirty {
-            self.file.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
-            self.file.write_all(&self.programmed)?;
+            self.file
+                .write_all_at(&self.programmed, HEADER_BYTES as u64)?;
         }
         self.file.sync_data()?;
         self.pending.clear();
@@ -239,27 +233,16 @@ impl FileState {
     }
 }
 
+fn read_bytes_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    let mut data = vec![0u8; len];
+    file.read_exact_at(&mut data, offset)?;
+    Ok(data)
+}
+
 /// Read one stored page without moving the shared file cursor.
 fn read_at(state: &FileState, index: usize, data: &mut [u8]) -> io::Result<()> {
-    let mut offset = state.geometry.data_offset + (index * state.geometry.page_size) as u64;
-    let mut filled = 0;
-    while filled < data.len() {
-        match state.file.read_at(&mut data[filled..], offset) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "file flash read reached end of file",
-                ));
-            }
-            Ok(count) => {
-                filled += count;
-                offset += count as u64;
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
+    let offset = state.geometry.data_offset + (index * state.geometry.page_size) as u64;
+    state.file.read_exact_at(data, offset)
 }
 
 /// Persistent file-backed flash device.
@@ -414,6 +397,7 @@ mod tests {
     use crate::device::Device;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::ffi::CString;
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::PathBuf;
 
     const OPEN_FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
