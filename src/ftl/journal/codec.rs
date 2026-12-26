@@ -7,8 +7,8 @@ use crate::device::{device_address, PADDR_EMPTY};
 use crate::ftl::PageFtl;
 
 use super::{
-    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CRC32_INIT, KIND_COMMIT, KIND_ERASE_BEGIN,
-    KIND_ERASE_DONE, KIND_RESERVE, RECORD_HEADER_BYTES, RECORD_MAGIC, RECORD_VERSION,
+    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CRC32_INIT, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN,
+    KIND_ERASE_DONE, RECORD_HEADER_BYTES, RECORD_MAGIC, RECORD_VERSION,
 };
 
 /// Parsed journal record borrowed from a page buffer.
@@ -45,7 +45,7 @@ pub(super) struct CheckpointBody {
 
 /// Typed payload decoded from one journal record.
 pub(super) enum RecordPayload {
-    Reserve { paddr: u32 },
+    Claim { paddr: u32 },
     Commit { lpn: usize, paddr: u32 },
     EraseBegin { segnum: usize },
     EraseDone { segnum: usize },
@@ -55,12 +55,12 @@ impl RecordRef<'_> {
     pub(super) fn payload(&self) -> io::Result<RecordPayload> {
         let payload = self.payload;
         match self.kind {
-            KIND_RESERVE => {
+            KIND_CLAIM => {
                 let paddr = payload_u32(payload)?;
                 if paddr == PADDR_EMPTY {
                     return Err(corrupted());
                 }
-                Ok(RecordPayload::Reserve { paddr })
+                Ok(RecordPayload::Claim { paddr })
             }
             KIND_COMMIT => {
                 if payload.len() != 8 {

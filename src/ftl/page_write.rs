@@ -226,7 +226,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
 
-    journal::append_reserve(pgftl, paddr).inspect_err(|_| pr_err!("journal reserve failed"))?;
+    journal::append_claim(pgftl, paddr).inspect_err(|_| pr_err!("journal claim failed"))?;
 
     // A whole-page write replaces every byte, so it needs neither a page buffer
     // nor the read for overwrite: the device takes the caller's bytes and the

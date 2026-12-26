@@ -6,9 +6,7 @@ use crate::ftl::PageFtl;
 use super::codec::{encode_record, invalid_format, CheckpointBody, CheckpointHeader};
 use super::layout::slot_location;
 use super::storage::{erase_segment, flush_device, write_page};
-use super::{
-    CHECKPOINT_HEADER_BYTES, KIND_COMMIT, KIND_ERASE_BEGIN, KIND_ERASE_DONE, KIND_RESERVE,
-};
+use super::{CHECKPOINT_HEADER_BYTES, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN, KIND_ERASE_DONE};
 
 fn write_checkpoint(
     pgftl: &PageFtl,
@@ -155,8 +153,8 @@ pub(super) fn append_inner(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io
     Ok(())
 }
 
-pub(super) fn append_reserve(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
-    super::append(pgftl, KIND_RESERVE, &paddr.lpn.to_le_bytes())
+pub(super) fn append_claim(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
+    super::append(pgftl, KIND_CLAIM, &paddr.lpn.to_le_bytes())
 }
 
 pub(super) fn append_commit(

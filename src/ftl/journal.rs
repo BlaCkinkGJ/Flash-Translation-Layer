@@ -36,7 +36,7 @@ const RECORD_MAGIC: u32 = 0x5046_4a31;
 const RECORD_VERSION: u32 = 1;
 const RECORD_HEADER_BYTES: usize = 28;
 
-const KIND_RESERVE: u32 = 1;
+const KIND_CLAIM: u32 = 1;
 const KIND_COMMIT: u32 = 2;
 const KIND_ERASE_BEGIN: u32 = 3;
 const KIND_ERASE_DONE: u32 = 4;
@@ -129,12 +129,12 @@ pub(crate) fn append(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io::Resu
     result
 }
 
-/// Append a reserve record before programming `paddr`.
+/// Append a claim record before programming `paddr`.
 ///
 /// # Errors
 /// Returns a journal append or checkpoint error.
-pub(crate) fn append_reserve(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
-    write::append_reserve(pgftl, paddr)
+pub(crate) fn append_claim(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
+    write::append_claim(pgftl, paddr)
 }
 
 /// Append a commit record that maps `lpn` to `paddr`.
@@ -519,7 +519,7 @@ mod tests {
             h.write_byte(0, 0x31).unwrap();
             h.abandon();
         }
-        // Journal segment is the last reserved segment. Page 0 is the reserve
+        // Journal segment is the last reserved segment. Page 0 is the claim
         // and page 1 the commit, so corrupt only the tail commit.
         tail.lock().unwrap().page_mut(NR_SEGMENTS - 1, 1)[8] ^= 0xff;
         let mut h = Harness::open_expect(tail.clone());

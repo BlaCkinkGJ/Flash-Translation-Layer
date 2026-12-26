@@ -260,10 +260,11 @@ two for bluedbm and three for raspberry. User allocation, GC and the L2P table
 stop at `user_segments`, so the default 64 segment ramdisk gives up 48 MiB of
 its 1 GiB. Each journal record occupies one page and carries magic, version, a
 sequence number, a kind, a payload length and a CRC32. A page write appends a
-reserve record and flushes, programs the data page and flushes, then appends a
+claim record and flushes, programs the data page and flushes, then appends a
 commit record and flushes (`src/ftl/page_write.rs:229`). GC appends erase
 begin, erases and flushes, resets the segment, then appends erase done
-(`src/ftl/page_gc.rs:247`).
+(`src/ftl/page_gc.rs:247`). [Journal and checkpoints](journal.md) covers the
+record formats, slot layout and recovery flow.
 
 `open` loads the newest valid checkpoint, replays the complete journal prefix
 after it and discards an incomplete tail before spawning the collector
@@ -271,7 +272,7 @@ after it and discards an incomplete tail before spawning the collector
 the free counts, resolves an interrupted erase, and rejects a corrupt
 checkpoint or mid-journal corruption instead of starting empty. `close` joins
 the collector and compacts the journal into the inactive checkpoint slot
-before erasing the journal; a panicked collector leaves the durable journal
+before erasing the journal. A panicked collector leaves the durable journal
 untouched for the next `open` (`src/ftl/page_core.rs:449`).
 
 The device vtable gained a `flush` entry. Ramdisk is a no-op, zone calls

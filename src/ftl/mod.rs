@@ -207,7 +207,7 @@
 //!   three, five and seven. With the default 64 segment ramdisk the cost is
 //!   48 MiB of the 1 GiB device. The host `.ckpt` file is gone, so recovery
 //!   needs no host filesystem.
-//! - A page write journals a reserve record, programs and flushes the data
+//! - A page write journals a claim record, programs and flushes the data
 //!   page, then journals a commit record. GC journals erase begin and done
 //!   around the backend erase. `journal::recover` loads the newest valid
 //!   checkpoint, replays the complete journal prefix, discards an incomplete

@@ -241,7 +241,7 @@ impl Recovery {
     fn apply(&mut self, payload: RecordPayload) -> io::Result<()> {
         let user = self.used.len();
         match payload {
-            RecordPayload::Reserve { paddr } => {
+            RecordPayload::Claim { paddr } => {
                 let (segnum, pagenum) = paddr_parts(paddr);
                 if segnum >= user || pagenum >= self.pages {
                     return Err(corrupted());

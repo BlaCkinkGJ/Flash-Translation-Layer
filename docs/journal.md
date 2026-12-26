@@ -1,0 +1,221 @@
+# Journal and checkpoints
+
+The page FTL keeps its L2P table and allocator state in the trailing device
+segments. Recovery stays on the device, so no host filesystem is required.
+This document covers the on-device layout, record formats, write ordering and
+open-time recovery. The source is `src/ftl/journal.rs` and
+`src/ftl/journal/`.
+
+## Device layout
+
+`layout_for()` reserves three groups at the end of the device: two alternating
+checkpoint slots and one journal segment. User data and garbage collection use
+segments `0 .. user_segments - 1`.
+
+```mermaid
+flowchart LR
+    user["user segments<br/>0 .. user_segments - 1"]
+    slot0["checkpoint slot 0"]
+    slot1["checkpoint slot 1"]
+    journal["journal segment<br/>last segment"]
+    user --- slot0 --- slot1 --- journal
+```
+
+A checkpoint slot takes as many segments as its header and body need.
+`layout_for()` binary-searches for the smallest slot size that fits. The
+current geometries give:
+
+| Backend | Slot segments | Reserved segments |
+| --- | ---: | ---: |
+| ramdisk | 1 | 3 |
+| file | 1 | 3 |
+| bluedbm | 2 | 5 |
+| raspberry | 3 | 7 |
+
+The reserved count is always `2 * slot_segments + 1`. User allocation, the
+L2P table and GC stop at `user_segments`.
+
+## Checkpoint format
+
+A checkpoint stores the whole in-memory mapping and allocator state in one
+slot. The first page holds a 72-byte header. Later pages hold the body, which
+is the L2P `u32` table followed by one `u32` free page count per user segment.
+
+| Offset | Size | Header field |
+| ---: | ---: | --- |
+| 0 | 4 | magic (`0x5046434b`) |
+| 4 | 4 | format version (`1`) |
+| 8 | 8 | generation |
+| 16 | 8 | end sequence |
+| 24 | 8 | allocator segment |
+| 32 | 8 | total segments |
+| 40 | 8 | user segments |
+| 48 | 8 | pages per segment |
+| 56 | 8 | map entry count |
+| 64 | 4 | body length |
+| 68 | 4 | CRC32 over header prefix and body |
+
+A newly written slot is valid only after the header page is durable. Compaction
+erases the inactive slot, writes the body pages and flushes, then writes the
+header page last and flushes again. The previous slot stays valid throughout
+that sequence. Recovery selects the valid slot with the higher generation,
+breaking an equal generation on the higher slot index. An invalid slot is
+ignored when the other slot is valid. If neither slot is valid and no journal
+record replays, open fails with the recorded error.
+
+The checkpoint body records the segment free counts. Recovery derives each
+segment's `used` count as `pages_per_segment - free_pages`.
+
+## Journal record format
+
+Each journal record occupies one page. The header is 28 bytes. The remaining
+bytes after the payload are zero.
+
+| Offset | Size | Record field |
+| ---: | ---: | --- |
+| 0 | 4 | magic (`0x50464a31`) |
+| 4 | 4 | format version (`1`) |
+| 8 | 8 | sequence number |
+| 16 | 4 | record kind |
+| 20 | 4 | payload length |
+| 24 | 4 | CRC32 over header prefix and payload |
+| 28 | variable | payload |
+
+The four record kinds are:
+
+| Value | Kind | Payload | Replay effect |
+| ---: | --- | --- | --- |
+| 1 | `Claim` | physical address `u32` | Advance used count and alloc cursor |
+| 2 | `Commit` | LPN `u32`, physical address `u32` | Set the L2P mapping |
+| 3 | `EraseBegin` | segment `u32` | Mark the segment pending erase |
+| 4 | `EraseDone` | segment `u32` | Clear pending and reset the used count |
+
+`Claim` runs before the data page program. It records that a page was taken
+from the allocator, even if the data program never completes. `Commit` runs
+after the data page and its flush. It is the only record that creates an L2P
+mapping. A claimed page without a commit is left used and unmapped until its
+segment is erased.
+
+## Write and erase ordering
+
+Every journal append writes one record page and flushes the device. A data
+page write follows this path.
+
+```mermaid
+sequenceDiagram
+    participant W as write_page
+    participant J as journal
+    participant D as device
+    W->>W: get_free_page()
+    W->>J: append_claim(paddr)
+    J->>D: write record page, then flush
+    W->>D: program data page
+    W->>J: flush_journal()
+    J->>D: flush
+    W->>J: append_commit(lpn, paddr)
+    J->>D: write record page, then flush
+```
+
+GC records the erase intent before issuing the erase and records completion
+after resetting the segment metadata.
+
+```mermaid
+sequenceDiagram
+    participant G as do_gc
+    participant J as journal
+    participant D as device
+    G->>J: append_erase_begin(segnum)
+    J->>D: write record page, then flush
+    G->>D: erase segment
+    G->>J: flush_journal()
+    J->>D: flush
+    G->>G: segment_data_init()
+    G->>J: append_erase_done(segnum)
+    J->>D: write record page, then flush
+```
+
+The flush boundaries mean a crash can leave work at one of these points:
+
+| Crash point | Recovered state |
+| --- | --- |
+| Before the claim record is durable | Page is not claimed |
+| After claim, before commit | Page is used and unmapped |
+| After commit | L2P mapping points to the page |
+| After erase begin, before erase done | Recovery erases the segment again |
+| After erase done | Segment is reset and reusable |
+
+## Recovery
+
+`journal::recover()` runs during `open()` after the device is ready and before
+the GC thread starts. It reads both checkpoint slots, replays the journal and
+rebuilds segment metadata.
+
+```mermaid
+flowchart TD
+    open["open()"] --> layout["layout_for geometry"]
+    layout --> slots["read both checkpoint slots"]
+    slots --> valid{"valid checkpoint?"}
+    valid -- "yes" --> newest["select highest generation<br/>tie on slot index"]
+    valid -- "no" --> empty["start empty<br/>base_seq = 0"]
+    newest --> scan["scan journal pages from 0"]
+    empty --> scan
+    scan --> page{"record page"}
+    page -- "claim" --> claim["advance used count and alloc"]
+    page -- "commit" --> commit["set trans_map entry"]
+    page -- "erase begin" --> begin["mark segment pending erase"]
+    page -- "erase done" --> done["clear pending and used"]
+    page -- "blank or bad tail" --> stop["stop replay"]
+    page -- "bad version or payload" --> fail["return error"]
+    claim --> scan
+    commit --> scan
+    begin --> scan
+    done --> scan
+    stop --> later{"non-blank tail has<br/>later valid record?"}
+    later -- "yes" --> fail
+    later -- "no" --> resolve["resolve pending erases"]
+    resolve --> install["rebuild use_bits, counts, alloc and GC queue"]
+    install --> stale["erase stale journal when needed"]
+    stale --> state["return JournalState"]
+```
+
+Replay rules:
+
+- Records must start at `base_seq + 1` and increase by one. Records at or
+  below a valid checkpoint's `end_seq` are obsolete.
+- A blank or invalid record ends the valid prefix. A later valid record above
+  `base_seq` makes the state corrupt and fails open.
+- An unsupported journal format version or invalid record payload fails open.
+- A pending erase is repeated only when the segment has no live mapping. A
+  live mapping on a pending segment fails open as corrupt.
+- The rebuilt mapping must be unique and fit the segment used counts.
+
+Recovery also reconstructs `use_bits`, `nr_free_pages`, `nr_valid_pages`,
+the segment LPN lists and the GC queue. If no record replayed and the journal
+holds stale or torn data, recovery erases the journal before returning. A
+fresh erased device opens empty without that erase.
+
+## Compaction and close
+
+`close()` joins the GC thread first. When the journal has replayed records and
+is not marked broken, close writes a checkpoint to the inactive slot, advances
+the generation, erases the journal and resets the journal cursor. The old
+checkpoint remains valid until the new header page is durable. A failed
+checkpoint write marks the attached journal broken and prevents later mutation
+from using that uncertain state.
+
+When the journal reaches the end of its segment during normal operation,
+`append()` compacts before writing the next record. A panicked collector skips
+close compaction, so the next `open()` replays the journal. A failed
+compaction marks the journal broken and also leaves the last durable
+checkpoint and journal for the next `open()` to recover.
+
+## Module layout
+
+| File | Responsibility |
+| --- | --- |
+| `src/ftl/journal.rs` | facade, `JournalState`, shared constants |
+| `src/ftl/journal/layout.rs` | slot placement and capacity search |
+| `src/ftl/journal/codec.rs` | record and checkpoint encoding and validation |
+| `src/ftl/journal/write.rs` | append, checkpoint write and compaction |
+| `src/ftl/journal/recovery.rs` | checkpoint selection, replay, state rebuild |
+| `src/ftl/journal/storage.rs` | page read, page write, erase and device flush |

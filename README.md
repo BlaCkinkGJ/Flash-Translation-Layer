@@ -57,7 +57,7 @@ flowchart TB
 | `benchmark.rs`, `integration-test.rs` | cargo bins at the crate root |
 | `nbd-ftl.rs` | NBD block device front end behind the `nbd` feature |
 | `Makefile` | authoritative targets and `USE_*` switches |
-| `docs/` | architecture, C ABI, guards, build matrix, permissions |
+| `docs/` | architecture, journal, C ABI, guards, build matrix, permissions |
 
 ## Installation
 
@@ -182,6 +182,8 @@ switches are not forwarded, so pass them inside `make docker-console`.
 ## Documentation
 
 - [Architecture](docs/architecture.md): layers, data paths, GC and locking.
+- [Journal and checkpoints](docs/journal.md): device layout, records and
+  recovery.
 - [C ABI](docs/c-abi.md): the header surface and ownership across it.
 - [Build and test](docs/build-and-test.md): targets, requirements and backend
   matrix.
