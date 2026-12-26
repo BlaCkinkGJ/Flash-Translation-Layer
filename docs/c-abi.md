@@ -10,7 +10,8 @@ tree proves it still works.
 The C surface is the flash module boundary:
 
 - `include/module.h`: `ffi_module_init` and `ffi_module_exit`.
-- `include/flash.h`: `struct flash_device`, `struct flash_operations`,
+- `include/flash.h`: `struct flash_device`, `struct flash_operations`
+  (`open`, `write`, `read`, `ioctl`, `close` and `flush`), and
   `ffi_flash_module_init` and `ffi_flash_module_exit`.
 - `include/page.h`: `PAGE_FTL_IOCTL_TRIM`, used with `flash->f_op->ioctl`.
 
@@ -108,6 +109,9 @@ compiles a C consumer with `-Wall -Wextra -Werror`, links it against
 `libftl_rust.a`, and runs it. The consumer calls `ffi_module_init` with
 `PAGE_FTL_MODULE` and `RAMDISK_MODULE`, calls `flash->f_op->open`, writes,
 reads, verifies the bytes, closes and calls `ffi_module_exit`.
+`flash->f_op->flush` returns 0 after persisting pending writes or a negated
+errno. The `ffi_flash` unit tests exercise the shim and its NULL-handle
+rejection.
 
 CI runs `make consumer-check` and also compiles all headers with the
 `make check` static-analysis tools. The Rust half is covered by

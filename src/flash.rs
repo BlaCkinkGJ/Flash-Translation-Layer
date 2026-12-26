@@ -106,6 +106,12 @@ impl FlashHandle {
             .unwrap_or(-libc::ENODEV)
     }
 
+    /// Flush pending writes through the installed FTL.
+    #[must_use]
+    pub fn flush(&self) -> c_int {
+        self.with_ftl(|ftl| ftl.flush()).unwrap_or(-libc::ENODEV)
+    }
+
     /// Tear down the installed FTL. A missing FTL is a no-op.
     pub fn teardown(&mut self) -> c_int {
         let ret = self.with_ftl_unlocked(|ftl| ftl.teardown()).unwrap_or(0);
@@ -156,6 +162,10 @@ mod tests {
             0
         }
 
+        fn flush(&mut self) -> c_int {
+            0
+        }
+
         fn total_size(&self) -> Option<usize> {
             Some(4096)
         }
@@ -171,6 +181,7 @@ mod tests {
         assert_eq!(handle.read(&mut buf, 0), 8);
         assert!(buf.iter().all(|byte| *byte == 0));
         assert_eq!(handle.ioctl(0), 0);
+        assert_eq!(handle.flush(), 0);
         assert_eq!(handle.close(), 0);
         assert_eq!(handle.teardown(), 0);
     }
@@ -181,6 +192,7 @@ mod tests {
         assert_eq!(handle.total_size(), None);
         assert_eq!(handle.open(None, 0), -libc::ENODEV);
         assert_eq!(handle.ioctl(0), -libc::ENODEV);
+        assert_eq!(handle.flush(), -libc::ENODEV);
         assert_eq!(handle.close(), -libc::ENODEV);
         let mut buf = [0u8; 8];
         assert_eq!(handle.write(&mut buf, 0), -(libc::ENODEV as isize));

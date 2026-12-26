@@ -129,6 +129,10 @@ mod tests {
             0
         }
 
+        fn flush(&mut self) -> c_int {
+            0
+        }
+
         fn teardown(&mut self) -> c_int {
             TEARDOWNS[SLOT].fetch_add(1, Ordering::SeqCst);
             let err = EXIT_ERRORS[SLOT].load(Ordering::SeqCst);
