@@ -49,7 +49,7 @@ geometry:
     block_bits: 24
     page_size: 2048
 
-  # What `include/device.h` hands a consumer that defines no FTL_BACKEND_*.
+  # What `include/ftl-config.h` hands a consumer that defines no FTL_BACKEND_*.
   # This is the bluedbm set because the header has always defaulted to it, not
   # the ramdisk set. Do not "fix" it to match the ramdisk section.
   default:

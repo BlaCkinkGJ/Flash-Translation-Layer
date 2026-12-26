@@ -11,7 +11,7 @@
 //! buffers are owned here and the lock array is deleted (see the deviations in
 //! [`crate::ftl`]).
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::mem::size_of;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
@@ -23,7 +23,7 @@ use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::bits;
-use crate::crc32;
+use crate::crc32::{self, CRC32_INIT};
 use crate::device::{device_address, DeviceBackend, DeviceDirection, PADDR_EMPTY};
 use crate::ftl::page_gc;
 use crate::ftl::page_read;
@@ -32,10 +32,6 @@ use crate::ftl::{
     PageFtl, PageFtlLock, PageFtlSegment, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
 };
 use crate::{pr_debug, pr_err, pr_warn};
-
-/// C's `CRC32_INIT` (`include/crc32.h:9`), the seed of the checkpoint's
-/// checksum.
-const CRC32_INIT: u32 = 0xFFFF_FFFF;
 
 /// C's `req.tv_sec = 1` (`ftl/page/page-core.c:35`), the pause between two GC
 /// thread turns.
@@ -110,8 +106,8 @@ fn checkpoint_path(name: Option<&CStr>) -> Option<Box<str>> {
     Some(format!("{name}.ckpt").into_boxed_str())
 }
 
-/// C's `BITS_TO_UINT64_ALIGN` (`include/bits.h:17`): the bytes one bitmap of
-/// `bits` bits takes, one `u64` bucket per 64 bits.
+/// C's `BITS_TO_UINT64_ALIGN`: the bytes one bitmap of `bits` bits takes, one
+/// `u64` bucket per 64 bits.
 fn bits_to_bytes(bits: usize) -> usize {
     (bits / 64 + 1) * size_of::<u64>()
 }
@@ -352,22 +348,8 @@ fn checkpoint_save<B: DeviceBackend>(pgftl: &PageFtl<B>, path: &str) -> io::Resu
 /// field, `body` everything after it. `crc32`'s incremental form takes the
 /// previous result with its final xor undone (`src/crc32.rs`).
 fn checkpoint_crc(before_crc: &[u8], body: &[u8]) -> u32 {
-    // SAFETY: both slices are live for the duration of their calls.
-    let crc = unsafe {
-        crc32::crc32(
-            before_crc.as_ptr() as *const c_void,
-            before_crc.len(),
-            CRC32_INIT,
-        )
-    };
-    // SAFETY: `body` is live for the duration of this call.
-    unsafe {
-        crc32::crc32(
-            body.as_ptr() as *const c_void,
-            body.len(),
-            crc ^ 0xFFFF_FFFF,
-        )
-    }
+    let crc = crc32::crc32(before_crc, CRC32_INIT);
+    crc32::crc32(body, crc ^ 0xFFFF_FFFF)
 }
 
 /// Load the checkpoint at `path` into `pgftl`.

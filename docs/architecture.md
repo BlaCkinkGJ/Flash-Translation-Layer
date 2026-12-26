@@ -37,7 +37,6 @@ flowchart TD
     page["ftl/<br/>PageFtl, PageRequest, page core, read, write, gc, map"]
     device["device/mod.rs<br/>Device, Board, DeviceBackend"]
     backends["ramdisk, bluedbm, zone, raspberry"]
-    util["bits, crc32, list, lru, log"]
 
     c -->|"module.h + flash.h"| module
     module --> flash
@@ -45,8 +44,6 @@ flowchart TD
     ftl --> page
     page -->|"Device trait"| device
     device -->|"DeviceBackend trait"| backends
-    page --> util
-    device --> util
 ```
 
 ### 2.1 Flash and module boundary
@@ -137,12 +134,12 @@ The C ABI surface is deliberately narrow:
 | Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `src/flash.rs` |
 | Flash layouts | `flash_device`, `flash_operations` | `src/flash.rs` |
 | Page command | `PAGE_FTL_IOCTL_TRIM` | `include/page.h` |
-| Utilities | bit, CRC32, list and LRU helpers | `src/bits.rs`, `src/crc32.rs`, `src/list.rs`, `src/lru.rs` |
 
-`include/device.h`, the backend headers, `include/page.h` module entry points
-and the old `ffi_device_*`, `ffi_page_ftl_*` and backend `ffi_*` symbols were
-removed. Internal code never passes a C struct, C vtable or C request between
-the flash, FTL and device layers.
+`include/device.h`, the backend headers, the utility headers,
+`include/page.h` module entry points and the old `ffi_device_*`,
+`ffi_page_ftl_*` and backend `ffi_*` symbols were removed. Internal code never
+passes a C struct, C vtable or C request between the flash, FTL and device
+layers. Bitmap and CRC32 helpers are native Rust functions with no C exports.
 
 Inside the crate the remaining crossings are:
 

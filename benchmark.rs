@@ -74,7 +74,7 @@ const NS_PER_MS: u64 = 1_000_000;
 /// C's `DEVICE_PATH_SIZE`.
 const DEVICE_PATH_SIZE: usize = PAGE_SIZE;
 
-/// C's `CRC32_INIT` (`include/crc32.h`), the seed of every block checksum.
+/// Standard CRC32 initial seed for every block checksum.
 const CRC32_INIT: u32 = 0xFFFF_FFFF;
 
 /// C's `INT32_MAX`: the initial minimum latency, and the initial position the
@@ -675,8 +675,7 @@ fn sweep(shared: &Shared, workload: Workload, thread_id: usize) -> Vec<u64> {
         // The buffer is filled outside the timed window on both paths, as in C.
         if workload.is_write() {
             fill_buffer_random(&mut buffer, &mut seed);
-            // SAFETY: `buffer` is a live slice for the duration of the call.
-            let sum = unsafe { crc32::crc32(buffer.as_ptr().cast(), shared.block_sz, CRC32_INIT) };
+            let sum = crc32::crc32(&buffer, CRC32_INIT);
             shared.crc32_list[offset as usize / shared.block_sz].store(sum, Ordering::SeqCst);
         } else {
             buffer.fill(0);
@@ -697,8 +696,7 @@ fn sweep(shared: &Shared, workload: Workload, thread_id: usize) -> Vec<u64> {
         shared.wp[thread_id].store(index, Ordering::SeqCst);
 
         if workload.is_read() {
-            // SAFETY: `buffer` is a live slice for the duration of the call.
-            let sum = unsafe { crc32::crc32(buffer.as_ptr().cast(), shared.block_sz, CRC32_INIT) };
+            let sum = crc32::crc32(&buffer, CRC32_INIT);
             let block = offset as usize / shared.block_sz;
             if sum != shared.crc32_list[block].load(Ordering::SeqCst) {
                 shared.crc32_is_match[block].store(false, Ordering::SeqCst);
@@ -1348,23 +1346,16 @@ mod tests {
         let mut buffer = [0u8; 128];
         let mut seed = 0xabcd_ef01_2345_6789;
         fill_buffer_random(&mut buffer, &mut seed);
-        // SAFETY: both buffers are live slices for the duration of the calls.
-        let sum = unsafe { crc32::crc32(buffer.as_ptr().cast(), buffer.len(), CRC32_INIT) };
+        let sum = crc32::crc32(&buffer, CRC32_INIT);
 
         let mut same = [0u8; 128];
         let mut seed = 0xabcd_ef01_2345_6789;
         fill_buffer_random(&mut same, &mut seed);
-        assert_eq!(
-            unsafe { crc32::crc32(same.as_ptr().cast(), same.len(), CRC32_INIT) },
-            sum
-        );
+        assert_eq!(crc32::crc32(&same, CRC32_INIT), sum);
 
         // One changed byte is what the match flag has to catch.
         same[0] ^= 0xFF;
-        assert_ne!(
-            unsafe { crc32::crc32(same.as_ptr().cast(), same.len(), CRC32_INIT) },
-            sum
-        );
+        assert_ne!(crc32::crc32(&same, CRC32_INIT), sum);
     }
 
     #[test]

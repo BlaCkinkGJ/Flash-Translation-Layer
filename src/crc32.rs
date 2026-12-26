@@ -1,36 +1,26 @@
-//! CRC32 over a byte buffer, matching C's `include/crc32.h`.
-//!
-//! [`crc32`] is the module's one exported symbol and keeps its C name.
+//! CRC32 over a byte slice.
 
-use std::os::raw::c_void;
 use std::sync::OnceLock;
 
+/// Standard CRC32 initial value.
+pub const CRC32_INIT: u32 = 0xFFFF_FFFF;
+
 /// Compute the CRC32 checksum of `buf`.
-///
-/// # Safety
-/// The caller must ensure that `buf` points to at least `size` valid bytes.
-/// A null `buf` returns `initial ^ 0xFFFFFFFF`.
 ///
 /// # Incremental Calculation
 /// XOR the previous result with `0xFFFFFFFF` before passing it as `initial`,
 /// undoing the final XOR on the way in.
-#[no_mangle]
-pub unsafe extern "C" fn crc32(buf: *const c_void, size: usize, initial: u32) -> u32 {
-    if buf.is_null() || size == 0 {
+#[must_use]
+pub fn crc32(buf: &[u8], initial: u32) -> u32 {
+    if buf.is_empty() {
         return initial ^ 0xFFFFFFFF;
     }
 
     let mut crc = initial;
-
-    // SAFETY: the checks above guarantee that `buf` is not null and `size` is
-    // positive. The caller must still ensure `buf` points to at least `size`
-    // valid bytes.
-    let slice = unsafe { std::slice::from_raw_parts(buf as *const u8, size) };
-
     let tables = crc32_tables();
 
     // Slice by 8: consume whole 8-byte chunks first.
-    let (chunks, remainder) = slice.as_chunks::<8>();
+    let (chunks, remainder) = buf.as_chunks::<8>();
     for chunk in chunks {
         let one = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let two = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
@@ -136,10 +126,9 @@ mod tests {
         ];
 
         for input in &inputs {
-            let initial = 0xFFFFFFFF;
+            let initial = CRC32_INIT;
             let res_bytes = crc32_byte_by_byte(input, initial);
-            // SAFETY: `input` is a live slice for the duration of the call.
-            let res_slice = unsafe { crc32(input.as_ptr() as *const c_void, input.len(), initial) };
+            let res_slice = crc32(input, initial);
             assert_eq!(res_bytes, res_slice, "Failed for input: {input:?}");
         }
     }

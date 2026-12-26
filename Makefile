@@ -256,7 +256,6 @@ consumer-check: $(RUST_LIB)
 		'#include "module.h"' \
 		'#include "flash.h"' \
 		'#include "page.h"' \
-		'#include "log.h"' \
 		'' \
 		'#define BUFFER_SIZE (4096)' \
 		'' \
@@ -278,7 +277,6 @@ consumer-check: $(RUST_LIB)
 		'	assert(0 == memcmp(buffer, &value, sizeof(value)));' \
 		'	assert(0 == flash->f_op->close(flash));' \
 		'	assert(0 == ffi_module_exit(flash));' \
-		'	pr_info("consumer ran against the installed archive\n");' \
 		'	return 0;' \
 		'}' > "$$consumer"; \
 	$(MAKE) install DESTDIR="$$stage" PREFIX=$(PREFIX); \
@@ -330,7 +328,7 @@ cargo-loom:
 MIRI_FLAGS = -Zmiri-disable-isolation -Zmiri-tree-borrows
 MIRI_MODULES = ftl::page_read ftl::page_write ftl::page_gc ftl::page_map \
 	ftl::page_core ftl::page_interface ftl::tests \
-	list::tests lru::tests module::tests crc32::tests bits::tests
+	module::tests crc32::tests bits::tests
 cargo-miri:
 	for module in $(MIRI_MODULES); do \
 		MIRIFLAGS="$(MIRI_FLAGS)" cargo +nightly miri test --lib $$module || exit 1; \

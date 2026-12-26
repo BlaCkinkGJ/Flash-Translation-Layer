@@ -1,27 +1,24 @@
 # The C ABI
 
 Every implementation in this tree is Rust. The archive the build produces is
-`libftl_rust.a`, and the C surface is the nine headers under `include/`.
+`libftl_rust.a`, and the C surface is the four headers under `include/`.
 This document explains that boundary, what a consumer can call, and how the
 tree proves it still works.
 
 ## What remains in the C ABI
 
-The C surface is the flash module boundary plus the independent utility
-headers:
+The C surface is the flash module boundary plus generated geometry config:
 
 - `include/module.h`: `ffi_module_init` and `ffi_module_exit`.
 - `include/flash.h`: `struct flash_device`, `struct flash_operations`,
   `ffi_flash_module_init` and `ffi_flash_module_exit`.
 - `include/page.h`: `PAGE_FTL_IOCTL_TRIM`, used with `flash->f_op->ioctl`.
-- `include/bits.h`, `include/crc32.h`, `include/list.h`, `include/lru.h`,
-  `include/log.h` and `include/ftl-config.h`: bitmap, checksum, container,
-  logging and generated-geometry helpers.
+- `include/ftl-config.h`: generated geometry macros from `ftl.yaml`.
 
-The internal `device.h`, backend headers and module entry points for the FTL
-and device layers were removed in issue #182. C consumers reach the page FTL
-only through `flash->f_op`, and device backends are selected at compile time
-and initialized inside `ffi_module_init`.
+The internal `device.h`, backend headers, utility headers and module entry
+points for the FTL and device layers were removed in issue #182. C consumers
+reach the page FTL only through `flash->f_op`, and device backends are selected
+at compile time and initialized inside `ffi_module_init`.
 
 ## Why the headers still say `extern "C"`
 
@@ -39,13 +36,10 @@ The Rust side defines the same symbol with `#[no_mangle]` and `extern "C"` in
 
 ## The `ffi_` naming rule
 
-Every symbol the archive exports carries the `ffi_` prefix except `crc32`,
-which predates the migration and keeps its plain name (`include/crc32.h`,
-`src/crc32.rs`).
+Every symbol the archive exports carries the `ffi_` prefix.
 
-The tree exports 20 unmangled functions. All 20 are declared in the headers:
-the module pair, the flash pair, five bitmap functions, four list helpers,
-four LRU helpers and `crc32`. There are no exported symbols without a header
+The tree exports four unmangled functions, all declared in the headers: the
+module pair and the flash pair. There are no exported symbols without a header
 declaration and no declared symbol missing from the archive.
 
 ## The types the ABI passes
@@ -57,13 +51,9 @@ asserted on both sides:
 | --- | --- | --- |
 | `flash_device` | `include/flash.h` | `src/flash.rs` |
 | `flash_operations` | `include/flash.h` | `src/flash.rs` |
-| `list_node_t` | `include/list.h` | `src/list.rs` |
-| `lru_node` | `include/lru.h` | `src/lru.rs` |
-| `lru_cache` | `include/lru.h` | `src/lru.rs` |
 
-`FLASH_STATIC_ASSERT`, `LIST_STATIC_ASSERT` and `LRU_STATIC_ASSERT` pin the C
-layouts. The Rust layout tests live beside the mirrors in `src/flash.rs`,
-`src/list.rs` and `src/lru.rs`, and run under `make test`.
+`FLASH_STATIC_ASSERT` pins the C layouts. The Rust layout tests live beside the
+mirrors in `src/flash.rs` and run under `make test`.
 
 Everything below the flash handle is a Rust type: `FlashHandle`, `Ftl`,
 `PageFtl<B>`, `Device<B>`, `Board`, `DeviceBackend`, `PageRequest` and the
@@ -84,10 +74,6 @@ backend structs. They carry no `repr(C)` and cross no C prototype.
 - `PageFtl<B>` owns `Device<B>`, which owns `Board` and one `DeviceBackend`.
   Dropping the FTL drops the backend and its buffers. No C request type exists
   between the FTL and the backend.
-- A list is released by `ffi_list_free`. The node's `data` pointer belongs to
-  the caller. An LRU cache is created by `ffi_lru_init` and released by
-  `ffi_lru_free`. Its C size is smaller than the Rust value, so only the
-  initializer allocates one.
 
 ## The call boundary
 

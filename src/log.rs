@@ -1,6 +1,5 @@
-//! Logging facade over the [`log`] crate. The macros keep the `include/log.h`
-//! names so Rust call sites match C. The `silent` feature no-ops them, C's
-//! `-DENABLE_LOG_SILENT` equivalent.
+//! Logging facade over the [`log`] crate. The `pr_*` macros are Rust-only, and
+//! the `silent` feature turns them into no-ops.
 //!
 //! `RUST_LOG` sets the level (`RUST_LOG=debug` enables `pr_debug!` in release).
 //! Output is one JSON object per line, Loki-compatible.

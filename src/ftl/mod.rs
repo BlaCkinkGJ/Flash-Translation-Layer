@@ -38,7 +38,7 @@
 //!   it is gone.
 //! - When a segment's `nr_free_pages` and its `use_bits` disagree, the port
 //!   refuses the out-of-range page C hands out. C's `find_first_zero_bit`
-//!   (`include/bits.h:63`, called from `page-map.c:71`) checks only
+//!   (called from `page-map.c:71`) checks only
 //!   `idx < size`, so a full bitmap returns the tail bucket's first zero bit at
 //!   or past `pages_per_segment` and C allocates it. The port uses
 //!   [`crate::bits::find_first_zero_bit`], which clamps to `size` and returns

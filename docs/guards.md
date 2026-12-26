@@ -7,25 +7,20 @@ re-run it.
 
 ## Header guards
 
-Each of the nine headers wraps its declarations in `#ifndef FOO_H`. The guard
+Each of the four headers wraps its declarations in `#ifndef FOO_H`. The guard
 keeps a second include in the same translation unit from redefining a struct,
 prototype or macro.
 
 | Guard | Header | Compiled by |
 | --- | --- | --- |
 | `FLASH_H` | `include/flash.h` | `make consumer-check` |
-| `LOG_H` | `include/log.h` | `make consumer-check` |
 | `MODULE_H` | `include/module.h` | `make consumer-check` |
 | `PAGE_H` | `include/page.h` | `make consumer-check` |
-| `BITS_H` | `include/bits.h` | `make check` |
-| `CRC32_H` | `include/crc32.h` | `make check` |
 | `FTL_CONFIG_H` | `include/ftl-config.h` | `make check` |
-| `LIST_H` | `include/list.h` | `make check` |
-| `LRU_H` | `include/lru.h` | `make check` |
 
-`make consumer-check` compiles the four headers the consumer includes with gcc
-at `-Werror`. The other five are read by cppcheck, flawfinder and lizard
-through `make check` but no compilation includes them, so a guard there is
+`make consumer-check` compiles the three headers the consumer includes with
+gcc at `-Werror`. `include/ftl-config.h` is read by cppcheck, flawfinder and
+lizard through `make check` but no compilation includes it, so its guard is
 checked by parsing only.
 
 `include/ftl-config.h` is generated from `ftl.yaml` and guards the geometry
@@ -41,7 +36,7 @@ is what lets a C++ consumer link the archive. Without it the C++ compiler
 mangles the declarations and the link fails. The wrappers are in the headers
 that declare functions, for example `include/module.h`. The `static_assert`
 macros choose the C++ or the C spelling behind the same guard in
-`include/flash.h`, `include/list.h` and `include/lru.h`.
+`include/flash.h`.
 
 No target in the tree compiles C++, so this guard has no automated check.
 Checked by hand on this tree:
@@ -52,7 +47,7 @@ $ echo $?
 0
 ```
 
-with `all.cpp` including all nine headers. It compiles, which exercises
+with `all.cpp` including all four headers. It compiles, which exercises
 the C++ half of every wrapper and every `static_assert` macro, and a probe
 that calls `ffi_module_init` leaves `U _ffi_module_init` in the object file,
 the unmangled name the archive exports.
@@ -61,13 +56,11 @@ the unmangled name the archive exports.
 
 A struct both sides read by offset is pinned by `_Static_assert` in the header
 and by a `layout_matches_c` test in Rust, so a drift fails a build rather than
-corrupting memory. The list file names its test `node_layout_matches_c`.
+corrupting memory.
 
 | Assertions | Header | Rust test |
 | --- | --- | --- |
 | `FLASH_STATIC_ASSERT` | `include/flash.h` | `src/flash.rs` |
-| `LIST_STATIC_ASSERT` | `include/list.h` | `src/list.rs` |
-| `LRU_STATIC_ASSERT` | `include/lru.h` | `src/lru.rs` |
 | zbd sizes | `src/device/zone.rs` | `cargo build --features zone` |
 
 The zbd sizes are pinned by `const _: () = assert!(...)` rather than by a
