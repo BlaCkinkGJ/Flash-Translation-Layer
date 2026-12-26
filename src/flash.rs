@@ -1,27 +1,20 @@
-//! Flash control layer ported from `include/flash.h` + `interface/flash.c`.
+//! Flash control layer and the crate's public C ABI.
 //!
-//! [`flash_device`] is the handle `module_init` hands out: the submodule vtable
-//! (`f_op`), private data (`f_private`) and teardown (`f_submodule_exit`). It is
-//! a `#[repr(C)]` mirror, so field offsets are the contract, pinned by
-//! `layout_matches_c` and the `FLASH_STATIC_ASSERT`s in `include/flash.h`. The
-//! page FTL installs its vtable through `f_op` (C's `__page_fops`).
+//! [`flash_device`] and [`flash_operations`] are the C boundary. `module`
+//! builds a `FlashHandle` around a boxed `Ftl` implementation and returns the
+//! embedded `flash_device` pointer. C calls reach the FTL through the five
+//! operations in `FLASH_OPS`; those shims convert raw C arguments into slices
+//! and `Option<&CStr>` before calling the safe `Ftl` trait.
 //!
-//! `FlashHandle` owns that allocation inside the crate. `module` and
-//! `page_interface` pass the handle as a native type, and only the `ffi_*`
-//! entry points at the bottom of this module convert to and from a raw
-//! `*mut flash_device`.
-//!
-//! `interface/flash.c` is gone (Task 16), so this module is the only place a
-//! handle is allocated and freed. The `ffi_` prefix marks the crate's C ABI.
-//!
-//! Deviations from C:
-//! - `ffi_flash_module_init` rejects a `NULL` output with `-EINVAL` (C
-//!   dereferences it) and cannot fail with `-ENOMEM` (`Box` aborts).
-//! - `flags` is ignored, as C's `(void)flags` documents. The submodule consumes
-//!   the flag word.
+//! # Safety
+//! Only the `ffi_*` entry points and the C callback shims in this module create
+//! or dereference raw flash pointers. Native code uses `FlashHandle`.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr::{self, NonNull};
+use std::ffi::CStr;
+use std::sync::{Arc, Mutex};
+
 use libc::{off_t, size_t, ssize_t};
 
 use crate::pr_err;
@@ -30,7 +23,7 @@ use crate::pr_err;
 pub const FLASH_DEFAULT_FLAG: u64 = 0;
 
 /// Mirrors `struct flash_device`. A `NULL` `f_op` means no submodule is
-/// installed yet, the state `flash_module_init` leaves behind.
+/// installed yet.
 #[repr(C)]
 pub struct flash_device {
     /// Installed operations table, C's `f_op`.
@@ -44,10 +37,9 @@ pub struct flash_device {
 /// Mirrors `struct flash_operations`, the vtable a submodule installs.
 ///
 /// C declares `ioctl` variadic (`include/flash.h:59-60`) but no call site in
-/// this repo passes an extra argument (`integration-test.rs:322`,
-/// `example/rw_example.rs:97`). Stable Rust cannot define a variadic function,
-/// so the slot is narrowed to the request alone, keeping C's pointer-sized
-/// field (`layout_matches_c`) while C tables keep their variadic pointer.
+/// this repository passes an extra argument. Stable Rust cannot define a
+/// variadic function, so the slot is narrowed to the request alone, keeping
+/// the pointer-sized field while C tables keep their variadic pointer.
 #[repr(C)]
 pub struct flash_operations {
     /// Open the submodule, C's `open`.
@@ -64,131 +56,340 @@ pub struct flash_operations {
     pub close: Option<unsafe extern "C" fn(*mut flash_device) -> c_int>,
 }
 
-/// Heap allocation behind a [`FlashHandle`]. The C-visible `flash_device` is
-/// the first field at offset zero, so the C pointer converts back with one
-/// cast, and the native teardown lives beside it instead of in the C layout.
+/// Native interface from the flash layer to an FTL implementation.
+///
+/// Methods take `&mut self`. The flash handle serializes every call behind one
+/// lock, shared with any collector thread the FTL starts, so an FTL does not
+/// need its own outer synchronization.
+pub(crate) trait Ftl {
+    /// Open the FTL.
+    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int;
+
+    /// Write `buffer` at byte `offset`.
+    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize;
+
+    /// Read into `buffer` at byte `offset`.
+    fn read(&mut self, buffer: &mut [u8], offset: usize) -> isize;
+
+    /// Run an FTL ioctl command.
+    fn ioctl(&mut self, request: c_uint) -> c_int;
+
+    /// Close the FTL.
+    fn close(&mut self) -> c_int;
+
+    /// Tear the FTL down when the module is released.
+    fn teardown(&mut self) -> c_int {
+        let _ = self.close();
+        0
+    }
+
+    /// Share the flash handle's lock with background workers.
+    fn attach_lock(&mut self, _lock: Arc<Mutex<()>>) {}
+
+    /// Native callers can query the backing device size without the C ABI.
+    fn total_size(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl<T: Ftl + ?Sized> Ftl for Box<T> {
+    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
+        (**self).open(name, flags)
+    }
+
+    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize {
+        (**self).write(buffer, offset)
+    }
+
+    fn read(&mut self, buffer: &mut [u8], offset: usize) -> isize {
+        (**self).read(buffer, offset)
+    }
+
+    fn ioctl(&mut self, request: c_uint) -> c_int {
+        (**self).ioctl(request)
+    }
+
+    fn close(&mut self) -> c_int {
+        (**self).close()
+    }
+
+    fn teardown(&mut self) -> c_int {
+        (**self).teardown()
+    }
+
+    fn attach_lock(&mut self, lock: Arc<Mutex<()>>) {
+        (**self).attach_lock(lock)
+    }
+
+    fn total_size(&self) -> Option<usize> {
+        (**self).total_size()
+    }
+}
+
+/// C-visible operations table installed on every live flash handle.
+static FLASH_OPS: flash_operations = flash_operations {
+    open: Some(shim_open),
+    write: Some(shim_write),
+    read: Some(shim_read),
+    ioctl: Some(shim_ioctl),
+    close: Some(shim_close),
+};
+
+/// Heap allocation behind a flash handle. `flash` is first so the C
+/// `flash_device *` converts to the allocation pointer without an offset.
 #[repr(C)]
 struct FlashAllocation {
     flash: flash_device,
-    native_exit: Option<fn(&mut FlashHandle) -> c_int>,
+    lock: Arc<Mutex<()>>,
+    ftl: core::cell::UnsafeCell<Option<Box<dyn Ftl>>>,
 }
 
-/// Owned native flash handle over the C ABI `flash_device` allocation.
+impl FlashAllocation {
+    fn with_ftl<R>(&self, body: impl FnOnce(&mut (dyn Ftl + 'static)) -> R) -> Option<R> {
+        let _guard = crate::ftl::lock_recover(&self.lock);
+        // SAFETY: the handle lock serializes the only access to this cell.
+        let slot = unsafe { &mut *self.ftl.get() };
+        slot.as_deref_mut().map(body)
+    }
+
+    /// Run a lifecycle operation without taking the handle lock.
+    ///
+    /// Lifecycle calls refuse concurrent data-path calls by the C ABI
+    /// contract. `open` and `close` manage the collector's lock themselves,
+    /// and `close` must be able to join a collector that is blocked on it.
+    ///
+    /// # Safety
+    /// No other method may borrow the installed FTL at the same time.
+    unsafe fn with_ftl_unlocked<R>(
+        &self,
+        body: impl FnOnce(&mut (dyn Ftl + 'static)) -> R,
+    ) -> Option<R> {
+        // SAFETY: the caller guarantees exclusive access to the FTL slot.
+        let slot = unsafe { &mut *self.ftl.get() };
+        slot.as_deref_mut().map(body)
+    }
+}
+
+/// Owned native handle over the C-visible flash allocation.
 pub(crate) struct FlashHandle {
     alloc: NonNull<FlashAllocation>,
 }
 
 impl FlashHandle {
-    /// Allocate an empty flash handle with all three fields unset.
-    pub(crate) fn new() -> Self {
-        let handle = Box::new(FlashAllocation {
+    /// Build a flash handle carrying `ftl` and install the C operations table.
+    pub(crate) fn new(mut ftl: Box<dyn Ftl>) -> Self {
+        let lock = Arc::new(Mutex::new(()));
+        ftl.attach_lock(Arc::clone(&lock));
+        let allocation = Box::new(FlashAllocation {
             flash: flash_device {
                 f_op: ptr::null(),
                 f_private: ptr::null_mut(),
                 f_submodule_exit: None,
             },
-            native_exit: None,
+            lock,
+            ftl: core::cell::UnsafeCell::new(Some(ftl)),
         });
-        let ptr = Box::into_raw(handle);
+        let raw = Box::into_raw(allocation);
+        // SAFETY: `raw` is a fresh live allocation.
+        unsafe {
+            (*raw).flash.f_op = &FLASH_OPS;
+            (*raw).flash.f_private = core::ptr::addr_of_mut!((*raw).ftl).cast::<c_void>();
+        }
         Self {
             // SAFETY: `Box::into_raw` never returns null.
-            alloc: unsafe { NonNull::new_unchecked(ptr) },
+            alloc: unsafe { NonNull::new_unchecked(raw) },
         }
     }
 
-    /// Take ownership of a raw handle at an FFI boundary.
+    /// Build an empty flash handle with no FTL installed, as
+    /// `ffi_flash_module_init` returns before a submodule attaches.
+    pub(crate) fn empty() -> Self {
+        let allocation = Box::new(FlashAllocation {
+            flash: flash_device {
+                f_op: ptr::null(),
+                f_private: ptr::null_mut(),
+                f_submodule_exit: None,
+            },
+            lock: Arc::new(Mutex::new(())),
+            ftl: core::cell::UnsafeCell::new(None),
+        });
+        Self {
+            alloc: NonNull::new(Box::into_raw(allocation)).expect("Box::into_raw is non-null"),
+        }
+    }
+
+    /// Take ownership of a raw flash handle.
     ///
     /// # Safety
-    /// `ptr` came from [`Self::into_raw`], [`ffi_flash_module_init`] or a
-    /// `module_init` handle, so it points at the first field of a
-    /// `FlashAllocation`, and is not owned elsewhere.
+    /// `ptr` came from [`Self::into_raw`] or [`ffi_flash_module_init`], is
+    /// not owned elsewhere, and stays live until the returned handle drops.
     pub(crate) unsafe fn from_raw(ptr: *mut flash_device) -> Self {
         Self {
-            // SAFETY: the caller guarantees `ptr` is non-null and comes from
-            // this allocation shape.
+            // SAFETY: `flash_device` is the first field of `FlashAllocation`.
             alloc: NonNull::new_unchecked(ptr.cast::<FlashAllocation>()),
         }
     }
 
-    /// Give up ownership and return the raw C pointer.
+    /// Release ownership and return the C pointer.
     pub(crate) fn into_raw(self) -> *mut flash_device {
-        // SAFETY: the handle owns a live allocation whose first field is
-        // `flash`.
-        let ptr = unsafe { core::ptr::addr_of_mut!((*self.alloc.as_ptr()).flash) };
+        let ptr = self.alloc.as_ptr().cast::<flash_device>();
         core::mem::forget(self);
         ptr
     }
 
-    /// The live C handle pointer.
+    /// The live C pointer.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn as_ptr(&self) -> *mut flash_device {
-        // SAFETY: the handle owns a live allocation whose first field is
-        // `flash`.
-        unsafe { core::ptr::addr_of_mut!((*self.alloc.as_ptr()).flash) }
+        self.alloc.as_ptr().cast::<flash_device>()
     }
 
-    /// Install the submodule's operations table.
-    pub(crate) fn install_operations(&mut self, ops: &'static flash_operations) {
-        // SAFETY: the handle owns a live allocation.
-        unsafe { (*self.as_ptr()).f_op = ops as *const flash_operations };
-    }
-
-    /// Store the submodule's private state and return the C-visible pointer.
-    pub(crate) fn install_state<T>(&mut self, state: Box<T>) {
-        // SAFETY: the handle owns a live allocation.
-        unsafe {
-            (*self.as_ptr()).f_private = Box::into_raw(state).cast::<c_void>();
-        }
-    }
-
-    /// Take the submodule's private state back at teardown.
-    ///
-    /// # Safety
-    /// The installed state is a `Box<T>` of the same `T`.
-    pub(crate) unsafe fn take_state<T>(&mut self) -> Option<Box<T>> {
-        let flash = self.as_ptr();
-        let ptr = (*flash).f_private;
-        if ptr.is_null() {
-            return None;
-        }
-        (*flash).f_private = ptr::null_mut();
-        Some(Box::from_raw(ptr.cast::<T>()))
-    }
-
-    /// Install the C ABI `f_submodule_exit` hook for C consumers.
-    pub(crate) fn set_submodule_exit(
-        &mut self,
-        exit: Option<unsafe extern "C" fn(*mut flash_device) -> c_int>,
-    ) {
-        // SAFETY: the handle owns a live allocation.
-        unsafe { (*self.as_ptr()).f_submodule_exit = exit };
-    }
-
-    /// Store the native teardown used by `module_exit`.
-    pub(crate) fn set_native_exit(&mut self, exit: fn(&mut FlashHandle) -> c_int) {
-        // SAFETY: the handle owns a live allocation.
-        unsafe { (*self.alloc.as_ptr()).native_exit = Some(exit) };
-    }
-
-    /// The native teardown stored by `module` for this handle.
-    #[must_use]
-    pub(crate) fn native_exit(&self) -> Option<fn(&mut FlashHandle) -> c_int> {
-        // SAFETY: the handle owns a live allocation.
-        unsafe { (*self.alloc.as_ptr()).native_exit }
+    /// Tear down the installed FTL. A missing FTL is a no-op.
+    pub(crate) fn teardown(&mut self) -> c_int {
+        // SAFETY: teardown runs at module exit when no data-path call is
+        // active. The FTL's close joins its own collector.
+        unsafe { self.alloc.as_ref().with_ftl_unlocked(|ftl| ftl.teardown()) }.unwrap_or(0)
     }
 }
 
 impl Drop for FlashHandle {
     fn drop(&mut self) {
-        // SAFETY: the handle owns the allocation from `FlashHandle::new`.
+        // SAFETY: the handle is the sole owner of the allocation.
         drop(unsafe { Box::from_raw(self.alloc.as_ptr()) });
     }
 }
 
+/// Run `body` on the FTL behind a raw flash pointer.
+///
+/// # Safety
+/// `flash` is `NULL` or a live flash handle.
+unsafe fn raw_with_ftl<R>(
+    flash: *mut flash_device,
+    body: impl FnOnce(&mut (dyn Ftl + 'static)) -> R,
+) -> Option<R> {
+    if flash.is_null() {
+        pr_err!("flash pointer doesn't exist");
+        return None;
+    }
+    // SAFETY: the caller guarantees the pointer is a live `FlashAllocation`
+    // whose first field is `flash_device`.
+    let alloc = unsafe { &*flash.cast::<FlashAllocation>() };
+    alloc.with_ftl(body)
+}
+
+/// Run a lifecycle operation on the FTL behind a raw flash pointer without
+/// taking the handle lock.
+///
+/// # Safety
+/// `flash` is `NULL` or a live flash handle, and no other method is borrowing
+/// the installed FTL.
+unsafe fn raw_with_ftl_unlocked<R>(
+    flash: *mut flash_device,
+    body: impl FnOnce(&mut (dyn Ftl + 'static)) -> R,
+) -> Option<R> {
+    if flash.is_null() {
+        pr_err!("flash pointer doesn't exist");
+        return None;
+    }
+    // SAFETY: the caller guarantees a live allocation and exclusive access.
+    let alloc = unsafe { &*flash.cast::<FlashAllocation>() };
+    // SAFETY: the caller guarantees no concurrent FTL borrow.
+    unsafe { alloc.with_ftl_unlocked(body) }
+}
+
+/// C's `open` callback: hand the open to the installed FTL.
+unsafe extern "C" fn shim_open(
+    flash: *mut flash_device,
+    name: *const c_char,
+    flags: c_int,
+) -> c_int {
+    // SAFETY: C passes NULL or a NUL terminated string.
+    let name = if name.is_null() {
+        None
+    } else {
+        // SAFETY: C passes NULL or a NUL terminated string.
+        Some(unsafe { CStr::from_ptr(name) })
+    };
+    // SAFETY: open is a lifecycle call, so C keeps it exclusive with other
+    // operations and the callback receives a live flash pointer.
+    unsafe { raw_with_ftl_unlocked(flash, |ftl| ftl.open(name, flags)) }.unwrap_or(-libc::EINVAL)
+}
+
+/// C's `write` callback: copy the raw buffer view into the safe FTL call.
+unsafe extern "C" fn shim_write(
+    flash: *mut flash_device,
+    buffer: *mut c_void,
+    count: size_t,
+    offset: off_t,
+) -> ssize_t {
+    let Ok(offset) = usize::try_from(offset) else {
+        pr_err!("negative offset detected ({})", offset);
+        return -(libc::EINVAL as ssize_t);
+    };
+    if buffer.is_null() && count != 0 {
+        pr_err!("write buffer pointer is NULL");
+        return -(libc::EINVAL as ssize_t);
+    }
+    let data = if count == 0 {
+        &mut []
+    } else {
+        // SAFETY: the caller passed `count` writable bytes at `buffer`.
+        unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) }
+    };
+    // SAFETY: the callback receives a live flash pointer from C.
+    unsafe { raw_with_ftl(flash, |ftl| ftl.write(data, offset)) }
+        .unwrap_or(-(libc::EINVAL as isize)) as ssize_t
+}
+
+/// C's `read` callback: copy the raw buffer view into the safe FTL call.
+unsafe extern "C" fn shim_read(
+    flash: *mut flash_device,
+    buffer: *mut c_void,
+    count: size_t,
+    offset: off_t,
+) -> ssize_t {
+    if buffer.is_null() {
+        pr_err!("read buffer pointer is NULL");
+        return -(libc::EINVAL as ssize_t);
+    }
+    let Ok(offset) = usize::try_from(offset) else {
+        pr_err!("negative offset detected ({})", offset);
+        return -(libc::EINVAL as ssize_t);
+    };
+    // SAFETY: the caller passed `count` writable bytes at `buffer`.
+    let data = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
+    // SAFETY: the callback receives a live flash pointer from C.
+    unsafe { raw_with_ftl(flash, |ftl| ftl.read(data, offset)) }.unwrap_or(-(libc::EINVAL as isize))
+        as ssize_t
+}
+
+/// C's `ioctl` callback.
+unsafe extern "C" fn shim_ioctl(flash: *mut flash_device, request: c_uint) -> c_int {
+    // SAFETY: the callback receives a live flash pointer from C.
+    unsafe { raw_with_ftl(flash, |ftl| ftl.ioctl(request)) }.unwrap_or(-libc::EINVAL)
+}
+
+/// C's `close` callback.
+unsafe extern "C" fn shim_close(flash: *mut flash_device) -> c_int {
+    // SAFETY: close is a lifecycle call, so C keeps it exclusive with other
+    // operations and the callback receives a live flash pointer.
+    unsafe { raw_with_ftl_unlocked(flash, |ftl| ftl.close()) }.unwrap_or(-libc::EINVAL)
+}
+
+/// Query the backing device size of a live flash handle.
+///
+/// # Safety
+/// `flash` is `NULL` or a live flash handle.
+#[must_use]
+pub unsafe fn flash_total_size(flash: *mut flash_device) -> Option<usize> {
+    // SAFETY: the caller guarantees a live flash handle.
+    unsafe { raw_with_ftl(flash, |ftl| ftl.total_size()) }.flatten()
+}
+
 /// Initialize the flash layer, mirroring C's `flash_module_init`.
 ///
-/// Allocates the handle and leaves its three fields empty for the submodule.
-/// Returns `0` on success, or a negative value with `*flash` untouched.
+/// Allocates an empty handle for a submodule to attach to. A `NULL` output
+/// pointer returns `-EINVAL`.
 ///
 /// # Safety
 /// `flash` is `NULL` or points to a writable `*mut flash_device`.
@@ -201,28 +402,26 @@ pub unsafe extern "C" fn ffi_flash_module_init(
         pr_err!("flash output pointer is NULL");
         return -libc::EINVAL;
     }
-
-    let handle = FlashHandle::new();
+    let handle = FlashHandle::empty();
     *flash = handle.into_raw();
-
     0
 }
 
 /// Release the flash handle, mirroring C's `flash_module_exit`.
 ///
-/// A `NULL` handle is a logged no-op returning `0`. The submodule's own
-/// teardown is `module_exit`'s job.
+/// `NULL` is a logged no-op returning `0`. The submodule teardown is
+/// `module_exit`'s job.
 ///
 /// # Safety
-/// `flash` came from [`ffi_flash_module_init`] and no submodule is using it.
+/// `flash` is `NULL` or came from [`ffi_flash_module_init`].
 #[no_mangle]
 pub unsafe extern "C" fn ffi_flash_module_exit(flash: *mut flash_device) -> c_int {
     if flash.is_null() {
         pr_err!("flash pointer is null detected");
         return 0;
     }
-
-    drop(FlashHandle::from_raw(flash));
+    // SAFETY: the caller passes a live handle from this module.
+    drop(unsafe { FlashHandle::from_raw(flash) });
     0
 }
 
@@ -231,90 +430,96 @@ mod tests {
     use super::*;
     use core::mem::{offset_of, size_of};
 
-    const PTR: usize = size_of::<*const c_void>();
-
-    fn init_flash() -> *mut flash_device {
-        let mut flash: *mut flash_device = ptr::null_mut();
-        let ret = unsafe { ffi_flash_module_init(&mut flash, FLASH_DEFAULT_FLAG) };
-        assert_eq!(ret, 0, "flash module init");
-        assert!(!flash.is_null());
-        flash
-    }
-
-    #[test]
-    fn layout_matches_c() {
-        assert_eq!(offset_of!(flash_device, f_op), 0);
-        assert_eq!(offset_of!(flash_device, f_private), PTR);
-        assert_eq!(offset_of!(flash_device, f_submodule_exit), 2 * PTR);
-        assert_eq!(size_of::<flash_device>(), 3 * PTR);
-
-        assert_eq!(offset_of!(flash_operations, open), 0);
-        assert_eq!(offset_of!(flash_operations, write), PTR);
-        assert_eq!(offset_of!(flash_operations, read), 2 * PTR);
-        assert_eq!(offset_of!(flash_operations, ioctl), 3 * PTR);
-        assert_eq!(offset_of!(flash_operations, close), 4 * PTR);
-        assert_eq!(size_of::<flash_operations>(), 5 * PTR);
-    }
-
-    #[test]
-    fn init_hands_back_an_empty_handle_and_exit_releases_it() {
-        let flash = init_flash();
-
-        unsafe {
-            assert!((*flash).f_op.is_null());
-            assert!((*flash).f_private.is_null());
-            assert!((*flash).f_submodule_exit.is_none());
-            assert_eq!(ffi_flash_module_exit(flash), 0);
+    struct EchoFtl;
+    impl Ftl for EchoFtl {
+        fn open(&mut self, _name: Option<&CStr>, _flags: c_int) -> c_int {
+            0
+        }
+        fn write(&mut self, buffer: &mut [u8], _offset: usize) -> isize {
+            buffer.len() as isize
+        }
+        fn read(&mut self, buffer: &mut [u8], _offset: usize) -> isize {
+            buffer.fill(0);
+            buffer.len() as isize
+        }
+        fn ioctl(&mut self, _request: c_uint) -> c_int {
+            0
+        }
+        fn close(&mut self) -> c_int {
+            0
+        }
+        fn total_size(&self) -> Option<usize> {
+            Some(4096)
         }
     }
 
     #[test]
-    fn init_rejects_a_null_output_pointer() {
+    fn flash_layout_matches_c() {
+        let ptr = size_of::<*const c_void>();
+        assert_eq!(offset_of!(flash_device, f_op), 0);
+        assert_eq!(offset_of!(flash_device, f_private), ptr);
+        assert_eq!(offset_of!(flash_device, f_submodule_exit), 2 * ptr);
+        assert_eq!(size_of::<flash_device>(), 3 * ptr);
+        assert_eq!(size_of::<flash_operations>(), 5 * ptr);
+    }
+
+    #[test]
+    fn ffi_init_and_exit_handle_null_and_empty_handles() {
+        let mut flash: *mut flash_device = ptr::null_mut();
+        assert_eq!(
+            unsafe { ffi_flash_module_init(&mut flash, FLASH_DEFAULT_FLAG) },
+            0
+        );
+        assert!(!flash.is_null());
+        assert!(unsafe { (*flash).f_op.is_null() });
+        assert!(unsafe { (*flash).f_private.is_null() });
+        assert_eq!(unsafe { ffi_flash_module_exit(flash) }, 0);
         assert_eq!(
             unsafe { ffi_flash_module_init(ptr::null_mut(), FLASH_DEFAULT_FLAG) },
             -libc::EINVAL
         );
-    }
-
-    #[test]
-    fn exit_tolerates_a_null_device() {
         assert_eq!(unsafe { ffi_flash_module_exit(ptr::null_mut()) }, 0);
     }
 
-    unsafe extern "C" fn mark_exit(flash: *mut flash_device) -> c_int {
-        assert!(!flash.is_null());
-        42
+    #[test]
+    fn callback_shims_dispatch_to_the_installed_ftl() {
+        let handle = FlashHandle::new(Box::new(EchoFtl));
+        let flash = handle.as_ptr();
+        assert_eq!(unsafe { flash_total_size(flash) }, Some(4096));
+        let ops = unsafe { &*(*flash).f_op };
+        assert_eq!(unsafe { (ops.open.unwrap())(flash, ptr::null(), 0) }, 0);
+        let mut buf = [1u8; 8];
+        assert_eq!(
+            unsafe { (ops.write.unwrap())(flash, buf.as_mut_ptr().cast(), buf.len(), 0) },
+            8
+        );
+        assert_eq!(
+            unsafe { (ops.read.unwrap())(flash, buf.as_mut_ptr().cast(), buf.len(), 0) },
+            8
+        );
+        assert!(buf.iter().all(|byte| *byte == 0));
+        assert_eq!(unsafe { (ops.ioctl.unwrap())(flash, 0) }, 0);
+        assert_eq!(unsafe { (ops.close.unwrap())(flash) }, 0);
+        drop(handle);
     }
 
     #[test]
-    fn accessors_carry_the_submodule_state() {
-        static OPS: flash_operations = flash_operations {
-            open: None,
-            write: None,
-            read: None,
-            ioctl: None,
-            close: None,
-        };
-        let flash = init_flash();
-
-        unsafe {
-            let mut handle = FlashHandle::from_raw(flash);
-            handle.install_operations(&OPS);
-            handle.install_state(Box::new(17usize));
-            handle.set_submodule_exit(Some(mark_exit));
-
-            assert_eq!((*flash).f_op, &OPS as *const flash_operations);
-            assert!(!(*flash).f_private.is_null());
-
-            let exit = (*flash).f_submodule_exit.expect("submodule exit installed");
-            assert_eq!(exit(flash), 42);
-
-            let state = handle.take_state::<usize>().expect("installed state");
-            assert_eq!(*state, 17);
-            assert!((*flash).f_private.is_null());
-
-            let flash = handle.into_raw();
-            assert_eq!(ffi_flash_module_exit(flash), 0);
-        }
+    fn null_and_negative_arguments_are_rejected_at_the_boundary() {
+        let handle = FlashHandle::new(Box::new(EchoFtl));
+        let flash = handle.as_ptr();
+        let ops = unsafe { &*(*flash).f_op };
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            unsafe { (ops.read.unwrap())(ptr::null_mut(), buf.as_mut_ptr().cast(), 8, 0) },
+            -(libc::EINVAL as isize)
+        );
+        assert_eq!(
+            unsafe { (ops.read.unwrap())(flash, ptr::null_mut(), 8, 0) },
+            -(libc::EINVAL as isize)
+        );
+        assert_eq!(
+            unsafe { (ops.write.unwrap())(flash, buf.as_mut_ptr().cast(), 8, -1) },
+            -(libc::EINVAL as isize)
+        );
     }
 }

@@ -18,6 +18,10 @@ extern "C" {
 
 enum {
 	PAGE_FTL_MODULE = 0 /**< page FTL number*/,
+	RAMDISK_MODULE = 0 /**< select the ramdisk module */,
+	BLUEDBM_MODULE /**< select the bluedbm module */,
+	ZONE_MODULE /**< select the zone module */,
+	RASPBERRY_MODULE /**< select the raspberry module */,
 };
 
 /*

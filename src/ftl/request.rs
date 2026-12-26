@@ -1,8 +1,8 @@
 //! Native page FTL request passed to the read, write and collection paths.
 //!
-//! The C ABI `struct device_request` stays at the FFI boundary in the
-//! `ffi_*` wrappers. Native FTL code passes a [`PageRequest`], which borrows
-//! the payload slice instead of carrying a raw data pointer and a C callback.
+//! [`PageRequest`] borrows the payload slice instead of carrying a raw data
+//! pointer and a C callback. The flash boundary turns caller buffers into
+//! page requests before calling the FTL.
 
 use crate::device::DeviceDirection;
 
@@ -27,8 +27,8 @@ impl<'a> PageRequest<'a> {
         }
     }
 
-    /// Build a request from the parts the FFI boundary decoded from a C
-    /// `device_request`.
+    /// Build a request from optional parts. Tests and the erase request use
+    /// this to model a request without a payload.
     #[must_use]
     pub(crate) fn from_parts(
         direction: Option<DeviceDirection>,
@@ -51,8 +51,7 @@ impl<'a> PageRequest<'a> {
         Self::from_parts(Some(DeviceDirection::Erase), 0, None, 0)
     }
 
-    /// The request direction, or `None` when the C flag word was not one of
-    /// the defined directions.
+    /// The request direction, or `None` for an invalid request.
     #[must_use]
     pub fn direction(&self) -> Option<DeviceDirection> {
         self.direction
@@ -76,8 +75,7 @@ impl<'a> PageRequest<'a> {
         self.data.is_some()
     }
 
-    /// Borrow the payload buffer, or `None` when the C data pointer was
-    /// `NULL`.
+    /// Borrow the payload buffer, or `None` when the request has no payload.
     pub fn data_mut(&mut self) -> Option<&mut [u8]> {
         self.data.as_deref_mut()
     }

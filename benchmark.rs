@@ -1,9 +1,8 @@
 //! Performance benchmark over the page FTL, the Rust port of `benchmark.c`.
 //!
 //! Drives C's ABI in C's order: [`module::ffi_module_init`] over the device
-//! module `-d` names, `flash->f_op->open`, then
-//! [`page_interface::ffi_flash_write`] / [`page_interface::ffi_flash_read`] for
-//! every transfer. Nothing here mirrors a C struct.
+//! module `-d` names, `flash->f_op->open`, then the `write` and `read` hooks
+//! through the same table for every transfer. Nothing here mirrors a C struct.
 //!
 //! Kept from C: the `-m`, `-d`, `-t`, `-j`, `-b`, `-n`, `-p`, `-w`, `-h`
 //! command line with its usage text, defaults, `M`/`K` suffix and exit codes,
@@ -41,7 +40,6 @@ use std::time::{Duration, Instant};
 use ftl_rust::crc32;
 use ftl_rust::device::DeviceModule;
 use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page_interface;
 use ftl_rust::module::{self, PAGE_FTL_MODULE};
 use libc::{off_t, ssize_t};
 
@@ -654,6 +652,17 @@ fn pin_to_core(_thread_id: usize) {}
 
 /// C's `write_data` and `read_data`: sweep the whole sequence once, time every
 /// transfer, and return the latencies in visit order.
+fn flash_io(flash: *mut flash_device, buffer: &mut [u8], offset: off_t, write: bool) -> ssize_t {
+    let ops = unsafe { &*(*flash).f_op };
+    if write {
+        let op = ops.write.expect("page FTL installs write");
+        unsafe { op(flash, buffer.as_mut_ptr().cast(), buffer.len(), offset) }
+    } else {
+        let op = ops.read.expect("page FTL installs read");
+        unsafe { op(flash, buffer.as_mut_ptr().cast(), buffer.len(), offset) }
+    }
+}
+
 fn sweep(shared: &Shared, workload: Workload, thread_id: usize) -> Vec<u64> {
     pin_to_core(thread_id);
 
@@ -676,23 +685,7 @@ fn sweep(shared: &Shared, workload: Workload, thread_id: usize) -> Vec<u64> {
         let start = Instant::now();
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `block_sz` bytes.
-        let ret = unsafe {
-            if workload.is_write() {
-                page_interface::ffi_flash_write(
-                    shared.flash,
-                    buffer.as_mut_ptr().cast(),
-                    shared.block_sz,
-                    offset,
-                )
-            } else {
-                page_interface::ffi_flash_read(
-                    shared.flash,
-                    buffer.as_mut_ptr().cast(),
-                    shared.block_sz,
-                    offset,
-                )
-            }
-        };
+        let ret = flash_io(shared.flash, &mut buffer, offset, workload.is_write());
         let interval = start.elapsed().as_nanos() as u64;
         check(
             ret == shared.block_sz as ssize_t,

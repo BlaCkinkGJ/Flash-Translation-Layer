@@ -22,11 +22,12 @@ commands, the permissions and the writing rules. Build and test details live in
 - Every exported symbol carries the `ffi_` prefix. `crc32` (`src/crc32.rs`,
   `include/crc32.h`) predates the migration and keeps its plain name.
 - A struct both sides see stays `#[repr(C)]` with its offsets asserted on both
-  sides: `include/device.h`, `include/flash.h`, `include/list.h` and
-  `include/lru.h` against `src/device/mod.rs`, `src/flash.rs`, `src/list.rs` and
-  `src/lru.rs`. Drift breaks a build, not memory at runtime.
+  sides: `include/flash.h`, `include/list.h` and `include/lru.h` against
+  `src/flash.rs`, `src/list.rs` and `src/lru.rs`. Drift breaks a build, not
+  memory at runtime. Internal FTL and device types stay plain Rust.
 - Logging: one JSON object per line from the Rust side (`src/log.rs`), silenced
   by `USE_LOG_SILENT=1`. `include/log.h` is what a C consumer uses.
-- Concurrency and warnings: `struct device` and `struct device_request` embed
-  `pthread_mutex_t` / `pthread_cond_t` that Rust locks behind, and a header
-  line has to keep `make consumer-check`'s `-Wall -Wextra -Werror` clean.
+- Warnings: every header line has to keep `make consumer-check`'s
+  `-Wall -Wextra -Werror` clean. The C boundary is only the module and flash
+  entry points plus the utility headers. Device backends and the page FTL have
+  no C declarations.

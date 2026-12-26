@@ -1,44 +1,122 @@
-//! Shared ramdisk fixture for the page FTL test modules (test builds only).
+//! Shared ramdisk fixture for the page FTL test modules.
 //!
-//! The write and GC paths share one setup: a real ramdisk narrowed to a
-//! geometry small enough that a handful of writes fills a segment. The FTL
-//! state those paths read and write (L2P table, segment array, `use_bits`
-//! bitmaps, `gc_seg_bits` / `gc_list`) is the FTL's own, built the way
-//! `page_ftl_open` builds it.
-//!
-//! The ramdisk sizes its store from the 1GiB geometry `open` installs, and the
-//! fixture narrows `dev.info` so a test can fill a segment in a few writes.
-//! Every narrowed address still lands inside the store: the packed address
-//! keeps the segment in the high bits and the store is sized by the *default*
-//! page count.
+//! [`TestBackend`] wraps a real [`Ramdisk`] and exposes injected failures
+//! through [`TestFaults`]. The fixture narrows the board geometry so a handful
+//! of writes fills a segment while the allocated backing store stays large
+//! enough for every narrowed address.
 
-use core::ffi::{c_char, c_int};
+use core::ffi::c_int;
 use core::ptr;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::CStr;
 use std::io;
+use std::sync::Arc;
 
 use crate::bits;
+use crate::device::ramdisk::Ramdisk;
 use crate::device::{
-    device, device_address, device_operations, device_request, DeviceDirection, DeviceHandle,
-    DeviceModule, DEVICE_PAGE_SIZE, PADDR_EMPTY,
+    device_address, Board, Device, DeviceBackend, DeviceDirection, Geometry, DEVICE_PAGE_SIZE,
+    PADDR_EMPTY,
 };
 use crate::ftl::page_read;
 use crate::ftl::page_write;
 use crate::ftl::{PageFtl, PageFtlSegment, PageRequest};
 
-/// `u64` words reserved for one segment's `use_bits` bitmap. C sizes it with
-/// `BITS_TO_UINT64_ALIGN(pages_per_segment)`, and this is comfortably past it
-/// for every geometry a test uses, so a test can narrow the geometry after the
-/// fixture is built.
+/// `u64` words reserved for one segment's `use_bits` bitmap. Large enough for
+/// any geometry a test uses.
 const WORDS_PER_SEGMENT: usize = 64;
 
-/// A real ramdisk device plus the page FTL state the page paths need.
+/// Failure switches read by [`TestBackend`].
+#[derive(Debug, Default)]
+pub struct TestFaults {
+    /// Fail every read with `EIO`.
+    pub fail_read: AtomicBool,
+    /// Fail every erase with `EIO`.
+    pub fail_erase: AtomicBool,
+    /// Fail every open with `EIO`.
+    pub fail_open: AtomicBool,
+    /// Report a short write.
+    pub short_write: AtomicBool,
+    /// Keep the board geometry installed before open.
+    pub keep_geometry: AtomicBool,
+}
+
+impl TestFaults {
+    fn enabled(flag: &AtomicBool) -> bool {
+        flag.load(Ordering::SeqCst)
+    }
+}
+
+/// Test backend wrapping the ramdisk with configurable failures.
+pub struct TestBackend {
+    inner: Ramdisk,
+    faults: Arc<TestFaults>,
+}
+
+impl TestBackend {
+    /// Wrap a fresh ramdisk.
+    pub fn new(faults: Arc<TestFaults>) -> Self {
+        Self {
+            inner: Ramdisk::new(),
+            faults,
+        }
+    }
+}
+
+impl DeviceBackend for TestBackend {
+    fn open(&mut self, board: &mut Board, name: Option<&CStr>, flags: c_int) -> c_int {
+        if TestFaults::enabled(&self.faults.fail_open) {
+            return -libc::EIO;
+        }
+        if TestFaults::enabled(&self.faults.keep_geometry) {
+            return 0;
+        }
+        self.inner.open(board, name, flags)
+    }
+
+    fn write(&mut self, board: &Board, paddr: device_address, data: &[u8]) -> isize {
+        if TestFaults::enabled(&self.faults.short_write) {
+            return board.page_size() as isize - 1;
+        }
+        self.inner.write(board, paddr, data)
+    }
+
+    fn read(&mut self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+        if TestFaults::enabled(&self.faults.fail_read) {
+            return -(libc::EIO as isize);
+        }
+        self.inner.read(board, paddr, data)
+    }
+
+    fn erase(&mut self, board: &mut Board, paddr: device_address) -> c_int {
+        if TestFaults::enabled(&self.faults.fail_erase) {
+            return -libc::EIO;
+        }
+        self.inner.erase(board, paddr)
+    }
+
+    fn close(&mut self, board: &mut Board) -> c_int {
+        self.inner.close(board)
+    }
+}
+
+/// Narrowed geometry used by both fixtures.
+fn narrow_geometry(nr_segments: usize, pages_per_segment: usize) -> Geometry {
+    Geometry {
+        nr_bus: 1,
+        nr_chips: 1,
+        nr_blocks: nr_segments,
+        pages_per_block: pages_per_segment,
+        page_size: DEVICE_PAGE_SIZE,
+    }
+}
+
+/// A ramdisk device plus the page FTL state the page paths need.
 pub struct Fixture {
-    pub dev: *mut device,
-    /// The FTL's L2P table, segment array, `use_bits` bitmaps and the
-    /// `gc_seg_bits` / `gc_list` bookkeeping are the FTL's own, so the tests
-    /// read them through [`Fixture::pgftl`].
-    pub pgftl: Box<PageFtl>,
+    /// The FTL's L2P table, segment array, bitmaps and GC bookkeeping.
+    pub pgftl: Box<PageFtl<TestBackend>>,
+    /// Failure switches for the test backend.
+    pub faults: Arc<TestFaults>,
 }
 
 impl Fixture {
@@ -46,21 +124,12 @@ impl Fixture {
     /// each.
     pub fn new(nr_segments: usize, pages_per_segment: usize) -> Self {
         assert!(nr_segments > 0 && pages_per_segment > 0);
-
-        let mut dev =
-            DeviceHandle::init_module(DeviceModule::Ramdisk as u64, 0).expect("module init");
-        assert_eq!(
-            dev.open(None, libc::O_CREAT | libc::O_RDWR),
-            Ok(()),
-            "ramdisk open"
-        );
-        let dev_ptr = dev.raw_ptr();
-        unsafe {
-            (*dev_ptr).info.nr_bus = 1;
-            (*dev_ptr).info.nr_chips = 1;
-            (*dev_ptr).info.package.nr_blocks = nr_segments;
-            (*dev_ptr).info.package.block.nr_pages = pages_per_segment;
-        }
+        let faults = Arc::new(TestFaults::default());
+        let mut dev = Device::new(TestBackend::new(Arc::clone(&faults)));
+        dev.open(None, libc::O_CREAT | libc::O_RDWR)
+            .expect("ramdisk open");
+        dev.board_mut()
+            .set_geometry(narrow_geometry(nr_segments, pages_per_segment));
 
         let mut pgftl = Box::new(PageFtl::new());
         pgftl.install_device(dev);
@@ -70,20 +139,15 @@ impl Fixture {
             .collect();
         pgftl.gc_seg_bits = vec![0u64; nr_segments.div_ceil(64)];
 
-        Fixture {
-            dev: dev_ptr,
-            pgftl,
-        }
+        Fixture { pgftl, faults }
     }
 
-    /// The raw pointer to segment `segnum`, for identity assertions against
-    /// the segment the GC queue names.
+    /// The pointer to segment `segnum`.
     pub fn segment_ptr(&self, segnum: usize) -> *const PageFtlSegment {
         &self.pgftl.segments[segnum] as *const PageFtlSegment
     }
 
-    /// The pointer to the segment at the head of the GC queue, which is the
-    /// segment C's list node would hold.
+    /// The pointer to the segment at the head of the GC queue.
     pub fn gc_list_head(&self) -> *const PageFtlSegment {
         self.segment_ptr(self.pgftl.gc_list[0])
     }
@@ -115,220 +179,83 @@ impl Fixture {
         self.pgftl.segments[segnum].use_bits[0]
     }
 
-    /// Run `body` with the device's read operation failing, then restore the
-    /// real backend.
-    ///
-    /// # Safety
-    /// The body must not leave a request in flight.
-    pub unsafe fn with_failing_read<T>(&mut self, body: impl FnOnce(&mut Fixture) -> T) -> T {
-        self.with_op(
-            device_operations {
-                open: None,
-                write: None,
-                read: Some(failing_read),
-                erase: None,
-                close: None,
-            },
-            body,
-        )
-    }
-
-    /// Run `body` with the device's erase operation failing, then restore the
-    /// real backend.
-    ///
-    /// # Safety
-    /// The body must not leave a request in flight.
-    pub unsafe fn with_failing_erase<T>(&mut self, body: impl FnOnce(&mut Fixture) -> T) -> T {
-        self.with_op(
-            device_operations {
-                open: None,
-                write: None,
-                read: None,
-                erase: Some(failing_erase),
-                close: None,
-            },
-            body,
-        )
-    }
-
-    /// Swap the operations `ops` names for the ramdisk's, run `body`, then
-    /// restore the real backend. Every `None` field keeps the ramdisk's
-    /// operation, so a caller names only the one it wants to break.
-    unsafe fn with_op<T>(
-        &mut self,
-        ops: device_operations,
-        body: impl FnOnce(&mut Fixture) -> T,
-    ) -> T {
-        let saved = (*self.dev).d_op;
-        let real = &*saved;
-        let broken = device_operations {
-            open: real.open,
-            write: ops.write.or(real.write),
-            read: ops.read.or(real.read),
-            erase: ops.erase.or(real.erase),
-            close: real.close,
-        };
-        (*self.dev).d_op = &broken;
+    /// Run `body` with the device's read operation failing, then restore it.
+    pub fn with_failing_read<T>(&mut self, body: impl FnOnce(&mut Fixture) -> T) -> T {
+        self.faults.fail_read.store(true, Ordering::SeqCst);
         let ret = body(self);
-        (*self.dev).d_op = saved;
+        self.faults.fail_read.store(false, Ordering::SeqCst);
+        ret
+    }
+
+    /// Run `body` with the device's erase operation failing, then restore it.
+    pub fn with_failing_erase<T>(&mut self, body: impl FnOnce(&mut Fixture) -> T) -> T {
+        self.faults.fail_erase.store(true, Ordering::SeqCst);
+        let ret = body(self);
+        self.faults.fail_erase.store(false, Ordering::SeqCst);
+        ret
+    }
+
+    /// Run `body` with short device writes, then restore it.
+    pub fn with_short_write<T>(&mut self, body: impl FnOnce(&mut Fixture) -> T) -> T {
+        self.faults.short_write.store(true, Ordering::SeqCst);
+        let ret = body(self);
+        self.faults.short_write.store(false, Ordering::SeqCst);
         ret
     }
 }
 
-/// Fails every device read with `EIO`.
-unsafe extern "C" fn failing_read(_dev: *mut device, _request: *mut device_request) -> isize {
-    -(libc::EIO as isize)
-}
-
-/// Fails every device erase with `EIO`. It deliberately skips the completion
-/// callback, as a failing backend does, which keeps the request owned by the
-/// caller.
-unsafe extern "C" fn failing_erase(_dev: *mut device, _request: *mut device_request) -> i32 {
-    -libc::EIO
-}
-
-/// Leaves the ramdisk's installed geometry alone, so [`CoreFixture`] keeps the
-/// narrowed geometry and the store the ramdisk already allocated while
-/// `page_ftl_open` runs.
-unsafe extern "C" fn keep_geometry_open(
-    _dev: *mut device,
-    _name: *const c_char,
-    _flags: c_int,
-) -> c_int {
-    0
-}
-
-/// Fails every device open with `EIO`, so a test can drive the FTL's open error
-/// path. The ramdisk has no failing case of its own.
-pub unsafe extern "C" fn failing_open(
-    _dev: *mut device,
-    _name: *const c_char,
-    _flags: c_int,
-) -> c_int {
-    -libc::EIO
-}
-
-/// A ramdisk device plus an unopened [`PageFtl`], for the `page_core`
-/// lifecycle tests.
-///
-/// [`Fixture`] builds the FTL's state by hand because the read, write and GC
-/// paths take it as input. `page_ftl_open` builds that state itself, so this
-/// fixture owns only the device and zeroed structure. The FTL's allocations
-/// belong to the lifecycle the test drives.
+/// A ramdisk device plus an unopened [`PageFtl`] for lifecycle tests.
 pub struct CoreFixture {
-    pub dev: *mut device,
-    pub pgftl: Box<PageFtl>,
-    /// The operations installed for the fixture's life: the ramdisk's, with
-    /// [`keep_geometry_open`] in place of its `open`. Held as a raw pointer
-    /// because the device keeps a pointer to it, and moving a `Box` retags what
-    /// it points at, which Miri rejects once the device reads it.
-    ops: *mut device_operations,
-    /// The operations to restore on drop.
-    saved_ops: *const device_operations,
+    pub pgftl: Box<PageFtl<TestBackend>>,
+    pub faults: Arc<TestFaults>,
 }
 
 impl CoreFixture {
     /// A ramdisk of `nr_segments` segments with `pages_per_segment` pages each,
-    /// and a zeroed page FTL pointing at it.
-    ///
-    /// The ramdisk's `open` installs the module's default geometry and
-    /// `page_ftl_open` calls it again, which would undo the narrowing below.
-    /// The fixture therefore installs [`keep_geometry_open`] before the FTL is
-    /// opened, so the narrowed geometry and the store the ramdisk already
-    /// allocated survive.
+    /// and an unopened page FTL pointing at it.
     pub fn new(nr_segments: usize, pages_per_segment: usize) -> Self {
         assert!(nr_segments > 0 && pages_per_segment > 0);
-
-        let mut dev =
-            DeviceHandle::init_module(DeviceModule::Ramdisk as u64, 0).expect("module init");
-        assert_eq!(
-            dev.open(None, libc::O_CREAT | libc::O_RDWR),
-            Ok(()),
-            "ramdisk open"
-        );
-        let dev_ptr = dev.raw_ptr();
-        unsafe {
-            (*dev_ptr).info.nr_bus = 1;
-            (*dev_ptr).info.nr_chips = 1;
-            (*dev_ptr).info.package.nr_blocks = nr_segments;
-            (*dev_ptr).info.package.block.nr_pages = pages_per_segment;
-        }
+        let faults = Arc::new(TestFaults::default());
+        let mut dev = Device::new(TestBackend::new(Arc::clone(&faults)));
+        dev.open(None, libc::O_CREAT | libc::O_RDWR)
+            .expect("ramdisk open");
+        dev.board_mut()
+            .set_geometry(narrow_geometry(nr_segments, pages_per_segment));
+        faults.keep_geometry.store(true, Ordering::SeqCst);
 
         let mut pgftl = Box::new(PageFtl::new());
         pgftl.install_device(dev);
-
-        let saved_ops = unsafe { (*dev_ptr).d_op };
-        let real = unsafe { &*saved_ops };
-        let ops = Box::into_raw(Box::new(device_operations {
-            open: Some(keep_geometry_open),
-            write: real.write,
-            read: real.read,
-            erase: real.erase,
-            close: real.close,
-        }));
-        unsafe { (*dev_ptr).d_op = ops };
-
-        CoreFixture {
-            dev: dev_ptr,
-            pgftl,
-            ops,
-            saved_ops,
-        }
+        Self { pgftl, faults }
     }
 
-    /// Install `ops` as the device's operations, run `body`, then restore the
-    /// fixture's own. `ops` must outlive the call.
-    ///
-    /// # Safety
-    /// The body must not leave a request in flight, and it must leave the
-    /// device in a state the fixture's teardown can release.
-    pub unsafe fn with_ops<T>(
-        &mut self,
-        ops: &device_operations,
-        body: impl FnOnce(&mut CoreFixture) -> T,
-    ) -> T {
-        let saved = (*self.dev).d_op;
-        (*self.dev).d_op = ops;
+    /// Run `body` with the device's read operation failing.
+    pub fn with_failing_read<T>(&mut self, body: impl FnOnce(&mut CoreFixture) -> T) -> T {
+        self.faults.fail_read.store(true, Ordering::SeqCst);
         let ret = body(self);
-        (*self.dev).d_op = saved;
+        self.faults.fail_read.store(false, Ordering::SeqCst);
         ret
     }
 
-    /// Run `body` with the device's read operation failing, then restore.
-    ///
-    /// # Safety
-    /// The body must not leave a request in flight.
-    pub unsafe fn with_failing_read<T>(&mut self, body: impl FnOnce(&mut CoreFixture) -> T) -> T {
-        let real = &*self.ops;
-        let broken = device_operations {
-            open: real.open,
-            write: real.write,
-            read: Some(failing_read),
-            erase: real.erase,
-            close: real.close,
-        };
-        self.with_ops(&broken, body)
+    /// Run `body` with the device's open operation failing.
+    pub fn with_failing_open<T>(&mut self, body: impl FnOnce(&mut CoreFixture) -> T) -> T {
+        self.faults.fail_open.store(true, Ordering::SeqCst);
+        let ret = body(self);
+        self.faults.fail_open.store(false, Ordering::SeqCst);
+        ret
     }
 }
 
 impl Drop for CoreFixture {
     fn drop(&mut self) {
-        unsafe {
-            // A test that opened and did not close leaves the FTL's state to
-            // this teardown, which is also what releases the thread.
-            if !self.pgftl.trans_map.is_empty() || !self.pgftl.segments.is_empty() {
-                let _ = crate::ftl::page_core::close(ptr::addr_of_mut!(*self.pgftl));
-            }
-            (*self.dev).d_op = self.saved_ops;
-            drop(Box::from_raw(self.ops));
+        if !self.pgftl.trans_map.is_empty() || !self.pgftl.segments.is_empty() {
+            // SAFETY: the fixture owns the live FTL and no other caller is
+            // using it while the fixture drops.
+            let _ = unsafe { crate::ftl::page_core::close(ptr::addr_of_mut!(*self.pgftl)) };
         }
-        // Dropping `pgftl` drops its owned `DeviceHandle`, which runs the
-        // ramdisk exit and releases the device allocation.
     }
 }
 
-/// Write `data.len()` bytes at absolute byte `sector` through
-/// [`page_write::write_page`].
+/// Write `data.len()` bytes at absolute byte `sector` through [`page_write::write_page`].
 pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<usize> {
     let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
     page_write::write_page(&mut f.pgftl, &mut request)
@@ -344,18 +271,16 @@ pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usi
 pub fn read_physical_page(f: &mut Fixture, ppn: u32, buf: &mut [u8]) {
     assert_eq!(buf.len(), DEVICE_PAGE_SIZE);
     f.pgftl
-        .dev()
+        .dev_mut()
         .read_page(device_address::from(ppn), buf)
         .expect("physical page read");
 }
 
 /// Program physical page `ppn` straight on the device, behind the FTL's back.
-/// The ramdisk refuses to write a page twice, so this is how a test makes a
-/// later FTL write to that page fail.
 pub fn write_physical_page(f: &mut Fixture, ppn: u32, buf: &mut [u8]) {
     assert_eq!(buf.len(), DEVICE_PAGE_SIZE);
     f.pgftl
-        .dev()
+        .dev_mut()
         .write_page(device_address::from(ppn), buf)
         .expect("physical page write");
 }

@@ -28,7 +28,7 @@ flowchart TB
 
         module --> flash
         module --> ftl
-        ftl -->|"installs PAGE_FOPS"| flash
+        ftl -->|"implements Ftl"| flash
         ftl --> device
         ftl --> shared
         ftl --> crc

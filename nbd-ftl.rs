@@ -25,8 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ftl_rust::device::DeviceModule;
-use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::{page_interface, PageFtl, PageFtlLock};
+use ftl_rust::flash::{self, flash_device};
 use ftl_rust::module::{self, PAGE_FTL_MODULE};
 use libc::{c_ulong, off_t, ssize_t};
 
@@ -143,15 +142,8 @@ impl Ftl {
     /// # Safety
     /// `flash` is an initialized flash handle whose page FTL open succeeded.
     unsafe fn size(flash: *mut flash_device) -> Result<u64, i32> {
-        let pgftl = (*flash).f_private as *mut PageFtl;
-        if pgftl.is_null() {
-            return Err(libc::EIO);
-        }
-        // SAFETY: `pgftl` is the live FTL the handle owns and this thread holds
-        // no lock yet.
-        let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-        let pgftl = lock.get();
-        let size = pgftl.device_total_size().ok_or(libc::EIO)?;
+        // SAFETY: `flash` is the live handle module init returned.
+        let size = unsafe { flash::flash_total_size(flash) }.ok_or(libc::EIO)?;
         let total = u64::try_from(size).map_err(|_| libc::EFBIG)?;
         usable_capacity(total).ok_or(libc::EIO)
     }
@@ -174,7 +166,8 @@ impl Ftl {
         // SAFETY: `buffer` holds `len` writable bytes and the FTL handle is
         // live for the duration of the call.
         let ret = unsafe {
-            page_interface::ffi_flash_read(
+            let read = (*(*self.flash).f_op).read.expect("page FTL installs read");
+            read(
                 self.flash,
                 buffer.as_mut_ptr().cast::<c_void>(),
                 len,
@@ -203,7 +196,10 @@ impl Ftl {
         // SAFETY: `buffer` holds `len` bytes and the FTL handle is live for the
         // call. The write path only reads the buffer.
         let ret = unsafe {
-            page_interface::ffi_flash_write(
+            let write = (*(*self.flash).f_op)
+                .write
+                .expect("page FTL installs write");
+            write(
                 self.flash,
                 buffer.as_mut_ptr().cast::<c_void>(),
                 len,

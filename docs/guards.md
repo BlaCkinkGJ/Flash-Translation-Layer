@@ -7,50 +7,41 @@ re-run it.
 
 ## Header guards
 
-Each of the thirteen headers wraps its declarations in `#ifndef FOO_H`. The
-guard keeps a second include in the same translation unit from redefining a
-struct or a prototype.
+Each of the nine headers wraps its declarations in `#ifndef FOO_H`. The guard
+keeps a second include in the same translation unit from redefining a struct,
+prototype or macro.
 
 | Guard | Header | Compiled by |
 | --- | --- | --- |
-| `DEVICE_H` | `include/device.h:8` | `make consumer-check` |
-| `FLASH_H` | `include/flash.h:8` | `make consumer-check` |
-| `LOG_H` | `include/log.h:8` | `make consumer-check` |
-| `MODULE_H` | `include/module.h:8` | `make consumer-check` |
-| `PAGE_H` | `include/page.h:8` | `make consumer-check` |
-| `BITS_H` | `include/bits.h:8` | `make check` |
-| `BLUEDBM_H` | `include/bluedbm.h:8` | `make check` |
-| `CRC32_H` | `include/crc32.h:8` | `make check` |
-| `LIST_H` | `include/list.h:8` | `make check` |
-| `LRU_H` | `include/lru.h:10` | `make check` |
-| `RAMDISK_H` | `include/ramdisk.h:8` | `make check` |
-| `RASPBERRY_H` | `include/raspberry.h:7` | `make check` |
-| `ZONE_H` | `include/zone.h:8` | `make check` |
+| `FLASH_H` | `include/flash.h` | `make consumer-check` |
+| `LOG_H` | `include/log.h` | `make consumer-check` |
+| `MODULE_H` | `include/module.h` | `make consumer-check` |
+| `PAGE_H` | `include/page.h` | `make consumer-check` |
+| `BITS_H` | `include/bits.h` | `make check` |
+| `CRC32_H` | `include/crc32.h` | `make check` |
+| `FTL_CONFIG_H` | `include/ftl-config.h` | `make check` |
+| `LIST_H` | `include/list.h` | `make check` |
+| `LRU_H` | `include/lru.h` | `make check` |
 
-`make consumer-check` compiles the five headers the consumer includes
-(`Makefile:253-257`), which is a real include with gcc at `-Werror`. The other
-eight are read by cppcheck, flawfinder and lizard through `make check`
-(`Makefile:222-228`) but no compilation includes them, so a guard there is
-currently checked by parsing only.
+`make consumer-check` compiles the four headers the consumer includes with gcc
+at `-Werror`. The other five are read by cppcheck, flawfinder and lizard
+through `make check` but no compilation includes them, so a guard there is
+checked by parsing only.
 
-`include/device.h` also guards the geometry overridable at compile time:
-`DEVICE_PAGE_SIZE` (`:25`), `DEVICE_NR_BUS_BITS` (`:63`),
-`DEVICE_NR_CHIPS_BITS` (`:67`), `DEVICE_NR_PAGES_BITS` (`:71`) and
-`DEVICE_NR_BLOCKS_BITS` (`:75`). Each `#ifndef` supplies the default, so a
-consumer that passes `-DDEVICE_NR_*_BITS` on the command line gets its own
-value. `make consumer-check` is what passes those flags
-(`Makefile:283`), and without the guards the compiler would warn about the
-redefinition under `-Werror`.
+`include/ftl-config.h` is generated from `ftl.yaml` and guards the geometry
+overridable at compile time: `DEVICE_PAGE_SIZE` and the four
+`DEVICE_NR_*_BITS` macros. Each `#ifndef` supplies a default, so an explicit
+`-DDEVICE_NR_*_BITS` still wins. The Rust build reads the same sections
+through `src/ftl_config.rs`.
 
 ## C++ wrappers
 
 `extern "C"` around the public declarations, guarded by `#ifdef __cplusplus`,
 is what lets a C++ consumer link the archive. Without it the C++ compiler
-mangles the declarations and the link fails. The wrappers are in all thirteen
-headers, for example `include/module.h:11-13`. The `static_assert` macros
-choose the C++ or the C spelling behind the same guard
-(`include/flash.h:71-76`, `include/device.h:215-222`, `include/list.h:34-38`,
-`include/lru.h:61-65`).
+mangles the declarations and the link fails. The wrappers are in the headers
+that declare functions, for example `include/module.h`. The `static_assert`
+macros choose the C++ or the C spelling behind the same guard in
+`include/flash.h`, `include/list.h` and `include/lru.h`.
 
 No target in the tree compiles C++, so this guard has no automated check.
 Checked by hand on this tree:
@@ -61,7 +52,7 @@ $ echo $?
 0
 ```
 
-with `all.cpp` including all thirteen headers. It compiles, which exercises
+with `all.cpp` including all nine headers. It compiles, which exercises
 the C++ half of every wrapper and every `static_assert` macro, and a probe
 that calls `ffi_module_init` leaves `U _ffi_module_init` in the object file,
 the unmangled name the archive exports.
@@ -74,11 +65,10 @@ corrupting memory. The list file names its test `node_layout_matches_c`.
 
 | Assertions | Header | Rust test |
 | --- | --- | --- |
-| `DEVICE_STATIC_ASSERT` | `include/device.h:224` | `src/device/mod.rs:953` |
-| `FLASH_STATIC_ASSERT` | `include/flash.h:78` | `src/flash.rs:173` |
-| `LIST_STATIC_ASSERT` | `include/list.h:40` | `src/list.rs:208` |
-| `LRU_STATIC_ASSERT` | `include/lru.h:67` | `src/lru.rs:348` |
-| zbd sizes | `src/device/zone.rs:185` | `cargo test --features zone` |
+| `FLASH_STATIC_ASSERT` | `include/flash.h` | `src/flash.rs` |
+| `LIST_STATIC_ASSERT` | `include/list.h` | `src/list.rs` |
+| `LRU_STATIC_ASSERT` | `include/lru.h` | `src/lru.rs` |
+| zbd sizes | `src/device/zone.rs` | `cargo build --features zone` |
 
 The zbd sizes are pinned by `const _: () = assert!(...)` rather than by a
 named test, which is why that row names the build instead.
@@ -155,18 +145,11 @@ with.
 | `USE_LEGACY_RANDOM=1` | `legacy-random` | legacy benchmark seed |
 | `USE_DEBUG=1` | none | debug cargo profile |
 
-The switch table is `Makefile:12-19`, the geometry and library each one sets
-is `Makefile:37-79`, and the feature mapping is `Makefile:97-115`. The
-raspberry switch also sets the `1/1/4/24` bit counts and a 2048 byte page
-(`Makefile:67-71`). The geometry macros matter beyond the Rust build:
-`make consumer-check` passes the same `DEVICE_INFO` to the C consumer
-(`Makefile:283`), so a consumer of a zoned archive decodes
-`struct device_address` the way the archive does.
-Without that, the two sides would disagree about where the block field starts.
-The Rust constants behind the same geometry are `#[cfg]`-selected in
-`src/device/mod.rs:96-117` for `zone`, while bluedbm and raspberry keep their
-own counts beside their backends (`src/device/bluedbm.rs:123,127`,
-`src/device/raspberry.rs:104-116`).
+The switch table lives in the `Makefile`, the geometry and libraries come from
+`ftl.yaml`, and the feature mapping drives `RUST_FEATURES`. The raspberry
+section sets the `1/1/4/24` bit counts and a 2048 byte page. The generated
+`src/ftl_config.rs` and `include/ftl-config.h` come from the same source, so
+the Rust crate and any C consumer using the config header agree on geometry.
 
 ## CI jobs
 
@@ -239,29 +222,22 @@ real dependency cannot run on every machine.
 
 | Seam | Where | Stands in for |
 | --- | --- | --- |
-| `module_init_with(table, ...)` | `src/module.rs:61` | the submodule table |
-| `module_init_with(table, ...)` | `src/device/mod.rs:781` | the backend table |
-| `NandApi` | `src/device/raspberry.rs:181` | the libnand entry points |
-| `MemioApi` | `src/device/bluedbm.rs:242` | the libmemio entry points |
-| libmemio symbols | `src/device/bluedbm.rs:962` | the library in a test build |
-| `Fixture` | `src/ftl/test_support.rs:39` | a small ramdisk geometry |
+| `module_init_with(table, ...)` | `src/module.rs` | the submodule factory table |
+| `NandApi` | `src/device/raspberry.rs` | the libnand entry points |
+| `MemioApi` | `src/device/bluedbm.rs` | the libmemio entry points |
+| libmemio symbols | `src/device/bluedbm.rs` | the library in a test build |
+| `TestBackend` and `TestFaults` | `src/ftl/test_support.rs` | a failing device backend |
 
-The dispatch functions take their table as a parameter, so the shipped table
-and a mock table run the same code. That is how
-`init_rejects_an_out_of_range_module_number` (`src/module.rs:246`) and
-`module_init_error_paths` (`src/device/mod.rs:1219`) drive the error paths,
-an out-of-range `modnum` and a failing submodule init, without a device.
-`NandApi` and `MemioApi` are structs of function pointers filled from the real
-symbols in their `system` constructor and from fakes in `fake_api`
-(`src/device/raspberry.rs:192,660`, `src/device/bluedbm.rs:255,1061`), which is
-what lets the raspberry and BlueDBM backends have tests at all on a machine
-without those libraries.
-`Fixture` wraps a real ramdisk backend narrowed to a four-segment geometry.
+`module_init_with` takes its table as a parameter, so the shipped table and a
+mock table run the same code. `NandApi` and `MemioApi` are structs of function
+pointers filled from the real symbols in `system` and from fakes in
+`fake_api`. `TestBackend` wraps a real ramdisk and injects read, erase, open
+and short-write failures for the page FTL tests.
 
 `page_core::open_without_collector` is the one test-only variant of a
 production entry point. It runs the same setup as `open` and leaves the
 collector unspawned, for the tests that call the internals directly and so
-could not share the FTL with a live thread (`src/ftl/page_core.rs:679`).
+could not share the FTL with a live thread (`src/ftl/page_core.rs`).
 
 These compile only with `cargo test`, and the `#[cfg(test)]` attribute is what
 keeps a fake out of the release archive. Verified by `make test` and, for the
@@ -288,17 +264,12 @@ switch and lands in the device table.
 ```mermaid
 flowchart TD
     A["make USE_ZONE_DEVICE=1"] --> B["Makefile: RUST_FEATURES += zone"]
-    A --> C["Makefile: DEVICE_INFO 3/3/5/21, -lzbd"]
-    B --> D["cargo feature zone"]
-    D --> E["src/device/mod.rs:<br/>ZONE_INIT = Some(ffi_zone_device_init)"]
-    E --> F["SUBMODULE_INIT[2]"]
-    F --> G["ffi_device_module_init(ZONE_MODULE)"]
-    G --> H["src/device/zone.rs: ffi_zone_device_init"]
-    C --> I["make consumer-check: same -D to gcc"]
+    B --> C["cargo feature zone"]
+    C --> D["src/ftl/page_interface.rs<br/>init_module matches DeviceModule::Zone"]
+    D --> E["PageFtl over Device with ZoneBackend"]
+    E --> F["Boxed as dyn Ftl in FlashHandle"]
 ```
 
-The ramdisk entry is always wired (`src/device/mod.rs:626`). Each other slot
-is `None` until its feature turns it `Some` (`src/device/mod.rs:604-617`), so
-a build without the feature reports `-ENODEV` from the dispatch instead of
-calling a backend that is not there. `src/device/mod.rs:96-117` selects the
-same `zone` geometry in Rust that `Makefile:39-42` passes to the C consumer.
+The ramdisk arm is always compiled. Each other arm is gated by its cargo
+feature, and a build without the feature returns `-ENODEV`. There is no C
+symbol per backend.

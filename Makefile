@@ -255,7 +255,6 @@ consumer-check: $(RUST_LIB)
 		'#include <string.h>' \
 		'#include "module.h"' \
 		'#include "flash.h"' \
-		'#include "device.h"' \
 		'#include "page.h"' \
 		'#include "log.h"' \
 		'' \

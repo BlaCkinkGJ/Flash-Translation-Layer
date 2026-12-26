@@ -1,92 +1,53 @@
-//! Module dispatch ported from `interface/module.c` (deleted in Task 16), plus
-//! the `include/module.h` that still declares the C surface.
+//! Module dispatch and the two public module entry points.
 //!
-//! [`ffi_module_init`] builds a `FlashHandle` and hands it to the native
-//! submodule `modnum` selects. The flag word doubles as the device module
-//! number, because the page FTL module reads the backend out of `flags`
-//! (`RAMDISK_MODULE` in `integration-test.c`). The flash layer ignores it.
-//!
-//! The submodule table holds native init and exit functions. The page FTL
-//! module installs its operations table and state through `FlashHandle`
-//! methods, so module code passes no raw `flash_device` pointers and calls no
-//! `ffi_*` entry point internally. The `ffi_` prefix on the two public
-//! functions below marks the crate's C ABI surface.
-//!
-//! Deviations from C:
-//! - An out of range `modnum` returns `-EINVAL` (C indexes `submodule_init[]`
-//!   unchecked and reads off the table). A missing submodule returns `-ENODEV`
-//!   (C calls the `NULL` entry).
-//! - A `NULL` flash output returns `-EINVAL` (C dereferences it). A `NULL`
-//!   handle to [`ffi_module_exit`] is a logged no-op returning `0`. C's
-//!   `module_exit` dereferences it.
-//! - A failing submodule init releases the handle and clears the output (C
-//!   returns the error and leaks it).
-//! - The `modnum` range check runs before allocation, so a bad module number
-//!   costs nothing.
+//! [`ffi_module_init`] selects a submodule by number, asks its native factory
+//! for a boxed `Ftl`, and wraps that FTL in a `FlashHandle`. The returned
+//! `flash_device` pointer is the C consumer's only handle. [`ffi_module_exit`]
+//! tears the FTL down and releases the handle.
 
 use core::ffi::c_int;
 use core::ptr;
 
-use crate::flash::{flash_device, FlashHandle};
+use crate::flash::{flash_device, FlashHandle, Ftl};
 use crate::{pr_err, pr_info};
 
 /// C's `PAGE_FTL_MODULE`, the only module number the header defines.
 pub const PAGE_FTL_MODULE: c_int = 0;
 
-/// Number of entries in C's `submodule_init[]`.
+/// Number of entries in the module table.
 pub const MODULE_COUNT: usize = 1;
 
-/// Native init function of one submodule.
-pub(crate) type SubmoduleInitFn = fn(&mut FlashHandle, u64) -> c_int;
+/// Native factory for one submodule.
+pub(crate) type SubmoduleInitFn = fn(u64) -> Result<Box<dyn Ftl>, c_int>;
 
-/// Native exit function of one submodule.
-pub(crate) type SubmoduleExitFn = fn(&mut FlashHandle) -> c_int;
+/// Native module table, indexed by `modnum`.
+static SUBMODULE_INIT: [Option<SubmoduleInitFn>; MODULE_COUNT] =
+    [Some(crate::ftl::page_interface::init_module)];
 
-/// One native submodule table entry.
-pub(crate) struct SubmoduleEntry {
-    init: SubmoduleInitFn,
-    exit: SubmoduleExitFn,
-}
-
-/// C's `submodule_init[]`, indexed by the `modnum` argument of
-/// [`ffi_module_init`].
-static SUBMODULE_INIT: [Option<SubmoduleEntry>; MODULE_COUNT] = [Some(SubmoduleEntry {
-    init: crate::ftl::page_interface::init_module,
-    exit: crate::ftl::page_interface::exit_module,
-})];
-
-/// Dispatch through `table`, the native body of [`ffi_module_init`]. The table
-/// is a parameter so tests can inject a mock submodule.
+/// Build a flash handle for `modnum` through `table`.
 fn module_init_with(
-    table: &[Option<SubmoduleEntry>],
+    table: &[Option<SubmoduleInitFn>],
     modnum: c_int,
     flags: u64,
 ) -> Result<FlashHandle, c_int> {
     if modnum < 0 || modnum.unsigned_abs() as usize >= table.len() {
-        // C indexes submodule_init[modnum] unchecked.
         pr_err!("unknown module (modnum: {})", modnum);
         return Err(-libc::EINVAL);
     }
 
-    let Some(entry) = table[modnum as usize].as_ref() else {
+    let Some(init) = table[modnum as usize] else {
         pr_err!("no submodule for this module (modnum: {})", modnum);
         return Err(-libc::ENODEV);
     };
 
-    let mut flash = FlashHandle::new();
-    let ret = (entry.init)(&mut flash, flags);
-    if ret != 0 {
-        pr_err!("submodule initialize failed");
-        return Err(ret);
-    }
-    flash.set_native_exit(entry.exit);
-    Ok(flash)
+    let ftl = init(flags).inspect_err(|_| pr_err!("submodule initialize failed"))?;
+    Ok(FlashHandle::new(ftl))
 }
 
-/// Initialize a module, mirroring C's `module_init`.
+/// Initialize a module.
 ///
-/// Returns `0` on success and a negative value on failure, in which case the
-/// flash handle is released and `*flash` is `NULL`.
+/// Returns `0` on success and a negative value on failure. A failed init
+/// leaves `*flash` set to `NULL`.
 ///
 /// # Safety
 /// `flash` is `NULL` or points to a writable `*mut flash_device`.
@@ -115,11 +76,10 @@ pub unsafe extern "C" fn ffi_module_init(
     }
 }
 
-/// Free the module's resources, mirroring C's `module_exit`.
+/// Free the module's resources.
 ///
-/// Submodule teardown runs first and a failure stops there, keeping the handle
-/// usable for a retry, exactly as in C. A `NULL` handle is a logged no-op
-/// returning `0` (C dereferences it).
+/// Submodule teardown runs first. A teardown failure returns its status and
+/// keeps the handle alive for a retry. A `NULL` handle is a logged no-op.
 ///
 /// # Safety
 /// `flash` is `NULL` or came from [`ffi_module_init`].
@@ -130,16 +90,15 @@ pub unsafe extern "C" fn ffi_module_exit(flash: *mut flash_device) -> c_int {
         return 0;
     }
 
-    let mut handle = FlashHandle::from_raw(flash);
-    if let Some(exit) = handle.native_exit() {
-        let ret = exit(&mut handle);
-        if ret != 0 {
-            pr_err!("submodule resources free failed");
-            core::mem::forget(handle);
-            return ret;
-        }
-        pr_info!("submodule deallocates success");
+    // SAFETY: the caller passes a live handle from this module.
+    let mut handle = unsafe { FlashHandle::from_raw(flash) };
+    let ret = handle.teardown();
+    if ret != 0 {
+        pr_err!("submodule resources free failed");
+        core::mem::forget(handle);
+        return ret;
     }
+    pr_info!("submodule deallocates success");
     pr_info!("flash deallocates success");
     0
 }
@@ -147,28 +106,81 @@ pub unsafe extern "C" fn ffi_module_exit(flash: *mut flash_device) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::ffi::c_uint;
+    use std::ffi::CStr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const MARKER: usize = 0x5a5a;
+    struct MockFtl<const SLOT: usize>;
 
-    /// Per-test mock state, one slot each, so parallel tests cannot observe
-    /// each other.
-    struct Mock {
-        calls: AtomicUsize,
-        exits: AtomicUsize,
-        init_error: AtomicUsize,
-        exit_error: AtomicUsize,
-    }
+    static CALLS: [AtomicUsize; 4] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+    static TEARDOWNS: [AtomicUsize; 4] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+    static INIT_ERRORS: [AtomicUsize; 4] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+    static EXIT_ERRORS: [AtomicUsize; 4] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
 
-    impl Mock {
-        const fn new() -> Self {
-            Self {
-                calls: AtomicUsize::new(0),
-                exits: AtomicUsize::new(0),
-                init_error: AtomicUsize::new(0),
-                exit_error: AtomicUsize::new(0),
+    impl<const SLOT: usize> Ftl for MockFtl<SLOT> {
+        fn open(&mut self, _name: Option<&CStr>, _flags: c_int) -> c_int {
+            0
+        }
+
+        fn write(&mut self, buffer: &mut [u8], _offset: usize) -> isize {
+            buffer.len() as isize
+        }
+
+        fn read(&mut self, buffer: &mut [u8], _offset: usize) -> isize {
+            buffer.len() as isize
+        }
+
+        fn ioctl(&mut self, _request: c_uint) -> c_int {
+            0
+        }
+
+        fn close(&mut self) -> c_int {
+            0
+        }
+
+        fn teardown(&mut self) -> c_int {
+            TEARDOWNS[SLOT].fetch_add(1, Ordering::SeqCst);
+            let err = EXIT_ERRORS[SLOT].load(Ordering::SeqCst);
+            if err == 0 {
+                0
+            } else {
+                -(err as c_int)
             }
         }
+    }
+
+    fn mock_init<const SLOT: usize>(_flags: u64) -> Result<Box<dyn Ftl>, c_int> {
+        CALLS[SLOT].fetch_add(1, Ordering::SeqCst);
+        let err = INIT_ERRORS[SLOT].load(Ordering::SeqCst);
+        if err == 0 {
+            Ok(Box::new(MockFtl::<SLOT>))
+        } else {
+            Err(-(err as c_int))
+        }
+    }
+
+    fn entry<const SLOT: usize>() -> Option<SubmoduleInitFn> {
+        Some(mock_init::<SLOT>)
     }
 
     const DISPATCH: usize = 0;
@@ -176,139 +188,72 @@ mod tests {
     const INIT_FAILURE: usize = 2;
     const EXIT_FAILURE: usize = 3;
 
-    static MOCKS: [Mock; 4] = [Mock::new(), Mock::new(), Mock::new(), Mock::new()];
-
-    fn mock_init<const SLOT: usize>(flash: &mut FlashHandle, _flags: u64) -> c_int {
-        MOCKS[SLOT].calls.fetch_add(1, Ordering::SeqCst);
-
-        let error = MOCKS[SLOT].init_error.load(Ordering::SeqCst);
-        if error != 0 {
-            return -(error as c_int);
-        }
-
-        flash.install_state(Box::new(MARKER));
-        0
-    }
-
-    fn mock_exit<const SLOT: usize>(flash: &mut FlashHandle) -> c_int {
-        MOCKS[SLOT].exits.fetch_add(1, Ordering::SeqCst);
-
-        let error = MOCKS[SLOT].exit_error.load(Ordering::SeqCst);
-        if error != 0 {
-            return -(error as c_int);
-        }
-        // SAFETY: the matching init installed a `Box<usize>`.
-        let state = unsafe { flash.take_state::<usize>() };
-        assert_eq!(state.as_deref(), Some(&MARKER));
-        0
-    }
-
-    fn entry<const SLOT: usize>() -> Option<SubmoduleEntry> {
-        Some(SubmoduleEntry {
-            init: mock_init::<SLOT>,
-            exit: mock_exit::<SLOT>,
-        })
-    }
-
     #[test]
-    fn init_dispatches_the_submodule_and_exit_runs_its_teardown() {
-        let table: [Option<SubmoduleEntry>; MODULE_COUNT] = [entry::<DISPATCH>()];
+    fn init_dispatches_and_exit_runs_teardown_once() {
+        let table = [entry::<DISPATCH>()];
         let handle = module_init_with(&table, PAGE_FTL_MODULE, 0).expect("module init");
-        assert_eq!(MOCKS[DISPATCH].calls.load(Ordering::SeqCst), 1);
-        assert!(!handle.as_ptr().is_null());
-
+        assert_eq!(CALLS[DISPATCH].load(Ordering::SeqCst), 1);
         let flash = handle.into_raw();
+
+        // SAFETY: `flash` is the live handle created above.
         assert_eq!(unsafe { ffi_module_exit(flash) }, 0);
-        assert_eq!(MOCKS[DISPATCH].exits.load(Ordering::SeqCst), 1);
+        assert_eq!(TEARDOWNS[DISPATCH].load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn init_reports_a_missing_submodule_without_leaking_the_flash() {
-        let table = [None];
-        let ret = module_init_with(&table, PAGE_FTL_MODULE, 0);
-        assert_eq!(ret.err(), Some(-libc::ENODEV));
-    }
+    fn init_reports_missing_and_out_of_range_modules() {
+        let missing = [None];
+        assert_eq!(
+            module_init_with(&missing, PAGE_FTL_MODULE, 0).err(),
+            Some(-libc::ENODEV)
+        );
 
-    #[test]
-    fn init_rejects_an_out_of_range_module_number() {
-        let table: [Option<SubmoduleEntry>; MODULE_COUNT] = [entry::<RANGE>()];
+        let table = [entry::<RANGE>()];
         assert_eq!(
             module_init_with(&table, MODULE_COUNT as c_int, 0).err(),
             Some(-libc::EINVAL)
         );
         assert_eq!(module_init_with(&table, -1, 0).err(), Some(-libc::EINVAL));
-        assert_eq!(MOCKS[RANGE].calls.load(Ordering::SeqCst), 0);
+        assert_eq!(CALLS[RANGE].load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn init_rejects_a_null_output_pointer() {
-        assert_eq!(
-            unsafe { ffi_module_init(PAGE_FTL_MODULE, ptr::null_mut(), 0) },
-            -libc::EINVAL
-        );
-    }
-
-    #[test]
-    fn a_failing_submodule_init_is_propagated_and_the_flash_is_released() {
-        let table: [Option<SubmoduleEntry>; MODULE_COUNT] = [entry::<INIT_FAILURE>()];
-        MOCKS[INIT_FAILURE]
-            .init_error
-            .store(libc::ENOMEM as usize, Ordering::SeqCst);
+    fn init_propagates_factory_failure_without_creating_a_handle() {
+        let table = [entry::<INIT_FAILURE>()];
+        INIT_ERRORS[INIT_FAILURE].store(libc::ENOMEM as usize, Ordering::SeqCst);
         assert_eq!(
             module_init_with(&table, PAGE_FTL_MODULE, 0).err(),
             Some(-libc::ENOMEM)
         );
-        assert_eq!(MOCKS[INIT_FAILURE].calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn a_failing_submodule_exit_stops_before_the_flash_is_freed() {
-        let table: [Option<SubmoduleEntry>; MODULE_COUNT] = [entry::<EXIT_FAILURE>()];
+    fn exit_failure_keeps_the_handle_for_a_retry() {
+        let table = [entry::<EXIT_FAILURE>()];
         let handle = module_init_with(&table, PAGE_FTL_MODULE, 0).expect("module init");
         let flash = handle.into_raw();
-
-        MOCKS[EXIT_FAILURE]
-            .exit_error
-            .store(libc::EIO as usize, Ordering::SeqCst);
+        EXIT_ERRORS[EXIT_FAILURE].store(libc::EIO as usize, Ordering::SeqCst);
+        // SAFETY: `flash` is the live handle created above.
         assert_eq!(unsafe { ffi_module_exit(flash) }, -libc::EIO);
-        assert_eq!(MOCKS[EXIT_FAILURE].exits.load(Ordering::SeqCst), 1);
 
-        // C keeps the handle for a retry, so release it the same way here.
-        MOCKS[EXIT_FAILURE].exit_error.store(0, Ordering::SeqCst);
+        EXIT_ERRORS[EXIT_FAILURE].store(0, Ordering::SeqCst);
+        // SAFETY: a failed teardown kept the handle live for this retry.
         assert_eq!(unsafe { ffi_module_exit(flash) }, 0);
-        assert_eq!(MOCKS[EXIT_FAILURE].exits.load(Ordering::SeqCst), 2);
+        assert_eq!(TEARDOWNS[EXIT_FAILURE].load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn exit_tolerates_a_null_flash_handle() {
-        assert_eq!(unsafe { ffi_module_exit(ptr::null_mut()) }, 0);
-    }
-
-    /// Pins the shipped table's wiring: `PAGE_FTL_MODULE` dispatches the page
-    /// FTL module, and the handle it hands back carries that bridge's state.
-    #[test]
-    fn the_shipped_table_dispatches_the_page_ftl() {
-        use crate::device::DeviceModule;
-        use crate::ftl::page_interface::PAGE_FOPS;
-
-        let mut flash: *mut flash_device = ptr::null_mut();
-        let ret =
-            unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64) };
-        assert_eq!(ret, 0);
-        unsafe {
-            assert_eq!(
-                (*flash).f_op,
-                &PAGE_FOPS as *const crate::flash::flash_operations
-            );
-            assert!(!(*flash).f_private.is_null());
-            assert!((*flash).f_submodule_exit.is_some());
-        }
-        assert_eq!(unsafe { ffi_module_exit(flash) }, 0);
-
+    fn ffi_entry_points_handle_null_and_bad_module_numbers() {
+        assert_eq!(
+            unsafe { ffi_module_init(PAGE_FTL_MODULE, ptr::null_mut(), 0) },
+            -libc::EINVAL
+        );
         let mut flash: *mut flash_device = ptr::null_mut();
         assert_eq!(
             unsafe { ffi_module_init(MODULE_COUNT as c_int, &mut flash, 0) },
             -libc::EINVAL
         );
+        assert!(flash.is_null());
+        assert_eq!(unsafe { ffi_module_exit(ptr::null_mut()) }, 0);
     }
 }

@@ -7,9 +7,8 @@
 //! two readers, one overwriter and one forced erase thread over one handle
 //! before closing and tearing down (`:237-238`). This test drives the same C
 //! ABI in the same order, using [`module::ffi_module_init`], the `open` /
-//! `close` / `ioctl` hooks through `flash->f_op`, and
-//! [`page_interface::ffi_flash_write`] / [`page_interface::ffi_flash_read`] for
-//! the data path.
+//! `close` / `ioctl` hooks through `flash->f_op`, and the `write` / `read` hooks
+//! through the same table.
 //!
 //! Each writer stamps its offset into the first word of every block
 //! (`integration-test.c:94`, `:132`), and each reader records the blocks it
@@ -39,10 +38,21 @@ use std::time::Duration;
 
 use ftl_rust::device::DeviceModule;
 use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page_interface;
 use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
 use ftl_rust::module::{self, PAGE_FTL_MODULE};
 use libc::{off_t, ssize_t};
+
+/// Drive the flash table's `read` hook for a buffer at `offset`.
+unsafe fn flash_read(flash: *mut flash_device, buffer: &mut [u8], offset: off_t) -> ssize_t {
+    let read = (*(*flash).f_op).read.expect("page FTL installs read");
+    read(flash, buffer.as_mut_ptr().cast(), buffer.len(), offset)
+}
+
+/// Drive the flash table's `write` hook for a buffer at `offset`.
+unsafe fn flash_write(flash: *mut flash_device, buffer: &mut [u8], offset: off_t) -> ssize_t {
+    let write = (*(*flash).f_op).write.expect("page FTL installs write");
+    write(flash, buffer.as_mut_ptr().cast(), buffer.len(), offset)
+}
 
 /// C's `BLOCK_SIZE`, the transfer size of every request
 /// (`integration-test.c:37`).
@@ -141,14 +151,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
         // Safety: `flash` is the live handle the module init returned and stays
         // opened until every thread has joined, and `buffer` is `BLOCK_SIZE`
         // writable bytes.
-        let ret = unsafe {
-            page_interface::ffi_flash_read(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
+        let ret = unsafe { flash_read(flash, &mut buffer, offset as off_t) };
         let first = i64::from_ne_bytes(buffer[..8].try_into().expect("8 bytes"));
 
         // C retries the same offset on a device error or a zero first word past
@@ -200,14 +203,7 @@ fn write_thread(flash: SharedFlash, seed: u64) {
 
         // Safety: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
-        let ret = unsafe {
-            page_interface::ffi_flash_write(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
+        let ret = unsafe { flash_write(flash, &mut buffer, offset as off_t) };
         assert_eq!(
             ret, BLOCK_SIZE as ssize_t,
             "write failed (offset: {offset})"
@@ -234,14 +230,7 @@ fn overwrite_thread(flash: SharedFlash) {
         buffer[..8].copy_from_slice(&(offset as i64).to_ne_bytes());
 
         // Safety: same as [`write_thread`].
-        let ret = unsafe {
-            page_interface::ffi_flash_write(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
+        let ret = unsafe { flash_write(flash, &mut buffer, offset as off_t) };
         assert_eq!(
             ret, BLOCK_SIZE as ssize_t,
             "overwrite failed (offset: {offset})"
