@@ -15,6 +15,49 @@ use super::layout::{layout_for, slot_location, Layout};
 use super::storage::{erase_segment, flush_device, read_page};
 use super::JournalState;
 
+/// Rebuild journal state from the newest valid checkpoint and the journal
+/// prefix that follows it.
+pub(super) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
+    let pages = pgftl.dev().pages_per_segment();
+    let layout = layout_for(pgftl.dev().nr_segments(), pages, pgftl.dev().page_size())
+        .ok_or_else(invalid_format)?;
+    let CheckpointSelection { selected, invalid } = load_checkpoints(pgftl, &layout)?;
+    let mut recovery =
+        RecoveryState::new(selected, pgftl.map_entries(), layout.user_segments, pages);
+    let replay = replay_records(pgftl, &layout, &mut recovery)?;
+
+    if !replay.had_records && !recovery.have_checkpoint {
+        if let Some(err) = invalid {
+            return Err(err);
+        }
+    }
+
+    recovery.resolve_pending_erases(pgftl)?;
+    recovery.install_into(pgftl)?;
+    let next_page = replay.next_page(pages);
+
+    // With no records above the checkpoint, the journal is either stale, a
+    // torn tail or a partially interrupted erase. Erase it so no programmed
+    // page can sit below the next append. A fresh device with no checkpoint
+    // and an erased first page needs no erase.
+    if replay.needs_erase(recovery.have_checkpoint) {
+        erase_segment(pgftl, layout.journal_segment)?;
+        flush_device(pgftl)?;
+    }
+
+    Ok(JournalState {
+        checkpoint_slots: layout.checkpoint_slots,
+        slot_segments: layout.slot_segments,
+        journal_segment: layout.journal_segment,
+        active_slot: recovery.active_slot,
+        generation: recovery.generation,
+        last_seq: replay.last_seq(recovery.base_seq),
+        next_page,
+        dirty: replay.had_records,
+        broken: false,
+    })
+}
+
 enum SlotCheck {
     Empty,
     Invalid(io::Error),
@@ -156,14 +199,14 @@ fn read_checkpoint(
     }))
 }
 
-struct CheckpointLoad {
+struct CheckpointSelection {
     selected: Option<Checkpoint>,
     invalid: Option<io::Error>,
 }
 
-fn load_checkpoints(pgftl: &PageFtl, layout: &Layout) -> io::Result<CheckpointLoad> {
+fn load_checkpoints(pgftl: &PageFtl, layout: &Layout) -> io::Result<CheckpointSelection> {
     layout.checkpoint_slots.iter().enumerate().try_fold(
-        CheckpointLoad {
+        CheckpointSelection {
             selected: None,
             invalid: None,
         },
@@ -171,7 +214,7 @@ fn load_checkpoints(pgftl: &PageFtl, layout: &Layout) -> io::Result<CheckpointLo
             let check = read_checkpoint(pgftl, slot, slot_start, layout.slot_segments)?;
             Ok(match check {
                 SlotCheck::Empty => result,
-                SlotCheck::Invalid(err) => CheckpointLoad {
+                SlotCheck::Invalid(err) => CheckpointSelection {
                     selected: result.selected,
                     invalid: result.invalid.or(Some(err)),
                 },
@@ -184,7 +227,7 @@ fn load_checkpoints(pgftl: &PageFtl, layout: &Layout) -> io::Result<CheckpointLo
                                     && checkpoint.slot > current.slot)
                         }
                     };
-                    CheckpointLoad {
+                    CheckpointSelection {
                         selected: replace.then_some(checkpoint).or(result.selected),
                         invalid: result.invalid,
                     }
@@ -194,7 +237,7 @@ fn load_checkpoints(pgftl: &PageFtl, layout: &Layout) -> io::Result<CheckpointLo
     )
 }
 
-struct Recovery {
+struct RecoveryState {
     trans_map: Vec<u32>,
     used: Vec<usize>,
     pending: Vec<bool>,
@@ -206,7 +249,7 @@ struct Recovery {
     pages: usize,
 }
 
-impl Recovery {
+impl RecoveryState {
     fn new(checkpoint: Option<Checkpoint>, entries: usize, user: usize, pages: usize) -> Self {
         match checkpoint {
             None => Self {
@@ -238,7 +281,7 @@ impl Recovery {
         }
     }
 
-    fn apply(&mut self, payload: RecordPayload) -> io::Result<()> {
+    fn apply_record(&mut self, payload: RecordPayload) -> io::Result<()> {
         let user = self.used.len();
         match payload {
             RecordPayload::Claim { paddr } => {
@@ -281,7 +324,7 @@ impl Recovery {
         Ok(())
     }
 
-    fn resolve_pending(&mut self, pgftl: &mut PageFtl) -> io::Result<()> {
+    fn resolve_pending_erases(&mut self, pgftl: &mut PageFtl) -> io::Result<()> {
         let pending: Vec<usize> = self
             .pending
             .iter()
@@ -303,7 +346,7 @@ impl Recovery {
         })
     }
 
-    fn install(&mut self, pgftl: &mut PageFtl) -> io::Result<()> {
+    fn install_into(&mut self, pgftl: &mut PageFtl) -> io::Result<()> {
         let user = self.used.len();
         let pages = self.pages;
         pgftl.trans_map = core::mem::take(&mut self.trans_map);
@@ -364,17 +407,17 @@ impl Recovery {
     }
 }
 
-struct JournalReplay {
+struct ReplayResult {
     expected: u64,
     last_valid: Option<usize>,
     had_records: bool,
     first_tail: Option<usize>,
     blank_tail: bool,
     journal_obsolete: bool,
-    done: bool,
+    finished: bool,
 }
 
-impl JournalReplay {
+impl ReplayResult {
     fn new(base_seq: u64) -> Self {
         Self {
             expected: base_seq + 1,
@@ -383,11 +426,11 @@ impl JournalReplay {
             first_tail: None,
             blank_tail: false,
             journal_obsolete: false,
-            done: false,
+            finished: false,
         }
     }
 
-    fn record(self, page: usize) -> Self {
+    fn with_record(self, page: usize) -> Self {
         Self {
             expected: self.expected + 1,
             last_valid: Some(page),
@@ -396,25 +439,25 @@ impl JournalReplay {
         }
     }
 
-    fn tail(self, page: usize) -> Self {
+    fn with_tail(self, page: usize) -> Self {
         Self {
             first_tail: Some(page),
-            done: true,
+            finished: true,
             ..self
         }
     }
 
-    fn blank_tail(self, page: usize) -> Self {
+    fn with_blank_tail(self, page: usize) -> Self {
         Self {
             blank_tail: true,
-            ..self.tail(page)
+            ..self.with_tail(page)
         }
     }
 
-    fn obsolete(self, page: usize) -> Self {
+    fn with_obsolete_journal(self, page: usize) -> Self {
         Self {
             journal_obsolete: !self.had_records,
-            ..self.tail(page)
+            ..self.with_tail(page)
         }
     }
 
@@ -447,34 +490,34 @@ impl JournalReplay {
     }
 }
 
-fn replay_journal(
+fn replay_records(
     pgftl: &mut PageFtl,
     layout: &Layout,
-    recovery: &mut Recovery,
-) -> io::Result<JournalReplay> {
+    recovery: &mut RecoveryState,
+) -> io::Result<ReplayResult> {
     let pages = pgftl.dev().pages_per_segment();
     let mut buf = vec![0u8; pgftl.dev().page_size()];
-    let replay = (0..pages).try_fold(JournalReplay::new(recovery.base_seq), |replay, page| {
-        if replay.done {
+    let replay = (0..pages).try_fold(ReplayResult::new(recovery.base_seq), |replay, page| {
+        if replay.finished {
             return Ok(replay);
         }
         read_page(pgftl, layout.journal_segment, page, &mut buf)?;
         match parse_record(&buf) {
-            Err(ParseRecordError::Blank) => Ok(replay.blank_tail(page)),
+            Err(ParseRecordError::Blank) => Ok(replay.with_blank_tail(page)),
             Err(ParseRecordError::UnsupportedVersion) => Err(invalid_format()),
-            Err(ParseRecordError::Invalid) => Ok(replay.tail(page)),
+            Err(ParseRecordError::Invalid) => Ok(replay.with_tail(page)),
             Ok(record) if record.seq <= recovery.base_seq && recovery.have_checkpoint => {
-                Ok(replay.obsolete(page))
+                Ok(replay.with_obsolete_journal(page))
             }
             Ok(record) if record.seq != replay.expected => {
                 if !recovery.have_checkpoint && !replay.had_records && record.seq != 1 {
                     return Err(corrupted());
                 }
-                Ok(replay.tail(page))
+                Ok(replay.with_tail(page))
             }
             Ok(record) => {
-                recovery.apply(record.payload()?)?;
-                Ok(replay.record(page))
+                recovery.apply_record(record.payload()?)?;
+                Ok(replay.with_record(page))
             }
         }
     })?;
@@ -485,44 +528,4 @@ fn replay_journal(
             check_no_record_after(pgftl, layout.journal_segment, tail + 1, recovery.base_seq)
         })?;
     Ok(replay)
-}
-
-pub(super) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
-    let pages = pgftl.dev().pages_per_segment();
-    let layout = layout_for(pgftl.dev().nr_segments(), pages, pgftl.dev().page_size())
-        .ok_or_else(invalid_format)?;
-    let CheckpointLoad { selected, invalid } = load_checkpoints(pgftl, &layout)?;
-    let mut recovery = Recovery::new(selected, pgftl.map_entries(), layout.user_segments, pages);
-    let replay = replay_journal(pgftl, &layout, &mut recovery)?;
-
-    if !replay.had_records && !recovery.have_checkpoint {
-        if let Some(err) = invalid {
-            return Err(err);
-        }
-    }
-
-    recovery.resolve_pending(pgftl)?;
-    recovery.install(pgftl)?;
-    let next_page = replay.next_page(pages);
-
-    // With no records above the checkpoint, the journal is either stale, a
-    // torn tail or a partially interrupted erase. Erase it so no programmed
-    // page can sit below the next append. A fresh device with no checkpoint
-    // and an erased first page needs no erase.
-    if replay.needs_erase(recovery.have_checkpoint) {
-        erase_segment(pgftl, layout.journal_segment)?;
-        flush_device(pgftl)?;
-    }
-
-    Ok(JournalState {
-        checkpoint_slots: layout.checkpoint_slots,
-        slot_segments: layout.slot_segments,
-        journal_segment: layout.journal_segment,
-        active_slot: recovery.active_slot,
-        generation: recovery.generation,
-        last_seq: replay.last_seq(recovery.base_seq),
-        next_page,
-        dirty: replay.had_records,
-        broken: false,
-    })
 }
