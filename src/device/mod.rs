@@ -13,6 +13,8 @@ pub mod ramdisk;
 
 #[cfg(feature = "bluedbm")]
 pub mod bluedbm;
+#[cfg(feature = "file")]
+pub mod file;
 #[cfg(feature = "raspberry")]
 pub mod raspberry;
 #[cfg(feature = "zone")]
@@ -59,10 +61,12 @@ pub enum DeviceModule {
     Zone = 2,
     /// Raspberry Pi NAND backend.
     Raspberry = 3,
+    /// Persistent file-backed flash device.
+    File = 4,
 }
 
 /// Number of device modules.
-pub const DEVICE_MODULE_COUNT: usize = 4;
+pub const DEVICE_MODULE_COUNT: usize = 5;
 
 impl DeviceModule {
     /// Map the module number the page FTL receives to a device module, or
@@ -74,10 +78,14 @@ impl DeviceModule {
             1 => Some(DeviceModule::Bluedbm),
             2 => Some(DeviceModule::Zone),
             3 => Some(DeviceModule::Raspberry),
+            4 => Some(DeviceModule::File),
             _ => None,
         }
     }
 }
+
+#[cfg(test)]
+pub mod test_flash;
 
 /// Request direction used by the page FTL request layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -541,6 +549,7 @@ mod tests {
     fn module_numbers_map_to_backends() {
         assert_eq!(DeviceModule::from_modnum(0), Some(DeviceModule::Ramdisk));
         assert_eq!(DeviceModule::from_modnum(3), Some(DeviceModule::Raspberry));
-        assert_eq!(DeviceModule::from_modnum(4), None);
+        assert_eq!(DeviceModule::from_modnum(4), Some(DeviceModule::File));
+        assert_eq!(DeviceModule::from_modnum(5), None);
     }
 }

@@ -36,7 +36,7 @@ flowchart TD
     ftl["ftl/page_interface.rs<br/>impl Ftl for PageFtl"]
     page["ftl/<br/>PageFtl, PageRequest, page core, read, write, gc, map"]
     device["device/mod.rs<br/>Device, Board, DeviceBackend"]
-    backends["ramdisk, bluedbm, zone, raspberry"]
+    backends["ramdisk, file, bluedbm, zone, raspberry"]
 
     c -->|"module.h + flash.h"| module
     module --> flash
@@ -70,20 +70,21 @@ the raw pointer and converts the C arguments into a slice and
 ### 2.2 FTL layer
 
 `src/ftl/mod.rs` defines the generic `PageFtl<B: DeviceBackend>`. Its fields
-are the L2P table, segments, allocation cursor, collector queue, checkpoint
-path and the owned `Option<Device<B>>`. It also owns the `Arc<Mutex<()>>`
-shared with the flash handle so the collector thread and C callbacks serialize
-on the same lock.
+are the L2P table, segments, allocation cursor, collector queue, reserved
+segment count, journal state and the owned `Option<Device<B>>`. It also owns
+the `Arc<Mutex<()>>` shared with the flash handle so the collector thread and
+C callbacks serialize on the same lock.
 
 `src/ftl/page_interface.rs` implements `Ftl for PageFtl<B>` and provides the
 backend factory. A read or write splits the caller's slice into one
 `PageRequest` per page touched. `PageRequest` borrows the payload rather than
 carrying a raw C pointer.
 
-`page_core` owns lifecycle, checkpointing and request dispatch. `page_read`,
+`page_core` owns lifecycle, journal recovery and request dispatch. `page_read`,
 `page_write`, `page_gc` and `page_map` implement the data paths and segment
-collection. The collector thread holds a `Send` wrapper over the FTL pointer
-and takes the same lock through `PageFtlLock<B>`.
+collection. `journal` owns the on-device record framing, checkpoint slots,
+replay and compaction. The collector thread holds a `Send` wrapper over the
+FTL pointer and takes the same lock through `PageFtlLock<B>`.
 
 ### 2.3 Device layer
 
@@ -99,6 +100,7 @@ negative backend results become negated errno values, short writes become
 Backends implement `DeviceBackend`:
 
 - `ramdisk` is the default in-memory backend.
+- `file` is enabled by `--features file` and persists pages in a sparse file.
 - `bluedbm` is enabled by `--features bluedbm`. It uses an internal
   `ThreadCompletion` around libmemio callbacks.
 - `zone` is enabled by `--features zone` and drives libzbd.
@@ -123,6 +125,10 @@ between layers.
 - The BlueDBM backend keeps its erase counters in a never-freed allocation
   because libmemio can report an erase completion after close. Page I/O uses a
   `ThreadCompletion` owned by the request and the waiting caller.
+- The page FTL reserves trailing device segments for two alternating
+  checkpoint slots and one journal segment. Recovery reads only the device, so
+  no host checkpoint file is used. A `no-journal` build selects the no-op
+  journal module and reserves no segments.
 
 ## 4. C ABI crossings
 
@@ -135,11 +141,13 @@ The C ABI surface is deliberately narrow:
 | Flash layouts | `flash_device`, `flash_operations` | `src/flash.rs` |
 | Page command | `PAGE_FTL_IOCTL_TRIM` | `include/page.h` |
 
-`include/device.h`, the backend headers, the utility headers,
-`include/page.h` module entry points and the old `ffi_device_*`,
-`ffi_page_ftl_*` and backend `ffi_*` symbols were removed. Internal code never
-passes a C struct, C vtable or C request between the flash, FTL and device
-layers. Bitmap and CRC32 helpers are native Rust functions with no C exports.
+`include/device.h`, `include/file.h`, the backend headers, the utility headers,
+`include/ftl-config.h`, `include/page.h` module entry points and the old
+`ffi_device_*`, `ffi_page_ftl_*` and backend `ffi_*` symbols were removed.
+Internal code never passes a C struct, C vtable or C request between the flash,
+FTL and device layers. Bitmap and CRC32 helpers are native Rust functions with
+no C exports. `module::init` returns a native `FlashHandle` for Rust callers,
+while the C module and flash shims stay as the compatibility boundary.
 
 Inside the crate the remaining crossings are:
 
@@ -190,14 +198,20 @@ read stages the page in a scratch `Vec` and copies the requested subrange.
 4. `Device<B>::write_page` calls the backend and maps a short write to `EIO`.
 5. `update_metadata` invalidates the old mapping, appends the LPN to the new
    segment list and updates the L2P table through `page_map::update_map`.
-6. Invalidation queues a segment for GC once its free page count reaches zero.
+6. The write path appends a claim record before programming the page, flushes
+   the journal after the device write, then appends a commit record before
+   updating metadata. Recovery treats a claimed page without a commit as
+   allocated but unmapped.
+7. Invalidation queues a segment for GC once its free page count reaches zero.
 
 ## 7. Garbage collection
 
 `page_gc::do_gc` sorts the GC queue by valid page count, takes the victim,
 pins its free page count, copies each valid page through the read and write
-paths, erases the segment through `Device::erase_segment`, and resets segment
-metadata and the GC bit.
+paths, records erase begin, erases the segment through
+`Device::erase_segment`, flushes the journal, resets segment metadata and the
+GC bit, then records erase done. Recovery repeats an interrupted erase before
+installing the mapping.
 
 The collector thread sleeps for `PAGE_FTL_GC_RATIO` intervals, checks the
 per-FTL stop set, takes `PageFtlLock<B>`, and calls `gc_pass` while free pages
@@ -206,10 +220,13 @@ are under `PAGE_FTL_GC_THRESHOLD`. `PAGE_FTL_IOCTL_TRIM` drives
 
 ## 8. Geometry and configuration
 
-`ftl.yaml` is the source for GC tuning and the four backend geometry sections.
+`ftl.yaml` is the source for GC tuning and the five backend geometry sections.
 `make config` regenerates `src/ftl_config.rs`, and `make check-config` detects
-drift. Cargo features mirror the `USE_*_DEVICE` Makefile switches. The
-geometry constants and page size are compile-time values in the Rust crate.
+drift. Cargo features mirror the `USE_*_DEVICE` Makefile switches.
+`USE_NO_JOURNAL=1` adds the `no-journal` feature for a volatile build without
+journal or checkpoint segments. The geometry constants and page size are
+compile-time values in the Rust crate. Journal layout, records and recovery are
+described in [docs/journal.md](journal.md).
 
 C consumers link `libftl_rust.a` and use the headers in `include/`. See
 [docs/c-abi.md](c-abi.md) for the exported symbols and layout assertions.

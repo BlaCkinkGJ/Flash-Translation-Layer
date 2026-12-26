@@ -532,6 +532,13 @@ impl DeviceBackend for Bluedbm {
         board.release_badseg_bitmap();
         0
     }
+
+    /// libmemio exposes no barrier call, so this backend cannot prove a write
+    /// reached media before the journal continues. It reports success and stays
+    /// outside the power-loss guarantee.
+    fn flush(&mut self, _board: &Board) -> c_int {
+        0
+    }
 }
 
 /// `memio_trim` erase callback. Records one erase and, when `is_bad`, one bad

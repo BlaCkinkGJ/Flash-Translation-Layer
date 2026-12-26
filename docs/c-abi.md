@@ -14,11 +14,13 @@ The C surface is the flash module boundary:
   `ffi_flash_module_init` and `ffi_flash_module_exit`.
 - `include/page.h`: `PAGE_FTL_IOCTL_TRIM`, used with `flash->f_op->ioctl`.
 
-The internal `device.h`, backend headers, utility headers, generated geometry
-header and module entry points for the FTL and device layers were removed in
-issue #182. C consumers reach the page FTL only through `flash->f_op`, and
-device backends are selected at compile time and initialized inside
-`ffi_module_init`.
+The internal `device.h`, `file.h`, backend headers, utility headers, generated
+geometry header and module entry points for the FTL and device layers were
+removed in issue #182. C consumers reach the page FTL only through
+`flash->f_op`, and device backends are selected by the flags passed to
+`ffi_module_init` (`module.h` defines the non-default flags, including
+`FILE_MODULE`). Rust callers use `module::init` and the safe `FlashHandle`
+methods; the C module and flash shims remain for compatibility.
 
 ## Why the headers still say `extern "C"`
 
@@ -56,8 +58,11 @@ asserted on both sides:
 mirrors in `src/flash.rs` and run under `make test`.
 
 Everything below the flash handle is a Rust type: `FlashHandle`, `Ftl`,
-`PageFtl<B>`, `Device<B>`, `Board`, `DeviceBackend`, `PageRequest` and the
-backend structs. They carry no `repr(C)` and cross no C prototype.
+`PageFtl<B>`, `Device<B>`, `Board`, `DeviceBackend`, `PageRequest`,
+`FileDevice`, the journal state and the backend structs. They carry no
+`repr(C)` and cross no C prototype. Journal and
+checkpoint persistence stays on the device, so it adds no host checkpoint path
+and no C symbol.
 
 ## Ownership and lifetime
 
@@ -85,7 +90,7 @@ flowchart LR
     D --> E["FlashHandle<br/>flash boundary shims"]
     E --> F["Ftl trait<br/>PageFtl over a backend"]
     F --> G["Device wrapper<br/>DeviceBackend trait"]
-    G --> H["ramdisk, bluedbm, zone or raspberry"]
+    G --> H["ramdisk, file, bluedbm, zone or raspberry"]
 ```
 
 Only the first arrow into `libftl_rust.a` is a C ABI crossing. The arrow from

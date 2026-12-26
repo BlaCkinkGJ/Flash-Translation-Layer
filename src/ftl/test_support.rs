@@ -219,8 +219,10 @@ impl CoreFixture {
         let mut dev = Device::new(TestBackend::new(Arc::clone(&faults)));
         dev.open(None, libc::O_CREAT | libc::O_RDWR)
             .expect("ramdisk open");
-        dev.board_mut()
-            .set_geometry(narrow_geometry(nr_segments, pages_per_segment));
+        dev.board_mut().set_geometry(narrow_geometry(
+            nr_segments + crate::ftl::journal::RESERVED_SEGMENTS,
+            pages_per_segment,
+        ));
         faults.keep_geometry.store(true, Ordering::SeqCst);
 
         let mut pgftl = Box::new(PageFtl::new());

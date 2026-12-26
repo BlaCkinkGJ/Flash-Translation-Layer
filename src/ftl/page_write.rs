@@ -15,6 +15,7 @@ use std::io;
 
 use crate::bits;
 use crate::device::{device_address, DeviceBackend, DeviceDirection, PADDR_EMPTY};
+use crate::ftl::journal;
 use crate::ftl::page_map;
 use crate::ftl::page_read;
 use crate::ftl::{PageFtl, PageRequest};
@@ -127,6 +128,8 @@ pub fn write_page<B: DeviceBackend>(
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
 
+    journal::append_claim(pgftl, paddr).inspect_err(|_| pr_err!("journal claim failed"))?;
+
     let uses_page_buffer = !(offset == 0 && write_size == page_size && request.has_data());
     let mut buffer = if uses_page_buffer {
         take_page_buffer(page_size)
@@ -164,6 +167,9 @@ pub fn write_page<B: DeviceBackend>(
         pr_err!("device write failed (ppn: {})", paddr);
         return Err(err);
     }
+
+    journal::flush_journal(pgftl)?;
+    journal::append_commit(pgftl, lpn, paddr).inspect_err(|_| pr_err!("journal commit failed"))?;
 
     update_metadata(pgftl, paddr, sector);
     Ok(write_size)

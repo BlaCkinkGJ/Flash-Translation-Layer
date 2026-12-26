@@ -142,6 +142,12 @@ impl DeviceBackend for Ramdisk {
         self.is_used = Vec::new();
         0
     }
+
+    /// The store is memory, so every completed write is already visible.
+    /// Durability across a power loss belongs to a persistent backend.
+    fn flush(&mut self, _board: &Board) -> c_int {
+        0
+    }
 }
 
 #[cfg(test)]

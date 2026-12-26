@@ -171,8 +171,15 @@ impl FlashAllocation {
 }
 
 /// Owned native handle over the C-visible flash allocation.
-pub(crate) struct FlashHandle {
+///
+/// Rust callers use this handle instead of the C `flash_device` pointers and
+/// `ffi_*` shims. Data-path methods take `&self` and serialize through the
+/// same lock as the C callbacks. Lifecycle methods take `&mut self` because
+/// they run while no other call is active. Dropping the handle tears down an
+/// FTL that was not torn down explicitly.
+pub struct FlashHandle {
     alloc: NonNull<FlashAllocation>,
+    torn_down: bool,
 }
 
 impl FlashHandle {
@@ -198,6 +205,7 @@ impl FlashHandle {
         Self {
             // SAFETY: `Box::into_raw` never returns null.
             alloc: unsafe { NonNull::new_unchecked(raw) },
+            torn_down: false,
         }
     }
 
@@ -215,6 +223,7 @@ impl FlashHandle {
         });
         Self {
             alloc: NonNull::new(Box::into_raw(allocation)).expect("Box::into_raw is non-null"),
+            torn_down: false,
         }
     }
 
@@ -227,6 +236,7 @@ impl FlashHandle {
         Self {
             // SAFETY: `flash_device` is the first field of `FlashAllocation`.
             alloc: NonNull::new_unchecked(ptr.cast::<FlashAllocation>()),
+            torn_down: false,
         }
     }
 
@@ -244,16 +254,76 @@ impl FlashHandle {
         self.alloc.as_ptr().cast::<flash_device>()
     }
 
+    /// Run `body` on the installed FTL under the handle lock.
+    fn with_ftl<R>(&self, body: impl FnOnce(&mut (dyn Ftl + 'static)) -> R) -> Option<R> {
+        // SAFETY: the handle owns a live allocation.
+        unsafe { self.alloc.as_ref() }.with_ftl(body)
+    }
+
+    /// Open the FTL with `name` and `flags`.
+    #[must_use]
+    pub fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
+        // SAFETY: `&mut self` excludes concurrent data-path calls, and the
+        // FTL opens its collector itself.
+        unsafe {
+            self.alloc
+                .as_ref()
+                .with_ftl_unlocked(|ftl| ftl.open(name, flags))
+        }
+        .unwrap_or(-libc::ENODEV)
+    }
+
+    /// Write `buffer` at byte `offset` through the installed FTL.
+    #[must_use]
+    pub fn write(&self, buffer: &mut [u8], offset: usize) -> isize {
+        self.with_ftl(|ftl| ftl.write(buffer, offset))
+            .unwrap_or(-(libc::ENODEV as isize))
+    }
+
+    /// Read into `buffer` at byte `offset` through the installed FTL.
+    #[must_use]
+    pub fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
+        self.with_ftl(|ftl| ftl.read(buffer, offset))
+            .unwrap_or(-(libc::ENODEV as isize))
+    }
+
+    /// Run an FTL ioctl command.
+    #[must_use]
+    pub fn ioctl(&self, request: c_uint) -> c_int {
+        self.with_ftl(|ftl| ftl.ioctl(request))
+            .unwrap_or(-libc::ENODEV)
+    }
+
+    /// Close the installed FTL.
+    #[must_use]
+    pub fn close(&mut self) -> c_int {
+        // SAFETY: `&mut self` excludes concurrent data-path calls, and close
+        // joins the collector this FTL started.
+        unsafe { self.alloc.as_ref().with_ftl_unlocked(|ftl| ftl.close()) }.unwrap_or(-libc::ENODEV)
+    }
+
     /// Tear down the installed FTL. A missing FTL is a no-op.
-    pub(crate) fn teardown(&mut self) -> c_int {
+    pub fn teardown(&mut self) -> c_int {
         // SAFETY: teardown runs at module exit when no data-path call is
         // active. The FTL's close joins its own collector.
-        unsafe { self.alloc.as_ref().with_ftl_unlocked(|ftl| ftl.teardown()) }.unwrap_or(0)
+        let ret =
+            unsafe { self.alloc.as_ref().with_ftl_unlocked(|ftl| ftl.teardown()) }.unwrap_or(0);
+        self.torn_down = true;
+        ret
+    }
+
+    /// Total size of the backing device.
+    #[must_use]
+    pub fn total_size(&self) -> Option<usize> {
+        self.with_ftl(|ftl| ftl.total_size()).flatten()
     }
 }
 
 impl Drop for FlashHandle {
     fn drop(&mut self) {
+        if !self.torn_down {
+            let _ = self.teardown();
+        }
         // SAFETY: the handle is the sole owner of the allocation.
         drop(unsafe { Box::from_raw(self.alloc.as_ptr()) });
     }

@@ -29,9 +29,9 @@
 //! - A poisoned guard is recovered, not propagated. `lock_recover` logs and
 //!   takes the guarded state back, matching C, where a thread that died mid
 //!   operation left the mutex free. Only the collector can poison a lock here,
-//!   so `page_core::close` logs its join panic and discards the checkpoint. The
-//!   next `open` starts from an empty mapping rather than state a panicked pass
-//!   may have torn.
+//!   so `page_core::close` logs its join panic and skips compaction. The next
+//!   `open` replays the durable journal instead of trusting state a panicked
+//!   pass may have torn.
 //! - `nr_free_pages` and `nr_valid_pages` are `AtomicI32` because the GC thread
 //!   and callers both reach them, where C used `__atomic_*` builtins. `is_gc`
 //!   existed only to hold `use_bits` at C's offset 16 and nothing read it, so
@@ -131,10 +131,8 @@
 //!   `Option<JoinHandle<()>>`, where C called `pthread_create`/`pthread_join` on
 //!   a `pthread_t`. The handle reaches the thread through a `Send` wrapper over
 //!   the FTL pointer. A collector that panics poisons the lock and the join
-//!   reports it. `close` then logs the panic, removes the checkpoint instead of
-//!   writing one, and still closes the device. C has no thread result or
-//!   recovery, so an empty mapping is the closest match: the next `open` finds
-//!   no file (`page-core.c:238`).
+//!   reports it. `close` logs the panic, skips compaction and still closes the
+//!   device. The next `open` recovers from the durable journal.
 //! - `open`'s error path runs `close`, which joined `pgftl->gc_thread`
 //!   (`page-core.c:423`) even when the open never created it, so C joined its
 //!   zeroed field. The port joins only a handle it holds and takes it out of
@@ -163,29 +161,32 @@
 //! - The thread's pause is `std::thread::sleep`. C asserts `nanosleep` returns 0
 //!   (`page-core.c:55`), so an interrupting signal aborts the process there,
 //!   while the port resumes the pause.
-//! - The checkpoint is the port's own addition. C never persists the mapping
-//!   and leaves recovery as a `@todo` (`page-core.c:238`). `close` writes the
-//!   magic, version, `alloc_segnum`, the device's segment and page counts, the
-//!   L2P table and each segment's free page count to `<device name>.ckpt`, and
-//!   `open` loads it back. C had no field for the name, so the path lives in
-//!   [`PageFtl::checkpoint`].
-//! - Segment free page counts, not the mapping, decide the checkpoint's
-//!   `use_bits`. A page an overwrite invalidated is still programmed and still
-//!   counted until the erase (`page-write.c:43-47`), so a mapping alone would
-//!   present it as free and program it twice. The programmed pages are the
-//!   prefix below the free count: the allocator takes the lowest zero bit
-//!   (`page-map.c:71`) and only an erase clears a bit (`page-core.c:110-124`).
-//!   An entry is dropped outside the segment array, on an unprogrammed page, or
-//!   when an earlier entry claimed the page. C drops nothing, since it never
-//!   reads a file.
-//! - Checksums cover the header and body, so a corrupted `alloc_segnum` is
-//!   caught. The file is written to a sibling and renamed over the target, so a
-//!   failed save leaves the last good file intact. A missing, foreign,
-//!   truncated, oversized, other-geometry, other-size, checksum-failing or
-//!   otherwise inconsistent file leaves C's empty mapping in place. An
-//!   unreadable file is a warning and a failed write never fails the close. The
-//!   load reads the header first and sizes the body from the device, so a
-//!   foreign file cannot decide an allocation here.
+//! - The page FTL keeps an on-device journal and two alternating checkpoint
+//!   slots in the last reserved segments. Data allocation, GC and the mapping
+//!   table stop at `user_segments`. A slot takes one segment for ramdisk and
+//!   file, two for bluedbm and three for raspberry, so the reserved count is
+//!   three, five and seven. With the default 64 segment ramdisk the cost is
+//!   48 MiB of the 1 GiB device. The host `.ckpt` file is gone, so recovery
+//!   needs no host filesystem.
+//! - A page write journals a claim record, programs and flushes the data
+//!   page, then journals a commit record. GC journals erase begin and done
+//!   around the backend erase. `journal::recover` loads the newest valid
+//!   checkpoint, replays the complete journal prefix, discards an incomplete
+//!   tail, resolves an interrupted erase and rejects corrupt durable state
+//!   instead of opening empty.
+//! - Building with the `no-journal` feature replaces journal entry points with
+//!   no-ops. That mode reserves no segments, skips recovery and checkpoint
+//!   writes and has no persistence guarantee.
+//! - Segment free page counts, not the mapping, decide `use_bits`. A page an
+//!   overwrite invalidated is still programmed and still counted until the
+//!   erase (`page-write.c:43-47`), so the programmed pages are the prefix below
+//!   the free count. Journal claims and erase-done records reconstruct the
+//!   same counters, and recovery checks the mapping for duplicates, unprogrammed
+//!   pages and live mappings in erased segments.
+//! - `DeviceBackend` carries a `flush` method. Ramdisk treats it as a no-op,
+//!   zone calls `fsync` on its write descriptor, and bluedbm and raspberry
+//!   return success without a barrier because their libraries expose none.
+//!   Those two backends stay outside the power-loss guarantee.
 //! - The `ioctl` slot of [`crate::flash::flash_operations`] is narrowed to the
 //!   one argument shape the two callers in this repository use
 //!   (`integration-test.rs:322`, `example/rw_example.rs:97`), because C declares
@@ -226,6 +227,11 @@ use std::thread::JoinHandle;
 use crate::device::{Device, DeviceBackend};
 use crate::pr_warn;
 
+#[cfg(not(feature = "no-journal"))]
+pub(crate) mod journal;
+#[cfg(feature = "no-journal")]
+#[path = "journal/noop.rs"]
+pub(crate) mod journal;
 pub mod page_core;
 pub mod page_gc;
 pub mod page_interface;
@@ -310,10 +316,9 @@ impl PageFtlSegment {
 /// owned where C used `malloc` and freed them in `page_ftl_close`
 /// ([`page_core::close`]).
 ///
-/// `mutex` is the lock [`PageFtlLock`] takes and `gc_thread` the collector's
+/// `lock` is the lock [`PageFtlLock`] takes and `gc_thread` the collector's
 /// [`JoinHandle`]. See the deviations in [`crate::ftl`] for C's `gc_mutex` and
-/// rwlocks. `checkpoint` is the port's own, since C never persists the mapping
-/// and had no field for a path.
+/// rwlocks. The journal and checkpoint state live in the journal field.
 pub struct PageFtl<B: DeviceBackend> {
     /// One `u32` physical address per logical page, [`crate::device::PADDR_EMPTY`] when free.
     pub trans_map: Vec<u32>,
@@ -334,11 +339,12 @@ pub struct PageFtl<B: DeviceBackend> {
     pub gc_list: Vec<usize>,
     /// Bitmap of segments already queued in `gc_list`.
     pub gc_seg_bits: Vec<u64>,
-    /// The checkpoint file `close` writes to, or `None` when `open` had no
-    /// name. A boxed slice, not a `String`, keeps the field two words smaller.
-    /// [`PageFtl::new`] sets `None` explicitly so nothing depends on a zeroed
-    /// `Option`'s layout.
-    pub checkpoint: Option<Box<str>>,
+    /// Reserved device segments at the end of the device, holding the two
+    /// checkpoint slots and the journal. Zero for a directly built test FTL
+    /// and for a build with the `no-journal` feature.
+    pub(crate) reserved_segments: usize,
+    /// On-device journal and checkpoint state, set by [`page_core::open`].
+    pub(crate) journal: Option<journal::JournalState>,
 }
 
 impl<B: DeviceBackend> PageFtl<B> {
@@ -356,12 +362,13 @@ impl<B: DeviceBackend> PageFtl<B> {
             o_flags: 0,
             gc_list: Vec::new(),
             gc_seg_bits: Vec::new(),
-            checkpoint: None,
+            reserved_segments: 0,
+            journal: None,
         }
     }
 
     /// Install the owned backing device.
-    pub(crate) fn install_device(&mut self, dev: Device<B>) {
+    pub fn install_device(&mut self, dev: Device<B>) {
         self.dev = Some(dev);
     }
 
@@ -391,12 +398,22 @@ impl<B: DeviceBackend> PageFtl<B> {
     /// C's `page_ftl_get_map_size`: bytes in the L2P table.
     ///
     /// One extra `uint32_t` slot, so a full device still has a terminator.
+    /// The reserved journal and checkpoint segments are not part of the
+    /// logical capacity.
     /// When `page_size` is 0 the division diverges from C: C raises SIGFPE,
     /// Rust panics, and a panic crossing an `extern "C"` boundary aborts.
     #[must_use]
     pub fn map_size(&self) -> usize {
         let dev = self.dev();
-        (dev.total_size() / dev.page_size() + 1) * core::mem::size_of::<u32>()
+        (self.user_segments() * dev.pages_per_segment() + 1) * core::mem::size_of::<u32>()
+    }
+
+    /// Segments the FTL may map user pages into. The trailing reserved segments
+    /// hold the checkpoint slots and journal and are never allocated as data.
+    #[must_use]
+    pub fn user_segments(&self) -> usize {
+        let dev = self.dev();
+        dev.nr_segments().saturating_sub(self.reserved_segments)
     }
 
     /// Number of `uint32_t` slots in the L2P table, the unit [`page_map`]
@@ -422,7 +439,8 @@ impl<B: DeviceBackend> PageFtl<B> {
     /// C's `page_ftl_get_free_pages`: sum of every segment's free-page count.
     #[must_use]
     pub fn free_pages(&self) -> usize {
-        self.segments
+        let user = self.user_segments().min(self.segments.len());
+        self.segments[..user]
             .iter()
             .map(|seg| seg.free_pages() as usize)
             .sum()
@@ -484,12 +502,12 @@ const SPIN_ATTEMPTS: usize = 1024;
 /// no poisoning concept, so a thread that died mid operation left the mutex
 /// free and the next caller carried on. Recovering keeps that behaviour instead
 /// of turning one panic into a panic in every later caller. A poisoned guard is
-/// logged and recovered, and `page_core::close` drops the checkpoint a panicked
-/// pass may have torn, so the next `open` starts empty.
+/// logged and recovered, and `page_core::close` skips compaction after a
+/// panicked pass, so the next `open` replays the durable journal.
 ///
 /// A panic unwinding through an `extern "C"` entry point aborts, so only the
 /// collector can poison a lock here. `page_core::close` logs that thread's
-/// result and discards its checkpoint.
+/// result and leaves the journal for recovery.
 pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     for _ in 0..SPIN_ATTEMPTS {
         match mutex.try_lock() {
@@ -565,7 +583,11 @@ mod tests {
 
     #[test]
     fn free_pages_sums_segments_and_sets_use_bit() {
-        let dev = Device::new(Ramdisk::new());
+        let mut dev = Device::new(Ramdisk::new());
+        dev.board_mut().set_geometry(Geometry {
+            nr_blocks: 1,
+            ..Geometry::default()
+        });
         let mut pgftl = PageFtl::new();
         pgftl.install_device(dev);
         pgftl.segments = vec![PageFtlSegment::new(vec![0u64; 1], 3)];

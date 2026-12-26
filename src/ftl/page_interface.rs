@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "bluedbm")]
 use crate::device::bluedbm;
+#[cfg(feature = "file")]
+use crate::device::file;
 #[cfg(feature = "raspberry")]
 use crate::device::raspberry;
 #[cfg(feature = "zone")]
@@ -45,6 +47,17 @@ pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
     };
     match module {
         DeviceModule::Ramdisk => Ok(page_ftl(ramdisk::Ramdisk::new())),
+        DeviceModule::File => {
+            #[cfg(feature = "file")]
+            {
+                Ok(page_ftl(file::FileDevice::new()))
+            }
+            #[cfg(not(feature = "file"))]
+            {
+                pr_err!("file backend is not enabled");
+                Err(-libc::ENODEV)
+            }
+        }
         DeviceModule::Bluedbm => {
             #[cfg(feature = "bluedbm")]
             {

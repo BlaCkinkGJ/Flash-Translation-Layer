@@ -25,7 +25,7 @@ pub fn get_free_page<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> Option<device_
         return None;
     }
 
-    let nr_segments = pgftl.dev().nr_segments();
+    let nr_segments = pgftl.user_segments();
     let pages_per_segment = pgftl.dev().pages_per_segment();
 
     let mut idx = 0usize;

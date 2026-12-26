@@ -22,6 +22,7 @@ enum {
 	BLUEDBM_MODULE /**< select the bluedbm module */,
 	ZONE_MODULE /**< select the zone module */,
 	RASPBERRY_MODULE /**< select the raspberry module */,
+	FILE_MODULE /**< select the file-backed module */,
 };
 
 /*

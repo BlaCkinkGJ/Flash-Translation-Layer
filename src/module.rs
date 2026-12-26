@@ -1,9 +1,9 @@
 //! Module dispatch and the two public module entry points.
 //!
-//! [`ffi_module_init`] selects a submodule by number, asks its native factory
-//! for a boxed `Ftl`, and wraps that FTL in a `FlashHandle`. The returned
-//! `flash_device` pointer is the C consumer's only handle. [`ffi_module_exit`]
-//! tears the FTL down and releases the handle.
+//! [`init`] selects a submodule by number, asks its native factory for a
+//! boxed `Ftl`, and wraps that FTL in a [`FlashHandle`]. [`ffi_module_init`]
+//! converts that handle to the C `flash_device` pointer, and
+//! [`ffi_module_exit`] tears the FTL down and releases the handle.
 
 use core::ffi::c_int;
 use core::ptr;
@@ -44,6 +44,18 @@ fn module_init_with(
     Ok(FlashHandle::new(ftl))
 }
 
+/// Initialize a module and return its native flash handle.
+///
+/// # Errors
+/// Returns `-EINVAL` for a negative or unknown module number, `-ENODEV` when
+/// the selected submodule is unavailable, or the submodule factory's error.
+pub fn init(modnum: c_int, flags: u64) -> Result<FlashHandle, c_int> {
+    let handle = module_init_with(&SUBMODULE_INIT, modnum, flags)?;
+    pr_info!("flash initialize success");
+    pr_info!("submodule initialize success");
+    Ok(handle)
+}
+
 /// Initialize a module.
 ///
 /// Returns `0` on success and a negative value on failure. A failed init
@@ -62,10 +74,8 @@ pub unsafe extern "C" fn ffi_module_init(
         return -libc::EINVAL;
     }
 
-    match module_init_with(&SUBMODULE_INIT, modnum, flags) {
+    match init(modnum, flags) {
         Ok(handle) => {
-            pr_info!("flash initialize success");
-            pr_info!("submodule initialize success");
             *flash = handle.into_raw();
             0
         }

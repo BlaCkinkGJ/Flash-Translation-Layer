@@ -439,6 +439,19 @@ impl DeviceBackend for ZoneBackend {
         self.close_state();
         0
     }
+
+    /// Flush the write descriptor so an earlier `pwrite` survives a power
+    /// loss, the barrier the journal relies on.
+    fn flush(&mut self, _board: &Board) -> c_int {
+        if self.state.write_fd < 0 {
+            return -libc::EBADF;
+        }
+        // SAFETY: `write_fd` is an open descriptor checked above.
+        if unsafe { libc::fsync(self.state.write_fd) } != 0 {
+            return -last_errno();
+        }
+        0
+    }
 }
 
 /// Move `count` bytes at `offset`, looping while the descriptor reports a
