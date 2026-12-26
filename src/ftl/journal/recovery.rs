@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::io;
 
 use crate::bits;
-use crate::device::{DeviceBackend, PADDR_EMPTY};
+use crate::device::PADDR_EMPTY;
 use crate::ftl::page_core;
 use crate::ftl::PageFtl;
 
@@ -17,7 +17,7 @@ use super::JournalState;
 
 /// Rebuild journal state from the newest valid checkpoint and the journal
 /// prefix that follows it.
-pub(super) fn recover<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<JournalState> {
+pub(super) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
     let pages = pgftl.dev().pages_per_segment();
     let layout = layout_for(pgftl.dev().nr_segments(), pages, pgftl.dev().page_size())
         .ok_or_else(invalid_format)?;
@@ -76,8 +76,8 @@ struct Checkpoint {
 /// Re-read pages after a corrupt tail and reject a valid newer record behind
 /// it. That separates an incomplete tail from corruption in the middle of the
 /// journal.
-fn check_no_record_after<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+fn check_no_record_after(
+    pgftl: &mut PageFtl,
     segment: usize,
     start: usize,
     base_seq: u64,
@@ -101,8 +101,8 @@ fn check_no_record_after<B: DeviceBackend>(
     Ok(())
 }
 
-fn read_checkpoint_body<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+fn read_checkpoint_body(
+    pgftl: &mut PageFtl,
     slot_start: usize,
     slot_segments: usize,
     pages: usize,
@@ -130,8 +130,8 @@ fn read_checkpoint_body<B: DeviceBackend>(
     Ok((body.len() == body_len).then_some(body))
 }
 
-fn read_checkpoint<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+fn read_checkpoint(
+    pgftl: &mut PageFtl,
     slot: usize,
     slot_start: usize,
     slot_segments: usize,
@@ -204,10 +204,7 @@ struct CheckpointSelection {
     invalid: Option<io::Error>,
 }
 
-fn load_checkpoints<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    layout: &Layout,
-) -> io::Result<CheckpointSelection> {
+fn load_checkpoints(pgftl: &mut PageFtl, layout: &Layout) -> io::Result<CheckpointSelection> {
     layout.checkpoint_slots.iter().enumerate().try_fold(
         CheckpointSelection {
             selected: None,
@@ -327,10 +324,7 @@ impl RecoveryState {
         Ok(())
     }
 
-    fn resolve_pending_erases<B: DeviceBackend>(
-        &mut self,
-        pgftl: &mut PageFtl<B>,
-    ) -> io::Result<()> {
+    fn resolve_pending_erases(&mut self, pgftl: &mut PageFtl) -> io::Result<()> {
         let pending: Vec<usize> = self
             .pending
             .iter()
@@ -352,7 +346,7 @@ impl RecoveryState {
         })
     }
 
-    fn install_into<B: DeviceBackend>(&mut self, pgftl: &mut PageFtl<B>) -> io::Result<()> {
+    fn install_into(&mut self, pgftl: &mut PageFtl) -> io::Result<()> {
         let user = self.used.len();
         let pages = self.pages;
         pgftl.trans_map = core::mem::take(&mut self.trans_map);
@@ -496,8 +490,8 @@ impl ReplayResult {
     }
 }
 
-fn replay_records<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+fn replay_records(
+    pgftl: &mut PageFtl,
     layout: &Layout,
     recovery: &mut RecoveryState,
 ) -> io::Result<ReplayResult> {

@@ -69,13 +69,13 @@ the raw pointer and converts the C arguments into a slice and
 
 ### 2.2 FTL layer
 
-`src/ftl/mod.rs` defines the generic `PageFtl<B: DeviceBackend>`. Its fields
-are the L2P table, segments, allocation cursor, collector queue, reserved
-segment count, journal state and the owned `Option<Device<B>>`. It also owns
-the `Arc<Mutex<()>>` shared with the flash handle so the collector thread and
-C callbacks serialize on the same lock.
+`src/ftl/mod.rs` defines the `PageFtl` structure. Its fields are the L2P table,
+segments, allocation cursor, collector queue, reserved segment count, journal
+state and the owned `Option<Device>`. It also owns the `Arc<Mutex<()>>` shared
+with the flash handle so the collector thread and C callbacks serialize on the
+same lock.
 
-`src/ftl/page_interface.rs` implements `Ftl for PageFtl<B>` and provides the
+`src/ftl/page_interface.rs` implements `Ftl for PageFtl` and provides the
 backend factory. A read or write splits the caller's slice into one
 `PageRequest` per page touched. `PageRequest` borrows the payload rather than
 carrying a raw C pointer.
@@ -84,7 +84,7 @@ carrying a raw C pointer.
 `page_write`, `page_gc` and `page_map` implement the data paths and segment
 collection. `journal` owns the on-device record framing, checkpoint slots,
 replay and compaction. The collector thread holds a `Send` wrapper over the
-FTL pointer and takes the same lock through `PageFtlLock<B>`.
+FTL pointer and takes the same lock through `PageFtlLock`.
 
 ### 2.3 Device layer
 
@@ -92,8 +92,8 @@ FTL pointer and takes the same lock through `PageFtlLock<B>`.
 `open`, `write`, `read`, `erase`, `close` and a default `flush`. Methods take
 `&mut self` and safe values: `Board`, `device_address` and byte slices.
 
-`Board` owns the geometry and bad-segment bitmap. `Device<B>` owns a `Board`
-and one `B: DeviceBackend`, and implements the error mapping used by the FTL:
+`Board` owns the geometry and bad-segment bitmap. `Device` owns a `Board` and
+one boxed `DeviceBackend`, and implements the error mapping used by the FTL:
 negative backend results become negated errno values, short writes become
 `EIO`, and non-negative non-zero erase or flush status becomes `EIO`.
 
@@ -118,9 +118,9 @@ between layers.
   handle intact for a retry.
 - `FlashHandle` owns the flash allocation, the lock and the boxed FTL.
   `FlashHandle` callbacks lock the same mutex and borrow the FTL.
-- `PageFtl<B>` owns `Device<B>`. `Device<B>` owns `Board` and the backend.
+- `PageFtl` owns `Device`. `Device` owns `Board` and the boxed backend.
   Dropping the page FTL drops the backend and its buffers.
-- `PageFtlLock<B>` takes the shared mutex and hands out `&mut PageFtl<B>` for
+- `PageFtlLock` takes the shared mutex and hands out `&mut PageFtl` for
   one collector pass. The collector stops and joins during `close`.
 - The BlueDBM backend keeps its erase counters in a never-freed allocation
   because libmemio can report an erase completion after close. Page I/O uses a
@@ -159,7 +159,7 @@ Inside the crate the remaining crossings are:
   `FLASH_OPS` and the `shim_*` callbacks convert between C pointers and the
   safe `Ftl` trait. `flash_total_size` is a Rust-only helper for `nbd-ftl`.
 - `src/ftl/page_interface.rs`: `init_module` selects a concrete
-  `PageFtl<B>` and returns `Box<dyn Ftl>`. The trait implementation receives
+  `PageFtl` and returns `Box<dyn Ftl>`. The trait implementation receives
   slices and `Option<&CStr>`, not C pointers.
 - `src/device/mod.rs` and the backends: no C symbols. Unsafe blocks are limited
   to the external libzbd, libmemio, libnand and syscall bindings and to the
@@ -175,27 +175,27 @@ real C table through `flash->f_op`.
 1. The C caller invokes `flash->f_op->read`.
 2. `flash::shim_read` validates the pointer and offset, builds a mutable slice,
    locks the handle and calls `Ftl::read`.
-3. `PageFtl<B>::read` splits the slice into one `PageRequest` per page and calls
+3. `PageFtl::read` splits the slice into one `PageRequest` per page and calls
    `page_core::submit_request`.
 4. `page_read::read_page` resolves the LPN, looks up `trans_map`, rejects an
    out-of-range LPN or page overflow, zero fills an unmapped page, and reads a
-   mapped page through `Device<B>::read_page`.
-5. `Device<B>` calls `B::read`, converts a negative result to an errno and
-   returns the result to the FTL.
+   mapped page through `Device::read_page`.
+5. `Device` calls the boxed backend's `read`, converts a negative result to an
+   errno and returns the result to the FTL.
 
 A whole-page read hands the caller's slice directly to the backend. A partial
 read stages the page in a scratch `Vec` and copies the requested subrange.
 
 ## 6. Write path
 
-1. `PageFtl<B>::write` splits the slice, builds `PageRequest`s and calls
+1. `PageFtl::write` splits the slice, builds `PageRequest`s and calls
    `page_core::submit_request`.
 2. `page_write::write_page` validates the LPN and page bounds, allocates a free
    physical page through `page_map::get_free_page`, and for an already mapped
    LPN reads the old page into a reusable buffer.
 3. The new bytes are spliced into the whole-page buffer. A whole-page request
    uses the caller's slice directly.
-4. `Device<B>::write_page` calls the backend and maps a short write to `EIO`.
+4. `Device::write_page` calls the backend and maps a short write to `EIO`.
 5. `update_metadata` invalidates the old mapping, appends the LPN to the new
    segment list and updates the L2P table through `page_map::update_map`.
 6. The write path appends a claim record before programming the page, flushes
@@ -214,7 +214,7 @@ GC bit, then records erase done. Recovery repeats an interrupted erase before
 installing the mapping.
 
 The collector thread sleeps for `PAGE_FTL_GC_RATIO` intervals, checks the
-per-FTL stop set, takes `PageFtlLock<B>`, and calls `gc_pass` while free pages
+per-FTL stop set, takes `PageFtlLock`, and calls `gc_pass` while free pages
 are under `PAGE_FTL_GC_THRESHOLD`. `PAGE_FTL_IOCTL_TRIM` drives
 `page_gc::gc_from_list` directly under the same lock.
 

@@ -21,7 +21,7 @@
 
 use std::io;
 
-use crate::device::{device_address, DeviceBackend};
+use crate::device::device_address;
 use crate::ftl::PageFtl;
 use crate::pr_err;
 
@@ -68,7 +68,7 @@ pub(crate) struct JournalState {
 }
 
 /// Mark the attached journal unusable for further mutation.
-pub(crate) fn mark_broken<B: DeviceBackend>(pgftl: &mut PageFtl<B>) {
+pub(crate) fn mark_broken(pgftl: &mut PageFtl) {
     if let Some(journal) = pgftl.journal.as_mut() {
         journal.broken = true;
     }
@@ -79,7 +79,7 @@ pub(crate) fn mark_broken<B: DeviceBackend>(pgftl: &mut PageFtl<B>) {
 ///
 /// # Errors
 /// Returns the backend's flush error or `EIO` when the device is not open.
-pub(crate) fn flush_journal<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<()> {
+pub(crate) fn flush_journal(pgftl: &mut PageFtl) -> io::Result<()> {
     if pgftl.journal.is_none() {
         return Ok(());
     }
@@ -105,15 +105,13 @@ pub(crate) fn reserved_segments(
 /// # Errors
 /// `EINVAL` for unsupported format or geometry and `EIO` for a failed device
 /// read or corrupt durable state. A fresh erased device opens empty.
-pub(crate) fn recover<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-) -> io::Result<Option<JournalState>> {
+pub(crate) fn recover(pgftl: &mut PageFtl) -> io::Result<Option<JournalState>> {
     recovery::recover(pgftl).map(Some)
 }
 
 /// Write a checkpoint covering the current in-memory state to the inactive
 /// slot, then erase and reset the journal.
-pub(crate) fn compact<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<()> {
+pub(crate) fn compact(pgftl: &mut PageFtl) -> io::Result<()> {
     let result = write::compact_inner(pgftl);
     if result.is_err() {
         mark_broken(pgftl);
@@ -124,11 +122,7 @@ pub(crate) fn compact<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<()
 /// Append one journal record and flush it. A failure marks the journal broken
 /// so an in-memory state with an unknown durable tail is not used again. A
 /// directly built test FTL without a journal treats this as a no-op.
-pub(crate) fn append<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    kind: u32,
-    payload: &[u8],
-) -> io::Result<()> {
+pub(crate) fn append(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io::Result<()> {
     if pgftl.journal.is_none() {
         return Ok(());
     }
@@ -143,10 +137,7 @@ pub(crate) fn append<B: DeviceBackend>(
 ///
 /// # Errors
 /// Returns a journal append or checkpoint error.
-pub(crate) fn append_claim<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    paddr: device_address,
-) -> io::Result<()> {
+pub(crate) fn append_claim(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
     write::append_claim(pgftl, paddr)
 }
 
@@ -155,8 +146,8 @@ pub(crate) fn append_claim<B: DeviceBackend>(
 /// # Errors
 /// Returns `EINVAL` when the LPN does not fit `u32`, or a journal append
 /// error.
-pub(crate) fn append_commit<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+pub(crate) fn append_commit(
+    pgftl: &mut PageFtl,
     lpn: usize,
     paddr: device_address,
 ) -> io::Result<()> {
@@ -168,10 +159,7 @@ pub(crate) fn append_commit<B: DeviceBackend>(
 /// # Errors
 /// Returns `EINVAL` when the segment does not fit `u32`, or a journal append
 /// error.
-pub(crate) fn append_erase_begin<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    segnum: usize,
-) -> io::Result<()> {
+pub(crate) fn append_erase_begin(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     write::append_erase_begin(pgftl, segnum)
 }
 
@@ -180,10 +168,7 @@ pub(crate) fn append_erase_begin<B: DeviceBackend>(
 /// # Errors
 /// Returns `EINVAL` when the segment does not fit `u32`, or a journal append
 /// error.
-pub(crate) fn append_erase_done<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    segnum: usize,
-) -> io::Result<()> {
+pub(crate) fn append_erase_done(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     write::append_erase_done(pgftl, segnum)
 }
 
@@ -206,7 +191,7 @@ mod tests {
     const FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
 
     struct Harness {
-        pgftl: Box<PageFtl<TestFlash>>,
+        pgftl: Box<PageFtl>,
     }
 
     impl Harness {
@@ -632,7 +617,7 @@ mod tests {
             }
         }
 
-        fn open_file(name: &CString) -> Box<PageFtl<FileDevice>> {
+        fn open_file(name: &CString) -> Box<PageFtl> {
             let mut pgftl = Box::new(PageFtl::new());
             pgftl.install_device(Device::new(FileDevice::new()));
             // SAFETY: `pgftl` is live and unmoved for the call.

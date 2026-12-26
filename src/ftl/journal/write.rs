@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::device::{device_address, DeviceBackend};
+use crate::device::device_address;
 use crate::ftl::PageFtl;
 
 use super::codec::{encode_record, invalid_format, CheckpointBody, CheckpointHeader};
@@ -8,8 +8,8 @@ use super::layout::slot_location;
 use super::storage::{erase_segment, flush_device, write_page};
 use super::{CHECKPOINT_HEADER_BYTES, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN, KIND_ERASE_DONE};
 
-fn write_checkpoint<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+fn write_checkpoint(
+    pgftl: &mut PageFtl,
     slot_start: usize,
     slot_segments: usize,
     generation: u64,
@@ -63,7 +63,7 @@ fn write_checkpoint<B: DeviceBackend>(
     Ok(())
 }
 
-pub(super) fn compact_inner<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<()> {
+pub(super) fn compact_inner(pgftl: &mut PageFtl) -> io::Result<()> {
     let pages = pgftl.dev().pages_per_segment();
     let (checkpoint_slots, slot_segments, journal_segment, active_slot, generation, last_seq) = {
         let journal = pgftl
@@ -105,11 +105,7 @@ pub(super) fn compact_inner<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Res
     result
 }
 
-pub(super) fn append_inner<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    kind: u32,
-    payload: &[u8],
-) -> io::Result<()> {
+pub(super) fn append_inner(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io::Result<()> {
     let pages = pgftl.dev().pages_per_segment();
     let page_size = pgftl.dev().page_size();
     let needs_compact = {
@@ -157,15 +153,12 @@ pub(super) fn append_inner<B: DeviceBackend>(
     Ok(())
 }
 
-pub(super) fn append_claim<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    paddr: device_address,
-) -> io::Result<()> {
+pub(super) fn append_claim(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
     super::append(pgftl, KIND_CLAIM, &paddr.lpn.to_le_bytes())
 }
 
-pub(super) fn append_commit<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+pub(super) fn append_commit(
+    pgftl: &mut PageFtl,
     lpn: usize,
     paddr: device_address,
 ) -> io::Result<()> {
@@ -178,18 +171,12 @@ pub(super) fn append_commit<B: DeviceBackend>(
     super::append(pgftl, KIND_COMMIT, &payload)
 }
 
-pub(super) fn append_erase_begin<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    segnum: usize,
-) -> io::Result<()> {
+pub(super) fn append_erase_begin(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     let segnum = u32::try_from(segnum).map_err(|_| invalid_format())?;
     super::append(pgftl, KIND_ERASE_BEGIN, &segnum.to_le_bytes())
 }
 
-pub(super) fn append_erase_done<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    segnum: usize,
-) -> io::Result<()> {
+pub(super) fn append_erase_done(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     let segnum = u32::try_from(segnum).map_err(|_| invalid_format())?;
     super::append(pgftl, KIND_ERASE_DONE, &segnum.to_le_bytes())
 }

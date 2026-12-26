@@ -714,7 +714,7 @@ mod tests {
         }
     }
 
-    fn configured_backend() -> (Bluedbm, Device<Bluedbm>) {
+    fn configured_backend() -> (Bluedbm, Device) {
         let backend = Bluedbm::with_api(fake_api());
         let mut dev = Device::new(Bluedbm::with_api(fake_api()));
         dev.open(None, libc::O_CREAT | libc::O_RDWR)

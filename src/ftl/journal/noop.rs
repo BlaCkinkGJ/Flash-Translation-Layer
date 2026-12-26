@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::device::{device_address, DeviceBackend};
+use crate::device::device_address;
 use crate::ftl::PageFtl;
 
 /// State type kept for the shared [`crate::ftl::PageFtl`] layout.
@@ -15,7 +15,7 @@ pub(crate) struct JournalState {
 #[cfg(test)]
 pub(crate) const RESERVED_SEGMENTS: usize = 0;
 
-pub(crate) fn flush_journal<B: DeviceBackend>(_pgftl: &mut PageFtl<B>) -> io::Result<()> {
+pub(crate) fn flush_journal(_pgftl: &mut PageFtl) -> io::Result<()> {
     Ok(())
 }
 
@@ -27,41 +27,30 @@ pub(crate) fn reserved_segments(
     Some(0)
 }
 
-pub(crate) fn recover<B: DeviceBackend>(
-    _pgftl: &mut PageFtl<B>,
-) -> io::Result<Option<JournalState>> {
+pub(crate) fn recover(_pgftl: &mut PageFtl) -> io::Result<Option<JournalState>> {
     Ok(None)
 }
 
-pub(crate) fn compact<B: DeviceBackend>(_pgftl: &mut PageFtl<B>) -> io::Result<()> {
+pub(crate) fn compact(_pgftl: &mut PageFtl) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn append_claim<B: DeviceBackend>(
-    _pgftl: &mut PageFtl<B>,
-    _paddr: device_address,
-) -> io::Result<()> {
+pub(crate) fn append_claim(_pgftl: &mut PageFtl, _paddr: device_address) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn append_commit<B: DeviceBackend>(
-    _pgftl: &mut PageFtl<B>,
+pub(crate) fn append_commit(
+    _pgftl: &mut PageFtl,
     _lpn: usize,
     _paddr: device_address,
 ) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn append_erase_begin<B: DeviceBackend>(
-    _pgftl: &mut PageFtl<B>,
-    _segnum: usize,
-) -> io::Result<()> {
+pub(crate) fn append_erase_begin(_pgftl: &mut PageFtl, _segnum: usize) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn append_erase_done<B: DeviceBackend>(
-    _pgftl: &mut PageFtl<B>,
-    _segnum: usize,
-) -> io::Result<()> {
+pub(crate) fn append_erase_done(_pgftl: &mut PageFtl, _segnum: usize) -> io::Result<()> {
     Ok(())
 }

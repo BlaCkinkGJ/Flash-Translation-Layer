@@ -1,14 +1,14 @@
 use std::io;
 
-use crate::device::{device_address, DeviceBackend};
+use crate::device::device_address;
 use crate::ftl::PageFtl;
 
 fn page_address(segment: usize, page: usize) -> device_address {
     device_address::from_segment_page(segment as u16, page as u32)
 }
 
-pub(super) fn read_page<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+pub(super) fn read_page(
+    pgftl: &mut PageFtl,
     segment: usize,
     page: usize,
     buf: &mut [u8],
@@ -20,8 +20,8 @@ pub(super) fn read_page<B: DeviceBackend>(
     pgftl.dev_mut().read_page(page_address(segment, page), buf)
 }
 
-pub(super) fn write_page<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+pub(super) fn write_page(
+    pgftl: &mut PageFtl,
     segment: usize,
     page: usize,
     data: &[u8],
@@ -35,10 +35,7 @@ pub(super) fn write_page<B: DeviceBackend>(
         .write_page(page_address(segment, page), data)
 }
 
-pub(super) fn erase_segment<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    segment: usize,
-) -> io::Result<()> {
+pub(super) fn erase_segment(pgftl: &mut PageFtl, segment: usize) -> io::Result<()> {
     pgftl
         .dev_mut()
         .erase_segment(device_address::from_segment_page(segment as u16, 0))
@@ -48,6 +45,6 @@ pub(super) fn erase_segment<B: DeviceBackend>(
 ///
 /// # Errors
 /// Returns the backend's flush error or `EIO` when the device is not open.
-pub(super) fn flush_device<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<()> {
+pub(super) fn flush_device(pgftl: &mut PageFtl) -> io::Result<()> {
     pgftl.dev_mut().flush()
 }

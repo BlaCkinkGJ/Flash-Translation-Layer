@@ -155,7 +155,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
 
-    fn opened(nr_segments: usize) -> Device<Ramdisk> {
+    fn opened(nr_segments: usize) -> Device {
         let mut dev = Device::new(Ramdisk::new());
         dev.open(None, libc::O_CREAT | libc::O_RDWR)
             .expect("ramdisk open");

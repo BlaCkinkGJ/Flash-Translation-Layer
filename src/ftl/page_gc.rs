@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use std::io;
 
 use crate::bits;
-use crate::device::{device_address, DeviceBackend, DeviceDirection};
+use crate::device::{device_address, DeviceDirection};
 use crate::ftl::journal;
 use crate::ftl::page_core;
 use crate::ftl::page_read;
@@ -18,7 +18,7 @@ use crate::{pr_debug, pr_err};
 
 /// Sort the GC list, unlink its head and pin the victim's free page count to
 /// zero so the copy cannot allocate back into it.
-fn pick_gc_target<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> Option<usize> {
+fn pick_gc_target(pgftl: &mut PageFtl) -> Option<usize> {
     if pgftl.gc_list.is_empty() {
         return None;
     }
@@ -42,10 +42,7 @@ fn pick_gc_target<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> Option<usize> {
 }
 
 /// Erase the segment holding `paddr`.
-fn segment_erase<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    paddr: device_address,
-) -> io::Result<()> {
+fn segment_erase(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
     pgftl.dev_mut().erase_segment(paddr).inspect_err(|err| {
         pr_err!(
             "erase error detected(errno: {})",
@@ -55,7 +52,7 @@ fn segment_erase<B: DeviceBackend>(
 }
 
 /// Read the whole page `lpn` is mapped to.
-fn read_valid_page<B: DeviceBackend>(pgftl: &mut PageFtl<B>, lpn: usize) -> io::Result<Vec<u8>> {
+fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     let page_size = pgftl.dev().page_size();
     let mut buffer = vec![0u8; page_size];
     let mut request = PageRequest::new(DeviceDirection::Read, lpn * page_size, &mut buffer);
@@ -75,11 +72,7 @@ fn read_valid_page<B: DeviceBackend>(pgftl: &mut PageFtl<B>, lpn: usize) -> io::
 }
 
 /// Write `buffer` to a fresh page as `lpn`.
-fn write_valid_page<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    lpn: usize,
-    buffer: &mut [u8],
-) -> io::Result<()> {
+fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
     let data = &mut buffer[..page_size];
     let mut request = PageRequest::new(DeviceDirection::Write, lpn * page_size, data);
@@ -99,7 +92,7 @@ fn write_valid_page<B: DeviceBackend>(
 }
 
 /// Move every valid page of `segnum` to a free page elsewhere.
-fn valid_page_copy<B: DeviceBackend>(pgftl: &mut PageFtl<B>, segnum: usize) -> io::Result<()> {
+fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     while let Some(&lpn) = pgftl.segments[segnum].lpn_list.last() {
         let mut buffer = match read_valid_page(pgftl, lpn) {
             Ok(buffer) => buffer,
@@ -122,7 +115,7 @@ fn valid_page_copy<B: DeviceBackend>(pgftl: &mut PageFtl<B>, segnum: usize) -> i
 /// # Errors
 /// The copy's error when a valid page cannot be relocated, then the erase's
 /// error. Both leave the victim unlinked and its GC bit set.
-pub fn do_gc<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<()> {
+pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
     let Some(segnum) = pick_gc_target(pgftl) else {
         pr_debug!("gc target segment doesn't exist");
         return Ok(());
@@ -154,8 +147,8 @@ pub fn do_gc<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<()> {
 ///
 /// # Errors
 /// The dispatch error, unchanged.
-pub fn gc_from_list<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
+pub fn gc_from_list(
+    pgftl: &mut PageFtl,
     request: &mut PageRequest,
     gc_ratio: f64,
 ) -> io::Result<isize> {

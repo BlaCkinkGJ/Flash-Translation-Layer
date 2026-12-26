@@ -344,18 +344,19 @@ pub trait DeviceBackend: 'static {
     }
 }
 
-/// Generic device wrapper around one backend and its geometry.
-pub struct Device<B: DeviceBackend> {
+/// Device wrapper around one backend and its geometry.
+pub struct Device {
     board: Board,
-    backend: B,
+    backend: Box<dyn DeviceBackend>,
 }
 
-impl<B: DeviceBackend> Device<B> {
+impl Device {
     /// Build a device around `backend`.
-    pub fn new(backend: B) -> Self {
+    #[must_use]
+    pub fn new<B: DeviceBackend>(backend: B) -> Self {
         Self {
             board: Board::default(),
-            backend,
+            backend: Box::new(backend),
         }
     }
 

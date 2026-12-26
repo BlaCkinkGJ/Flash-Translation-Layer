@@ -14,7 +14,7 @@ use core::sync::atomic::Ordering;
 use std::io;
 
 use crate::bits;
-use crate::device::{device_address, DeviceBackend, DeviceDirection, PADDR_EMPTY};
+use crate::device::{device_address, DeviceDirection, PADDR_EMPTY};
 use crate::ftl::journal;
 use crate::ftl::page_map;
 use crate::ftl::page_read;
@@ -39,7 +39,7 @@ fn return_page_buffer(buffer: Vec<u8>) {
 
 /// Drop the mapping of `lpn`, unlink it from its segment and queue that
 /// segment for GC once it has no free page left.
-fn invalidate<B: DeviceBackend>(pgftl: &mut PageFtl<B>, lpn: usize) {
+fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
     let paddr = device_address::from(pgftl.trans_map[lpn]);
     let segnum = paddr.block() as usize;
     let segment = &mut pgftl.segments[segnum];
@@ -58,11 +58,7 @@ fn invalidate<B: DeviceBackend>(pgftl: &mut PageFtl<B>, lpn: usize) {
 }
 
 /// Fill `buffer` with the page `lpn` is currently mapped to.
-fn read_for_overwrite<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    lpn: usize,
-    buffer: &mut [u8],
-) -> io::Result<()> {
+fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
     let mut read_request = PageRequest::new(DeviceDirection::Read, lpn * page_size, buffer);
     if page_read::read_page(pgftl, &mut read_request).is_err() {
@@ -72,7 +68,7 @@ fn read_for_overwrite<B: DeviceBackend>(
     Ok(())
 }
 
-fn update_metadata<B: DeviceBackend>(pgftl: &mut PageFtl<B>, paddr: device_address, sector: usize) {
+fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
     let lpn = pgftl.lpn(sector);
     if pgftl.trans_map[lpn] != PADDR_EMPTY {
         invalidate(pgftl, lpn);
@@ -99,10 +95,7 @@ fn update_metadata<B: DeviceBackend>(pgftl: &mut PageFtl<B>, paddr: device_addre
 ///
 /// # Panics
 /// When the FTL has no backing device.
-pub fn write_page<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    request: &mut PageRequest,
-) -> io::Result<usize> {
+pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<usize> {
     let page_size = pgftl.dev().page_size();
     let write_size = request.data_len();
     let sector = request.sector();

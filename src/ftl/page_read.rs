@@ -8,7 +8,7 @@
 
 use std::io;
 
-use crate::device::{device_address, DeviceBackend, PADDR_EMPTY};
+use crate::device::{device_address, PADDR_EMPTY};
 use crate::ftl::{PageFtl, PageRequest};
 use crate::{pr_err, pr_warn};
 
@@ -24,10 +24,7 @@ use crate::{pr_err, pr_warn};
 ///
 /// # Panics
 /// When the FTL has no backing device.
-pub fn read_page<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    request: &mut PageRequest,
-) -> io::Result<usize> {
+pub fn read_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<usize> {
     let page_size = pgftl.dev().page_size();
     let lpn = pgftl.lpn(request.sector());
     let offset = pgftl.page_offset(request.sector());
@@ -83,13 +80,15 @@ pub fn read_page<B: DeviceBackend>(
 mod tests {
     use super::*;
     use crate::device::ramdisk::Ramdisk;
-    use crate::device::{Board, Device, DeviceDirection, Geometry, DEVICE_PAGE_SIZE};
+    use crate::device::{
+        Board, Device, DeviceBackend, DeviceDirection, Geometry, DEVICE_PAGE_SIZE,
+    };
     use crate::ftl::page_map;
     use core::ffi::c_int;
     use std::ffi::CStr;
 
     struct Fixture {
-        pgftl: PageFtl<Ramdisk>,
+        pgftl: PageFtl,
     }
 
     impl Fixture {

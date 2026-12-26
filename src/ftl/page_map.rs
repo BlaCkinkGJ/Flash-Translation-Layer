@@ -2,14 +2,13 @@
 //!
 //! [`get_free_page`] hands out a physical page for the next write using the
 //! round-robin cursor and first-zero-bit scan. [`update_map`] writes one L2P
-//! entry. Both work on the generic [`PageFtl`] and the safe [`crate::device`]
-//! layer.
+//! entry. Both work on [`PageFtl`] and the safe [`crate::device`] layer.
 
 use core::sync::atomic::Ordering;
 use std::io;
 
 use crate::bits;
-use crate::device::{device_address, DeviceBackend};
+use crate::device::device_address;
 use crate::ftl::PageFtl;
 use crate::{pr_err, pr_warn};
 
@@ -19,7 +18,7 @@ use crate::{pr_err, pr_warn};
 /// segments and segments with no free pages, then returns the first zero bit in
 /// the chosen segment's `use_bits`, marks it used, decrements `nr_free_pages`,
 /// increments `nr_valid_pages` and advances `alloc_segnum`.
-pub fn get_free_page<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> Option<device_address> {
+pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
     if pgftl.segments.is_empty() {
         pr_err!("fatal error detected: segment array is NULL");
         return None;
@@ -78,11 +77,7 @@ pub fn get_free_page<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> Option<device_
 ///
 /// # Errors
 /// Returns `EINVAL` when the logical page number would run past the L2P table.
-pub fn update_map<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    sector: usize,
-    ppn: u32,
-) -> io::Result<()> {
+pub fn update_map(pgftl: &mut PageFtl, sector: usize, ppn: u32) -> io::Result<()> {
     let lpn = pgftl.lpn(sector) as u64;
     let map_size = pgftl.map_entries() as u64;
     if lpn >= map_size {
@@ -110,7 +105,7 @@ mod tests {
     const PAGES_PER_SEGMENT: usize = 16;
 
     struct Fixture {
-        pgftl: PageFtl<Ramdisk>,
+        pgftl: PageFtl,
     }
 
     impl Fixture {

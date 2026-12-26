@@ -114,7 +114,7 @@ fn narrow_geometry(nr_segments: usize, pages_per_segment: usize) -> Geometry {
 /// A ramdisk device plus the page FTL state the page paths need.
 pub struct Fixture {
     /// The FTL's L2P table, segment array, bitmaps and GC bookkeeping.
-    pub pgftl: Box<PageFtl<TestBackend>>,
+    pub pgftl: Box<PageFtl>,
     /// Failure switches for the test backend.
     pub faults: Arc<TestFaults>,
 }
@@ -206,7 +206,7 @@ impl Fixture {
 
 /// A ramdisk device plus an unopened [`PageFtl`] for lifecycle tests.
 pub struct CoreFixture {
-    pub pgftl: Box<PageFtl<TestBackend>>,
+    pub pgftl: Box<PageFtl>,
     pub faults: Arc<TestFaults>,
 }
 

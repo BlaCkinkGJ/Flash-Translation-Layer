@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io;
 
 use crate::crc32;
-use crate::device::{device_address, DeviceBackend, PADDR_EMPTY};
+use crate::device::{device_address, PADDR_EMPTY};
 use crate::ftl::PageFtl;
 
 use super::{
@@ -114,12 +114,7 @@ impl CheckpointHeader {
         }))
     }
 
-    pub(super) fn new<B: DeviceBackend>(
-        pgftl: &PageFtl<B>,
-        generation: u64,
-        end_seq: u64,
-        body_len: usize,
-    ) -> Self {
+    pub(super) fn new(pgftl: &PageFtl, generation: u64, end_seq: u64, body_len: usize) -> Self {
         Self {
             generation,
             end_seq,

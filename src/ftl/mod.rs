@@ -1,6 +1,6 @@
 //! Page-mapping FTL types.
 //!
-//! [`PageFtl<B>`](PageFtl) owns a [`crate::device::Device`] over one
+//! [`PageFtl`] owns a [`crate::device::Device`] over one
 //! [`crate::device::DeviceBackend`] and implements the flash-level `Ftl` trait
 //! in [`page_interface`]. C reaches it only through the flash handle, whose
 //! callback shims convert raw arguments before calling the trait.
@@ -20,9 +20,9 @@
 //!   caller. The `Mutex<()>` below is the port's only lock and serializes every
 //!   entry point.
 //! - The flash handle owns the lock shared with the FTL and its collector
-//!   thread. [`PageFtlLock`] takes that lock and hands out `&mut PageFtl<B>` for
+//!   thread. [`PageFtlLock`] takes that lock and hands out `&mut PageFtl` for
 //!   the collector pass, while the flash callback holds the same lock and
-//!   passes `&mut PageFtl<B>` to the trait methods. C's `gc_mutex` is dropped.
+//!   passes `&mut PageFtl` to the trait methods. C's `gc_mutex` is dropped.
 //! - The one global lock stays, and serial throughput is its intended ceiling
 //!   (Issue #164). Its handoff spins on `try_lock` before parking so short
 //!   critical sections avoid a wakeup.
@@ -224,7 +224,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
-use crate::device::{Device, DeviceBackend};
+use crate::device::Device;
 use crate::pr_warn;
 
 #[cfg(not(feature = "no-journal"))]
@@ -319,7 +319,7 @@ impl PageFtlSegment {
 /// `lock` is the lock [`PageFtlLock`] takes and `gc_thread` the collector's
 /// [`JoinHandle`]. See the deviations in [`crate::ftl`] for C's `gc_mutex` and
 /// rwlocks. The journal and checkpoint state live in the journal field.
-pub struct PageFtl<B: DeviceBackend> {
+pub struct PageFtl {
     /// One `u32` physical address per logical page, [`crate::device::PADDR_EMPTY`] when free.
     pub trans_map: Vec<u32>,
     /// Round-robin cursor for the next segment allocation.
@@ -327,7 +327,7 @@ pub struct PageFtl<B: DeviceBackend> {
     /// One segment (block) per entry.
     pub segments: Vec<PageFtlSegment>,
     /// Backing device, owned by the FTL for its whole lifetime.
-    pub(crate) dev: Option<Device<B>>,
+    pub(crate) dev: Option<Device>,
     /// Lock shared with the flash handle and the collector thread.
     pub(crate) lock: Arc<Mutex<()>>,
     /// C's `pgftl->gc_thread`, the handle [`page_core::close`] joins. `None`
@@ -347,11 +347,11 @@ pub struct PageFtl<B: DeviceBackend> {
     pub(crate) journal: Option<journal::JournalState>,
 }
 
-impl<B: DeviceBackend> PageFtl<B> {
+impl PageFtl {
     /// An FTL with no buffers, no device and an unsynchronized lock value.
     /// [`page_core::open`] and the test fixtures build from here.
     #[must_use]
-    pub fn new() -> PageFtl<B> {
+    pub fn new() -> PageFtl {
         PageFtl {
             trans_map: Vec::new(),
             alloc_segnum: 0,
@@ -368,7 +368,7 @@ impl<B: DeviceBackend> PageFtl<B> {
     }
 
     /// Install the owned backing device.
-    pub fn install_device(&mut self, dev: Device<B>) {
+    pub fn install_device(&mut self, dev: Device) {
         self.dev = Some(dev);
     }
 
@@ -380,12 +380,12 @@ impl<B: DeviceBackend> PageFtl<B> {
 
     /// Borrow the backing device. Panics when no device is installed.
     #[must_use]
-    pub(crate) fn dev(&self) -> &Device<B> {
+    pub(crate) fn dev(&self) -> &Device {
         self.dev.as_ref().expect("page FTL has no backing device")
     }
 
     /// Borrow the backing device mutably.
-    pub(crate) fn dev_mut(&mut self) -> &mut Device<B> {
+    pub(crate) fn dev_mut(&mut self) -> &mut Device {
         self.dev.as_mut().expect("page FTL has no backing device")
     }
 
@@ -447,7 +447,7 @@ impl<B: DeviceBackend> PageFtl<B> {
     }
 }
 
-impl<B: DeviceBackend> Default for PageFtl<B> {
+impl Default for PageFtl {
     fn default() -> Self {
         Self::new()
     }
@@ -467,19 +467,19 @@ impl<B: DeviceBackend> Default for PageFtl<B> {
 /// the join. The operations `open` runs before the collector exists take their
 /// borrow directly. The guard releases the mutex on drop, so it is held for
 /// the lock's whole life even though nothing reads it.
-pub struct PageFtlLock<'a, B: DeviceBackend> {
+pub struct PageFtlLock<'a> {
     _guard: MutexGuard<'a, ()>,
-    pgftl: &'a mut PageFtl<B>,
+    pgftl: &'a mut PageFtl,
 }
 
-impl<'a, B: DeviceBackend> PageFtlLock<'a, B> {
+impl<'a> PageFtlLock<'a> {
     /// Take the FTL's mutex and borrow the FTL behind it.
     ///
     /// # Safety
     /// `pgftl` is a live, opened FTL that no other thread holds the mutex of,
     /// and it stays alive and unmoved until the lock is dropped.
     #[must_use]
-    pub unsafe fn acquire(pgftl: *mut PageFtl<B>) -> PageFtlLock<'a, B> {
+    pub unsafe fn acquire(pgftl: *mut PageFtl) -> PageFtlLock<'a> {
         PageFtlLock {
             _guard: lock_recover(&(*pgftl).lock),
             pgftl: &mut *pgftl,
@@ -488,7 +488,7 @@ impl<'a, B: DeviceBackend> PageFtlLock<'a, B> {
 
     /// The FTL behind the lock.
     #[must_use]
-    pub fn get(&mut self) -> &mut PageFtl<B> {
+    pub fn get(&mut self) -> &mut PageFtl {
         self.pgftl
     }
 }

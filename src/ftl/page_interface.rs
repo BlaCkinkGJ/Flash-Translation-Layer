@@ -94,7 +94,7 @@ pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
     }
 }
 
-impl<B: DeviceBackend> Ftl for PageFtl<B> {
+impl Ftl for PageFtl {
     fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
         // SAFETY: the FTL lives in a stable box and the flash handle lock
         // serializes this open with other callers.

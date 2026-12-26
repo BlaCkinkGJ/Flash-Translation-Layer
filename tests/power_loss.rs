@@ -370,7 +370,7 @@ impl DeviceBackend for FileFlash {
 }
 
 struct Ftl {
-    pgftl: Box<PageFtl<FileFlash>>,
+    pgftl: Box<PageFtl>,
 }
 
 impl Ftl {

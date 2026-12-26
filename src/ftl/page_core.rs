@@ -27,7 +27,7 @@ use std::sync::{Mutex, MutexGuard};
 use crate::bits;
 #[cfg(test)]
 use crate::device::device_address;
-use crate::device::{DeviceBackend, DeviceDirection, PADDR_EMPTY};
+use crate::device::{DeviceDirection, PADDR_EMPTY};
 use crate::ftl::journal;
 use crate::ftl::page_gc;
 use crate::ftl::page_read;
@@ -99,7 +99,7 @@ fn alloc_bitmap(bits: usize) -> Option<Vec<u64>> {
 /// C's `page_ftl_segment_data_init` (`ftl/page/page-core.c:110`): reset a
 /// segment to empty: restore the free page count, clear the valid count and
 /// `use_bits`, and drop the LPN list.
-pub fn segment_data_init<B: DeviceBackend>(pgftl: &mut PageFtl<B>, segnum: usize) {
+pub fn segment_data_init(pgftl: &mut PageFtl, segnum: usize) {
     let pages_per_segment = pgftl.dev().pages_per_segment();
     let segment = &mut pgftl.segments[segnum];
 
@@ -117,7 +117,7 @@ pub fn segment_data_init<B: DeviceBackend>(pgftl: &mut PageFtl<B>, segnum: usize
 /// The array is a local until every bitmap is built. C assigns `pgftl->segments`
 /// only after the loop and leaks earlier bitmaps when a later one fails. A
 /// failing bitmap here drops the local array and the bitmaps built so far.
-fn init_segment<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> c_int {
+fn init_segment(pgftl: &mut PageFtl) -> c_int {
     let nr_segments = pgftl.dev().nr_segments();
     let pages_per_segment = pgftl.dev().pages_per_segment();
 
@@ -147,7 +147,7 @@ fn init_segment<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> c_int {
 
 /// C's `page_ftl_init_map` (`ftl/page/page-core.c:213`): allocate the L2P table
 /// and point every entry at [`PADDR_EMPTY`].
-fn init_map<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> c_int {
+fn init_map(pgftl: &mut PageFtl) -> c_int {
     let entries = pgftl.map_entries();
 
     let mut trans_map: Vec<u32> = Vec::new();
@@ -170,10 +170,7 @@ fn init_map<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> c_int {
 ///
 /// # Errors
 /// `EINVAL` for a flag C does not define, otherwise the dispatched path's error.
-pub fn submit_request<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    request: &mut PageRequest,
-) -> io::Result<isize> {
+pub fn submit_request(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<isize> {
     match request.direction() {
         Some(DeviceDirection::Write) => {
             page_write::write_page(pgftl, request).map(|len| len as isize)
@@ -191,7 +188,7 @@ pub fn submit_request<B: DeviceBackend>(
 /// [`PAGE_FTL_GC_THRESHOLD`] of the pages are free, otherwise collect up to
 /// [`PAGE_FTL_GC_RATIO`] of the segments. `page_ftl_do_gc` never reads its
 /// request, so this builds one per pass where C reused one.
-fn gc_pass<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<isize> {
+fn gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
     let total_pages = pgftl.user_segments() * pgftl.dev().pages_per_segment();
     let free_pages = pgftl.free_pages();
     if free_pages as f64 > total_pages as f64 * PAGE_FTL_GC_THRESHOLD {
@@ -206,7 +203,7 @@ fn gc_pass<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> io::Result<isize> {
 /// run one pass and stop when it fails. Returns whether the loop continues. The
 /// thread checks the exit request before taking the lock, so this runs only
 /// when no exit is asked.
-fn gc_thread_iteration<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> bool {
+fn gc_thread_iteration(pgftl: &mut PageFtl) -> bool {
     match gc_pass(pgftl) {
         Ok(_) => true,
         Err(err) => {
@@ -226,18 +223,18 @@ fn gc_thread_iteration<B: DeviceBackend>(pgftl: &mut PageFtl<B>) -> bool {
 /// pointer is wrapped. C passed the same pointer to `pthread_create` with no
 /// such bound. Safety follows C: the FTL stays alive and unmoved until the join
 /// in [`close`], and the collector touches nothing but it.
-struct GcThreadTarget<B: DeviceBackend>(*mut PageFtl<B>);
+struct GcThreadTarget(*mut PageFtl);
 
 // SAFETY: `open` spawns the thread over an FTL it holds alive until `close`
 // joins it, and `GcThreadTarget` is a plain pointer wrapper whose only
 // operation is to be moved into that thread.
-unsafe impl<B: DeviceBackend> Send for GcThreadTarget<B> {}
+unsafe impl Send for GcThreadTarget {}
 
 /// C's `page_ftl_gc_thread` (`ftl/page/page-core.c:33`): sleep, then run one
 /// [`gc_thread_iteration`] until the exit flag is raised or a pass fails. The
 /// target stays alive until the join in [`close`], the contract C's
 /// `pthread_create` relies on.
-fn gc_thread_main<B: DeviceBackend>(target: GcThreadTarget<B>) {
+fn gc_thread_main(target: GcThreadTarget) {
     let pgftl = target.0;
     assert!(!pgftl.is_null(), "the garbage collector has no page FTL");
     // No startup field read: `open` checked the device, and `close` may join
@@ -274,11 +271,7 @@ fn gc_thread_main<B: DeviceBackend>(target: GcThreadTarget<B>) {
 /// `pgftl` is a live, unmoved FTL with a device or `NULL`, `name` is `NULL` or
 /// a NUL terminated string, and the allocation stays alive and unmoved until
 /// [`close`] joins the collector this call spawns.
-pub unsafe fn open<B: DeviceBackend>(
-    pgftl: *mut PageFtl<B>,
-    name: Option<&CStr>,
-    flags: c_int,
-) -> c_int {
+pub unsafe fn open(pgftl: *mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     open_impl(pgftl, name, flags, true)
 }
 
@@ -289,8 +282,8 @@ pub unsafe fn open<B: DeviceBackend>(
 /// # Safety
 /// Same pointer and string contract as [`open`], without the thread lifetime.
 #[cfg(test)]
-pub(crate) unsafe fn open_without_collector<B: DeviceBackend>(
-    pgftl: *mut PageFtl<B>,
+pub(crate) unsafe fn open_without_collector(
+    pgftl: *mut PageFtl,
     name: Option<&CStr>,
     flags: c_int,
 ) -> c_int {
@@ -301,8 +294,8 @@ pub(crate) unsafe fn open_without_collector<B: DeviceBackend>(
 /// Same pointer and string contract as [`open`]. When `spawn_collector` is
 /// true, the allocation must stay alive and unmoved until [`close`] joins the
 /// collector.
-unsafe fn open_impl<B: DeviceBackend>(
-    pgftl: *mut PageFtl<B>,
+unsafe fn open_impl(
+    pgftl: *mut PageFtl,
     name: Option<&CStr>,
     flags: c_int,
     spawn_collector: bool,
@@ -348,11 +341,7 @@ unsafe fn open_impl<B: DeviceBackend>(
 /// # Safety
 /// `pgftl` is a live, unmoved FTL and `name` is `NULL` or a NUL terminated
 /// string.
-unsafe fn open_setup<B: DeviceBackend>(
-    pgftl: &mut PageFtl<B>,
-    name: Option<&CStr>,
-    flags: c_int,
-) -> c_int {
+unsafe fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     if !pgftl.has_device() {
         pr_err!("page FTL has no device");
         return -libc::EINVAL;
@@ -414,7 +403,7 @@ unsafe fn open_setup<B: DeviceBackend>(
 
 /// C's `open` exception path: release what the call allocated and report
 /// `err`.
-fn open_failed<B: DeviceBackend>(pgftl: *mut PageFtl<B>, err: c_int) -> c_int {
+fn open_failed(pgftl: *mut PageFtl, err: c_int) -> c_int {
     // SAFETY: `open` owns the live, unmoved FTL pointer and no collector exists
     // when setup fails, which is the contract `close` expects.
     let _ = unsafe { close(pgftl) };
@@ -433,7 +422,7 @@ fn open_failed<B: DeviceBackend>(pgftl: *mut PageFtl<B>, err: c_int) -> c_int {
 /// # Safety
 /// `pgftl` came from [`open`] or is an empty structure, no other caller uses
 /// it while this runs, and it stays alive and unmoved until the join ends.
-pub unsafe fn close<B: DeviceBackend>(pgftl: *mut PageFtl<B>) -> c_int {
+pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     let key = pgftl as usize;
     request_gc_stop(key);
 
@@ -490,15 +479,11 @@ pub unsafe fn close<B: DeviceBackend>(pgftl: *mut PageFtl<B>) -> c_int {
 mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
-    use crate::ftl::test_support::{CoreFixture, TestBackend};
+    use crate::ftl::test_support::CoreFixture;
     use core::ffi::c_char;
     use core::ptr;
 
-    unsafe fn open<B: DeviceBackend>(
-        pgftl: *mut PageFtl<B>,
-        name: *const c_char,
-        flags: c_int,
-    ) -> c_int {
+    unsafe fn open(pgftl: *mut PageFtl, name: *const c_char, flags: c_int) -> c_int {
         let name = if name.is_null() {
             None
         } else {
@@ -507,8 +492,8 @@ mod tests {
         super::open(pgftl, name, flags)
     }
 
-    unsafe fn open_without_collector<B: DeviceBackend>(
-        pgftl: *mut PageFtl<B>,
+    unsafe fn open_without_collector(
+        pgftl: *mut PageFtl,
         name: *const c_char,
         flags: c_int,
     ) -> c_int {
@@ -911,7 +896,7 @@ mod tests {
     #[test]
     fn unopened_ftls_are_rejected_or_noop() {
         let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        let mut bare: PageFtl<TestBackend> = PageFtl::new();
+        let mut bare: PageFtl = PageFtl::new();
 
         unsafe {
             assert_eq!(

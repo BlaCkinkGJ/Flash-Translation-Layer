@@ -58,7 +58,7 @@ asserted on both sides:
 mirrors in `src/flash.rs` and run under `make test`.
 
 Everything below the flash handle is a Rust type: `FlashHandle`, `Ftl`,
-`PageFtl<B>`, `Device<B>`, `Board`, `DeviceBackend`, `PageRequest`,
+`PageFtl`, `Device`, `Board`, `DeviceBackend`, `PageRequest`,
 `FileDevice`, the journal state and the backend structs. They carry no
 `repr(C)` and cross no C prototype. Journal and
 checkpoint persistence stays on the device, so it adds no host checkpoint path
@@ -76,7 +76,7 @@ and no C symbol.
 - `FlashHandle` owns the boxed flash allocation. Its first field is the
   `#[repr(C)] flash_device` C consumers receive. The allocation also owns the
   shared `Arc<Mutex<()>>` and the optional boxed `Ftl`.
-- `PageFtl<B>` owns `Device<B>`, which owns `Board` and one `DeviceBackend`.
+- `PageFtl` owns `Device`, which owns `Board` and one boxed `DeviceBackend`.
   Dropping the FTL drops the backend and its buffers. No C request type exists
   between the FTL and the backend.
 
@@ -95,7 +95,7 @@ flowchart LR
 
 Only the first arrow into `libftl_rust.a` is a C ABI crossing. The arrow from
 `FlashHandle` to `Ftl` is a Rust trait call under the handle lock. The arrow
-from `Device<B>` to the backend is another Rust trait call. See
+from `Device` to the backend is another Rust trait call. See
 [docs/architecture.md](architecture.md) section 4 for the complete boundary
 inventory.
 
