@@ -6,18 +6,23 @@ use crate::flash::FlashHandle;
 use crate::ftl::Ftl;
 use crate::{pr_err, pr_info};
 
-/// C's `PAGE_FTL_MODULE`, the only module number the header defines.
+/// C's `PAGE_FTL_MODULE`.
 pub const PAGE_FTL_MODULE: c_int = 0;
 
+/// C's `BLOCK_FTL_MODULE`.
+pub const BLOCK_FTL_MODULE: c_int = 1;
+
 /// Number of entries in the module table.
-pub const MODULE_COUNT: usize = 1;
+pub const MODULE_COUNT: usize = 2;
 
 /// Native factory for one submodule.
 pub(crate) type SubmoduleInitFn = fn(u64) -> Result<Box<dyn Ftl>, c_int>;
 
 /// Native module table, indexed by `modnum`.
-static SUBMODULE_INIT: [Option<SubmoduleInitFn>; MODULE_COUNT] =
-    [Some(crate::ftl::page_interface::init_module)];
+static SUBMODULE_INIT: [Option<SubmoduleInitFn>; MODULE_COUNT] = [
+    Some(crate::ftl::page::page_interface::init_module),
+    Some(crate::ftl::block::interface::init_module),
+];
 
 /// Build a flash handle for `modnum` through `table`.
 pub(crate) fn module_init_with(

@@ -4,8 +4,7 @@ use std::io;
 
 use crate::bits;
 use crate::device::PADDR_EMPTY;
-use crate::ftl::page_core;
-use crate::ftl::PageFtl;
+use crate::ftl::{page_core, PageFtl};
 
 use super::codec::{self, CheckpointBody, CheckpointHeader, ParseRecordError, RecordPayload};
 use super::layout::{self, Layout};

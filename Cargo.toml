@@ -66,6 +66,8 @@ zone = []
 # Logging facade and its env_logger backend.
 log = "0.4"
 env_logger = "0.11"
+# Error context and composition for internal FTL paths.
+anyhow = "1"
 # C ABI types, POSIX errors and syscalls used by the device backends.
 libc = "0.2"
 

@@ -5,11 +5,13 @@ are Rust items or C headers in the repository.
 
 ## 1. What the library is
 
-The library is a page-mapping NAND flash translation layer for Linux
-userspace. A caller hands it a byte offset and a length. The FTL splits that
-into page-sized requests, maps each logical page number to a physical page
-address through the L2P table, and drives the selected device backend one
-NAND operation at a time.
+The library is a NAND flash translation layer for Linux userspace with page
+and block mapping modules. A caller hands it a byte offset and a length. The
+page module splits that into page-sized requests, maps each logical page
+number to a physical page address through the L2P table, and drives the
+selected device backend one NAND operation at a time. The block module maps
+logical blocks to segments and keeps updates in per-LBN log blocks until a
+synchronous merge.
 
 Three facts explain most of the code:
 
@@ -35,8 +37,9 @@ flowchart TD
     ffi_module["ffi_module.rs<br/>ffi_module_init, ffi_module_exit"]
     ffi_flash["ffi_flash.rs<br/>flash_device, flash_operations, shims"]
     flash["flash.rs<br/>FlashHandle without unsafe"]
-    ftl["ftl/page_interface.rs<br/>impl Ftl for PageFtlHandle"]
-    page["ftl/<br/>PageFtl, PageRequest, page core, read, write, gc, map"]
+    ftl["ftl/page/interface.rs<br/>impl Ftl for PageFtlHandle"]
+    page["ftl/page<br/>page core, read, write, gc, map"]
+    block["ftl/block<br/>block map, log blocks, merge, checkpoint"]
     device["device/mod.rs<br/>Device, Board, DeviceBackend"]
     backends["ramdisk, file, bluedbm, zone, raspberry"]
 
@@ -48,7 +51,9 @@ flowchart TD
     ffi_flash --> flash
     flash -->|"Ftl trait"| ftl
     ftl --> page
+    ftl --> block
     page -->|"Device trait"| device
+    block -->|"Device trait"| device
     device -->|"DeviceBackend trait"| backends
 ```
 
@@ -60,8 +65,10 @@ flowchart TD
 ABI entry points and layouts.
 
 `src/module.rs` keeps a native table of factories of type
-`fn(u64) -> Result<Box<dyn Ftl>, c_int>`. The table currently contains the page
-FTL factory `ftl::page_interface::init_module`.
+`fn(u64) -> Result<Box<dyn Ftl>, c_int>`. The table contains the page FTL
+factory `ftl::page::page_interface::init_module` and the block FTL factory
+`ftl::block::interface::init_module`. Both share the device selection in
+`ftl::page::page_interface::device_from_flags`.
 
 `src/ftl/mod.rs` defines the `Ftl` trait, the contract every FTL policy
 implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `teardown`
@@ -78,20 +85,24 @@ lock.
 
 ### 2.2 FTL layer
 
-`src/ftl/mod.rs` defines the `PageFtl` structure. Its fields are the L2P table,
-segments, allocation cursor, collector queue, reserved segment count, journal
-state and the `OnceCell<Device>` installed once during construction.
+`src/ftl/mod.rs` defines the shared `Ftl` trait and `PageFtl` structure. The
+page fields are the L2P table, segments, allocation cursor, collector queue,
+reserved segment count, journal state and the `OnceCell<Device>` installed
+once during construction. `src/ftl/block/mod.rs` defines `BlockFtl` and its
+segment, log-slot and checkpoint state. Both install one `Device` per FTL.
 
-`src/ftl/page_interface.rs` provides `PageFtlHandle` for production use. It
+`src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
 owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`
 by locking the state for each call. `Ftl for PageFtl` exists for direct tests
 that open without a collector. A read or write splits the caller's slice into
 one `PageRequest` per page touched. `PageRequest` borrows the payload rather
 than carrying a raw C pointer.
 
-`page_core` owns lifecycle, journal recovery and request dispatch. `page_read`,
-`page_write`, `page_gc` and `page_map` implement the data paths and segment
-collection. `journal` owns the on-device record framing, checkpoint slots,
+`page_core` owns lifecycle, journal recovery and request dispatch.
+`page_read`, `page_write`, `page_gc` and `page_map` implement the data paths
+and segment collection under `src/ftl/page/`. `ftl::block` owns lifecycle,
+mapping, log blocks, synchronous merge, trim and the clean-close checkpoint.
+`journal` owns the page module's on-device record framing, checkpoint slots,
 replay and compaction. The collector thread holds a clone of the shared
 `Arc<Mutex<PageFtl>>` state and the stop flag, sleeps between passes and locks
 the state mutex for each pass.
@@ -154,6 +165,7 @@ under `src/`.
 | Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `ffi_flash.rs` |
 | Flash layouts | `flash_device`, `flash_operations` | `ffi_flash.rs` |
 | Page command | `PAGE_FTL_IOCTL_TRIM` | `include/page.h` |
+| Block command | `BLOCK_FTL_IOCTL_TRIM` | `include/module.h` |
 
 `include/device.h`, `include/file.h`, the backend headers, the utility headers,
 `include/ftl-config.h`, `include/page.h` module entry points and the old
@@ -176,8 +188,10 @@ Inside the crate the remaining crossings are:
   functions, `FLASH_OPS` and the `shim_*` callbacks convert between C pointers
   and the safe `FlashHandle` interface. `flash_total_size` is a Rust-only
   helper for `nbd-ftl`.
-- `src/ftl/page_interface.rs`: `init_module` selects a concrete backend,
-  wraps the resulting `PageFtl` in `PageFtlHandle`, and returns `Box<dyn Ftl>`.
+- `src/ftl/page/interface.rs`: `device_from_flags` selects a concrete backend,
+  and `init_module` wraps the resulting `PageFtl` in `PageFtlHandle` as
+  `Box<dyn Ftl>`. `src/ftl/block/interface.rs` builds `BlockFtl` over the same
+  device factory.
   The trait implementation receives slices and `Option<&CStr>`, not C
   pointers.
 - `src/device/mod.rs` and the backends: no C symbols. Unsafe blocks are limited
@@ -250,3 +264,44 @@ described in [docs/journal.md](journal.md).
 
 C consumers link `libftl_rust.a` and use the headers in `include/`. See
 [docs/c-abi.md](c-abi.md) for the exported symbols and layout assertions.
+
+## 9. Block FTL module
+
+`src/ftl/block/` is the second module (`BLOCK_FTL_MODULE = 1`). `BlockFtl`
+keeps `block_map[L]`, `log_of[L]`, `M` log slots, one `SegmentKind` per device
+segment, a free-segment deque, a quarantine bitmap and the checkpoint path.
+The physical block is one device segment.
+
+`core::derive_geometry` computes `M = max(1, N / 8)` log slots and
+`L = N - M - 1` logical blocks, where `N` is the usable segment count. Logical
+capacity is `L * pages_per_segment * page_size`. `open` rejects zero page
+size or pages per segment, a segment count past the block address field,
+fewer than `M + 2` usable segments, and arithmetic overflow. Quarantined
+segments still count in `N` and stay out of the free list, so later merges can
+return `ENOSPC`.
+
+A lookup checks the LBN's active log slot `page_map[offset]` first, then the
+data segment page at `offset`. Unmapped reads zero fill. A partial write
+reads the newest logical page through the same lookup into a reusable worker
+buffer, splices the new bytes and programs the whole page into the LBN's log
+block. A whole-page write programs the caller's bytes directly. Each log
+append advances `next_page` after the program attempt and updates
+`page_map[offset]` only on success.
+
+`merge::merge_lbn` reserves a free segment, copies offsets `0..P` in increasing
+order into the target, then switches `block_map`, clears the log slot and
+erases the old data and log segments. A read or program failure erases the
+target and returns it to the free list, or quarantines it if that erase fails.
+An erase failure after the mapping switch quarantines the old segment and is
+returned to the caller. `trim_all` merges every active log slot oldest-first,
+continues after a failure and returns the first error. The module has no
+background thread, so `BlockFtl` implements `Ftl` directly under the flash
+handle lock. Segment pages are always programmed in increasing order within an
+erase cycle.
+
+The clean-close checkpoint at `<name>.bftl.ckpt` records the geometry,
+quarantine bitmap, block map and log slots with a CRC32. It uses a sibling
+temporary file and rename, and a malformed file leaves an empty mapping. A
+missing, empty or invalid UTF-8 name disables the checkpoint. Checkpoint I/O
+failure logs a warning and does not fail `open` or `close`. It is a snapshot
+and does not recover an unclean shutdown.

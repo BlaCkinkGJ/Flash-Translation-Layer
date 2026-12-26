@@ -17,12 +17,17 @@ extern "C" {
 #include "flash.h"
 
 enum {
-	PAGE_FTL_MODULE = 0 /**< page FTL number*/,
+	PAGE_FTL_MODULE = 0 /**< page FTL number */,
+	BLOCK_FTL_MODULE = 1 /**< block FTL number */,
 	RAMDISK_MODULE = 0 /**< select the ramdisk module */,
 	BLUEDBM_MODULE /**< select the bluedbm module */,
 	ZONE_MODULE /**< select the zone module */,
 	RASPBERRY_MODULE /**< select the raspberry module */,
 	FILE_MODULE /**< select the file-backed module */,
+};
+
+enum {
+	BLOCK_FTL_IOCTL_TRIM = 0 /**< merge every active block FTL log block */,
 };
 
 /*

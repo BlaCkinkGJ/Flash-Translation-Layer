@@ -22,7 +22,7 @@ use crate::device::file;
 use crate::device::raspberry;
 #[cfg(feature = "zone")]
 use crate::device::zone;
-use crate::device::{ramdisk, Device, DeviceBackend, DeviceDirection, DeviceModule};
+use crate::device::{ramdisk, Device, DeviceDirection, DeviceModule};
 use crate::ftl::page_core;
 use crate::ftl::page_gc;
 use crate::ftl::{Ftl, PageFtl, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
@@ -46,38 +46,24 @@ impl PageFtlHandle {
             stop: Arc::new(AtomicBool::new(false)),
         }
     }
-
-    /// Build a handle around `backend`.
-    #[must_use]
-    fn from_backend<B: DeviceBackend + 'static>(backend: B) -> Self {
-        let pgftl = PageFtl::new();
-        pgftl.install_device(Device::new(backend));
-        Self::new(pgftl)
-    }
 }
 
-/// Build a page FTL over `backend` and return it as an erased FTL.
-#[must_use]
-fn page_ftl<B: DeviceBackend + 'static>(backend: B) -> Box<dyn Ftl> {
-    Box::new(PageFtlHandle::from_backend(backend))
-}
-
-/// Create the page FTL the device module number in `flags` selects.
+/// Build the device backend selected by the flag word.
 ///
 /// # Errors
 /// Returns `-EINVAL` for a module number outside [`DeviceModule`] and
 /// `-ENODEV` when the selected backend's cargo feature is disabled.
-pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
+pub(crate) fn device_from_flags(flags: u64) -> Result<Device, c_int> {
     let Some(module) = DeviceModule::from_modnum(flags) else {
         pr_err!("unknown device module (modnum: {})", flags);
         return Err(-libc::EINVAL);
     };
     match module {
-        DeviceModule::Ramdisk => Ok(page_ftl(ramdisk::Ramdisk::new())),
+        DeviceModule::Ramdisk => Ok(Device::new(ramdisk::Ramdisk::new())),
         DeviceModule::File => {
             #[cfg(feature = "file")]
             {
-                Ok(page_ftl(file::FileDevice::new()))
+                Ok(Device::new(file::FileDevice::new()))
             }
             #[cfg(not(feature = "file"))]
             {
@@ -88,7 +74,7 @@ pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
         DeviceModule::Bluedbm => {
             #[cfg(feature = "bluedbm")]
             {
-                Ok(page_ftl(bluedbm::Bluedbm::new()))
+                Ok(Device::new(bluedbm::Bluedbm::new()))
             }
             #[cfg(not(feature = "bluedbm"))]
             {
@@ -99,7 +85,7 @@ pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
         DeviceModule::Zone => {
             #[cfg(feature = "zone")]
             {
-                Ok(page_ftl(zone::ZoneBackend::new()))
+                Ok(Device::new(zone::ZoneBackend::new()))
             }
             #[cfg(not(feature = "zone"))]
             {
@@ -110,7 +96,7 @@ pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
         DeviceModule::Raspberry => {
             #[cfg(feature = "raspberry")]
             {
-                Ok(page_ftl(raspberry::Raspberry::new()?))
+                Ok(Device::new(raspberry::Raspberry::new()?))
             }
             #[cfg(not(feature = "raspberry"))]
             {
@@ -119,6 +105,17 @@ pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
             }
         }
     }
+}
+
+/// Create the page FTL the device module number in `flags` selects.
+///
+/// # Errors
+/// Returns the device backend selection error.
+pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
+    let dev = device_from_flags(flags)?;
+    let pgftl = PageFtl::new();
+    pgftl.install_device(dev);
+    Ok(Box::new(PageFtlHandle::new(pgftl)))
 }
 
 impl Ftl for PageFtlHandle {

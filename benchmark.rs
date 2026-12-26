@@ -41,7 +41,7 @@ use ftl_rust::crc32;
 use ftl_rust::device::DeviceModule;
 use ftl_rust::ffi_flash::flash_device;
 use ftl_rust::ffi_module;
-use ftl_rust::module::PAGE_FTL_MODULE;
+use ftl_rust::module::{BLOCK_FTL_MODULE, PAGE_FTL_MODULE};
 use libc::{off_t, ssize_t};
 
 /// `printf` to a stream, which C calls for its side effect and never checks.
@@ -88,7 +88,7 @@ const MIB: usize = 0x1 << 20;
 
 /// C's `module_str` and `module_list` as one table, in C's order: the `-m` name
 /// and the module number [`ffi_module::ffi_module_init`] takes.
-const MODULES: [(&str, c_int); 1] = [("pgftl", PAGE_FTL_MODULE)];
+const MODULES: [(&str, c_int); 2] = [("pgftl", PAGE_FTL_MODULE), ("bftl", BLOCK_FTL_MODULE)];
 
 /// C's `device_str` and `device_list` as one table, in C's order: the `-d` name
 /// and the device module number, which is C's `RAMDISK_MODULE` numbering.
@@ -1039,6 +1039,14 @@ mod tests {
     }
 
     #[test]
+    fn a_module_name_picks_its_table_entry() {
+        MODULES.iter().enumerate().for_each(|(index, (name, _))| {
+            assert_eq!(parsed(&["b", "-m", name]).module_idx, index);
+        });
+        assert_eq!(parsed(&["b", "-mbftl"]).module_idx, 1);
+    }
+
+    #[test]
     fn the_defaults_are_the_c_defaults() {
         let parm = parsed(&["benchmark.out"]);
         assert_eq!(parm.module_idx, 0);
@@ -1241,7 +1249,7 @@ mod tests {
              -j <# of jobs> -b <block size(bytes)> -n <# of blocks> \
              -p <device path> [-w]\n"
         ));
-        assert!(text.contains("\t- modules     [pgftl]\n"));
+        assert!(text.contains("\t- modules     [pgftl, bftl]\n"));
         assert!(text.contains("\t- devices     [ramdisk, bluedbm, zone, raspberry]\n"));
         assert!(text.contains("\t- workloads   [write, read, randwrite, randread]\n"));
         assert!(text.contains("\t- jobs        (default: 0)\n"));

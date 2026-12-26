@@ -212,7 +212,8 @@ real dependency cannot run on every machine.
 | `NandApi` | `src/device/raspberry.rs` | the libnand entry points |
 | `MemioApi` | `src/device/bluedbm.rs` | the libmemio entry points |
 | libmemio symbols | `src/device/bluedbm.rs` | the library in a test build |
-| `TestBackend` and `TestFaults` | `src/ftl/test_support.rs` | failing backend |
+| `TestBackend`, `TestFaults` | `src/ftl/page/test_support.rs` | faults |
+| `BlockFixture` | `src/ftl/block/test_support.rs` | ordered backend |
 | `TestFlash` | `src/device/test_flash.rs` | persistent fault backend |
 
 `module_init_with` takes its table as a parameter, so the shipped table and a
@@ -228,7 +229,7 @@ constants in `src/ftl/journal.rs` and `src/ftl/journal/noop.rs`.
 `page_core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then
 spawns the collector. Tests that drive internals directly call it without a
-background thread (`src/ftl/page_core.rs`).
+background thread (`src/ftl/page/page_core.rs`).
 
 These compile only with `cargo test`, and the `#[cfg(test)]` attribute is what
 keeps a fake out of the release archive. Verified by `make test` and, for the
@@ -256,7 +257,7 @@ switch and lands in the device table.
 flowchart TD
     A["make USE_ZONE_DEVICE=1"] --> B["Makefile: RUST_FEATURES += zone"]
     B --> C["cargo feature zone"]
-    C --> D["src/ftl/page_interface.rs<br/>init_module matches DeviceModule::Zone"]
+    C --> D["src/ftl/page/interface.rs<br/>init_module matches DeviceModule::Zone"]
     D --> E["PageFtl over Device with ZoneBackend"]
     E --> F["Boxed as dyn Ftl in FlashHandle"]
 ```

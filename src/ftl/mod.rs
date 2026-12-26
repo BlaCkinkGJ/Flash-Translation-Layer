@@ -226,11 +226,9 @@ use core::ffi::{c_int, c_uint};
 use core::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
 use std::ffi::CStr;
-use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
 use crate::device::Device;
-use crate::pr_warn;
 
 /// Native interface from the flash layer to an FTL implementation.
 ///
@@ -296,23 +294,21 @@ impl<T: Ftl + ?Sized> Ftl for Box<T> {
     }
 }
 
+pub mod block;
 #[cfg(not(feature = "no-journal"))]
 pub(crate) mod journal;
 #[cfg(feature = "no-journal")]
 #[path = "journal/noop.rs"]
 pub(crate) mod journal;
-pub mod page_core;
-pub mod page_gc;
-pub mod page_interface;
-pub mod page_map;
-pub mod page_read;
-pub mod page_write;
+pub mod page;
+pub use page::{page_core, page_gc, page_interface, page_map, page_read, page_write};
 pub mod request;
-
 pub use request::PageRequest;
+pub(crate) mod lock;
+pub(crate) use lock::lock_recover;
 
 #[cfg(test)]
-pub(crate) mod test_support;
+pub(crate) use page::test_support;
 
 /// GC tuning values generated from `ftl.yaml` by `tools/gen_config.py`
 /// (`make config` regenerates, `make check-config` verifies them).
@@ -549,46 +545,12 @@ impl Default for PageFtl {
     }
 }
 
-const SPIN_ATTEMPTS: usize = 1024;
-
-/// Take `mutex`, spinning briefly before parking and recovering a guard a
-/// panicking thread poisoned.
-///
-/// This is the crate's lock policy and every lock site goes through it. C has
-/// no poisoning concept, so a thread that died mid operation left the mutex
-/// free and the next caller carried on. Recovering keeps that behaviour instead
-/// of turning one panic into a panic in every later caller. A poisoned guard is
-/// logged and recovered, and `page_core::close` skips compaction after a
-/// panicked pass, so the next `open` replays the durable journal.
-///
-/// A panic unwinding through an `extern "C"` entry point aborts, so only the
-/// collector can poison a lock here. `page_core::close` logs that thread's
-/// result and leaves the journal for recovery.
-pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    for _ in 0..SPIN_ATTEMPTS {
-        match mutex.try_lock() {
-            Ok(guard) => return guard,
-            Err(TryLockError::WouldBlock) => core::hint::spin_loop(),
-            Err(TryLockError::Poisoned(poisoned)) => {
-                pr_warn!("a page FTL lock was poisoned by a panicking thread");
-                return poisoned.into_inner();
-            }
-        }
-    }
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            pr_warn!("a page FTL lock was poisoned by a panicking thread");
-            poisoned.into_inner()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::ramdisk::Ramdisk;
     use crate::device::{Device, Geometry, DEVICE_PAGE_SIZE};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn geometry_helpers_match_c() {
@@ -613,10 +575,10 @@ mod tests {
 
     #[test]
     fn lock_spin_then_park_hands_off_and_recovers_poison() {
-        let mutex = std::sync::Arc::new(Mutex::new(()));
+        let mutex = Arc::new(Mutex::new(()));
         let guard = mutex.lock().expect("take the lock");
         let contender = {
-            let mutex = std::sync::Arc::clone(&mutex);
+            let mutex = Arc::clone(&mutex);
             std::thread::spawn(move || {
                 let _guard = lock_recover(&mutex);
             })
@@ -625,9 +587,9 @@ mod tests {
         drop(guard);
         contender.join().expect("the contender finishes");
 
-        let poisoned = std::sync::Arc::new(Mutex::new(()));
+        let poisoned = Arc::new(Mutex::new(()));
         let poisoner = {
-            let poisoned = std::sync::Arc::clone(&poisoned);
+            let poisoned = Arc::clone(&poisoned);
             std::thread::spawn(move || {
                 let _guard = poisoned.lock().expect("take the lock");
                 panic!("poison the lock");

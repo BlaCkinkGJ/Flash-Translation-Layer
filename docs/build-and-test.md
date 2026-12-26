@@ -85,6 +85,9 @@ API over the ramdisk. The `integration-test` binary exercises the exported C
 table through `flash->f_op` and is run by `make integration-test`. The page FTL
 unit tests run over the ramdisk and the in-memory fault backend in
 `src/device/test_flash.rs`, which checks every journal, write and GC boundary.
+`tests/block_ftl.rs` drives the block module over the module dispatch path
+against a reference model, and block unit tests in `src/ftl/block/` cover log
+merges, trim, checkpoint validation and injected failures.
 The feature-gated file backend adds `cargo test --features file` coverage for
 its own persistence and for Page FTL journal and checkpoint recovery over the
 file. `tests/power_loss.rs` keeps
@@ -97,9 +100,9 @@ compiles a consumer against the installed headers with
 
 `make cargo-loom` puts Loom in place of the thread scheduler and explores the
 interleavings of `completion::finish` and `completion::wait`, where a lost
-wakeup would hang rather than fail. `make cargo-miri` runs the page FTL paths
-(read, write, GC, map, core and interface) and the CRC32 and bit helpers under
-Miri with Tree Borrows, which is what checks that a buffer tag
-never outlives the borrow it came from. The `device::` tests are not in the
-loop. The `nbd` CI job runs the `nbd-ftl` unit tests and attaches `/dev/nbd0`
-to format and mount ext4 on the FTL-backed device.
+wakeup would hang rather than fail. `make cargo-miri` runs the page and block
+FTL paths (read, write, GC, merge, map, core, interface and checkpoint) and the
+CRC32 and bit helpers under Miri with Tree Borrows, which is what checks that
+a buffer tag never outlives the borrow it came from. The `device::` tests are
+not in the loop. The `nbd` CI job runs the `nbd-ftl` unit tests and attaches
+`/dev/nbd0` to format and mount ext4 on the FTL-backed device.

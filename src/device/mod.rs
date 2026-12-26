@@ -152,6 +152,15 @@ impl device_address {
         }
     }
 
+    /// Pack a segment and a segment-local page without the `u16` truncation
+    /// of [`Self::from_segment_page`].
+    #[must_use]
+    pub const fn from_segment(segment: u32, page: u32) -> Self {
+        Self {
+            lpn: ((segment & BLOCK_MASK) << BLOCK_SHIFT) | (page & ((1u32 << BLOCK_SHIFT) - 1)),
+        }
+    }
+
     /// Bus (channel) of this address.
     #[must_use]
     pub const fn bus(&self) -> u32 {
