@@ -85,11 +85,6 @@ struct Ftl {
     size: u64,
 }
 
-// SAFETY: the NBD server owns the FTL alone, operations serialize through the
-// handle lock, and `Drop` tears it down after the loop has stopped. The
-// handle moves to the server thread in tests, which is the one `Send` use.
-unsafe impl Send for Ftl {}
-
 impl Ftl {
     /// Bring the page FTL up over `device` and open it with `name`.
     fn open(device: DeviceModule, name: Option<&CString>) -> Result<Self, i32> {

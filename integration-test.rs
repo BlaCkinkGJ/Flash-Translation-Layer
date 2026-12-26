@@ -42,8 +42,9 @@ use std::time::{Duration, Instant};
 
 use ftl_rust::device::DeviceModule;
 use ftl_rust::ffi_flash::flash_device;
+use ftl_rust::ffi_module::{ffi_module_exit, ffi_module_init};
 use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
-use ftl_rust::module::{self, PAGE_FTL_MODULE};
+use ftl_rust::module::PAGE_FTL_MODULE;
 use libc::{off_t, ssize_t};
 
 /// Drive the flash table's `read` hook for `buffer` at `offset`.
@@ -294,9 +295,7 @@ fn main() {
 
     // Safety: `flash` is a writable out parameter and `DeviceModule::Ramdisk`
     // is C's `RAMDISK_MODULE` (`integration-test.c:190`).
-    let ret = unsafe {
-        module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64)
-    };
+    let ret = unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64) };
     assert_eq!(ret, 0, "module init failed");
     assert!(!flash.is_null(), "module init left no handle");
 
@@ -324,11 +323,7 @@ fn main() {
     assert_eq!(unsafe { close(flash) }, 0, "close failed");
 
     // Safety: `flash` came from the module init and is now closed.
-    assert_eq!(
-        unsafe { module::ffi_module_exit(flash) },
-        0,
-        "module exit failed"
-    );
+    assert_eq!(unsafe { ffi_module_exit(flash) }, 0, "module exit failed");
 
     if !report_missing_blocks() {
         // C exits 0 here too, which a CI step cannot use. See the deviations

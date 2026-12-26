@@ -31,18 +31,20 @@ Only the flash/module surface is a C ABI. Everything below it is Rust:
 ```mermaid
 flowchart TD
     c["C consumer"]
-    module["module.rs<br/>ffi_module_init and ffi_module_exit"]
+    module["module.rs<br/>native module table"]
+    ffi_module["ffi_module.rs<br/>ffi_module_init, ffi_module_exit"]
     ffi_flash["ffi_flash.rs<br/>flash_device, flash_operations, shims"]
     flash["flash.rs<br/>FlashHandle without unsafe"]
-    ftl["ftl/page_interface.rs<br/>impl Ftl for PageFtl"]
+    ftl["ftl/page_interface.rs<br/>impl Ftl for PageFtlHandle"]
     page["ftl/<br/>PageFtl, PageRequest, page core, read, write, gc, map"]
     device["device/mod.rs<br/>Device, Board, DeviceBackend"]
     backends["ramdisk, file, bluedbm, zone, raspberry"]
 
-    c -->|"module.h"| module
+    c -->|"module.h"| ffi_module
     c -->|"flash.h"| ffi_flash
+    ffi_module -->|"native handle"| module
+    ffi_module -->|"raw conversion"| ffi_flash
     module -->|"native handle"| flash
-    module -->|"raw conversion"| ffi_flash
     ffi_flash --> flash
     flash -->|"Ftl trait"| ftl
     ftl --> page
@@ -62,8 +64,8 @@ ABI entry points and layouts.
 FTL factory `ftl::page_interface::init_module`.
 
 `src/ftl/mod.rs` defines the `Ftl` trait, the contract every FTL policy
-implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `teardown`,
-`attach_lock` and `total_size`. `src/flash.rs` is the native interface:
+implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `teardown`
+and `total_size`, and requires `Send`. `src/flash.rs` is the native interface:
 `FlashHandle` owns the shared `Arc<Mutex<()>>` and the boxed `Option<Box<dyn
 Ftl>>` in a `RefCell`, with no C layouts or unsafe blocks.
 
@@ -78,20 +80,21 @@ lock.
 
 `src/ftl/mod.rs` defines the `PageFtl` structure. Its fields are the L2P table,
 segments, allocation cursor, collector queue, reserved segment count, journal
-state and the `OnceCell<Device>` installed once during construction. It also
-owns the `Arc<Mutex<()>>` shared with the flash handle so the collector thread
-and C callbacks serialize on the same lock.
+state and the `OnceCell<Device>` installed once during construction.
 
-`src/ftl/page_interface.rs` implements `Ftl for PageFtl` and provides the
-backend factory. A read or write splits the caller's slice into one
-`PageRequest` per page touched. `PageRequest` borrows the payload rather than
-carrying a raw C pointer.
+`src/ftl/page_interface.rs` provides `PageFtlHandle` for production use. It
+owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`
+by locking the state for each call. `Ftl for PageFtl` exists for direct tests
+that open without a collector. A read or write splits the caller's slice into
+one `PageRequest` per page touched. `PageRequest` borrows the payload rather
+than carrying a raw C pointer.
 
 `page_core` owns lifecycle, journal recovery and request dispatch. `page_read`,
 `page_write`, `page_gc` and `page_map` implement the data paths and segment
 collection. `journal` owns the on-device record framing, checkpoint slots,
-replay and compaction. The collector thread holds a `Send` wrapper over the
-FTL pointer and takes the same lock through `PageFtlLock`.
+replay and compaction. The collector thread holds a clone of the shared
+`Arc<Mutex<PageFtl>>` state and the stop flag, sleeps between passes and locks
+the state mutex for each pass.
 
 ### 2.3 Device layer
 
@@ -125,12 +128,13 @@ between layers.
 - `ffi_module_exit` recovers the handle, calls `Ftl::teardown`, and drops the
   allocation only when teardown returns zero. A failing teardown leaves the
   handle intact for a retry.
-- `FlashHandle` owns the flash allocation, the lock and the boxed FTL.
-  `FlashHandle` callbacks lock the same mutex and borrow the FTL.
+- `FlashHandle` owns the flash handle lock and the boxed FTL. Callback shims
+  call its safe methods, which serialize the `RefCell` borrow behind that lock.
 - `PageFtl` owns `Device`. `Device` owns `Board` and the boxed backend.
   Dropping the page FTL drops the backend and its buffers.
-- `PageFtlLock` takes the shared mutex and hands out `&mut PageFtl` for
-  one collector pass. The collector stops and joins during `close`.
+- `PageFtlHandle` owns `Arc<Mutex<PageFtl>>` and the collector stop flag. The
+  collector locks the same mutex for one pass. `Ftl::close` sets the flag, takes
+  and joins the collector handle, then runs `page_core::close_with_status`.
 - The BlueDBM backend keeps its erase counters in a never-freed allocation
   because libmemio can report an erase completion after close. Page I/O uses a
   `ThreadCompletion` owned by the request and the waiting caller.
@@ -145,7 +149,7 @@ The C ABI surface is deliberately narrow:
 
 | Area | Exported items | Source |
 | --- | --- | --- |
-| Module | `ffi_module_init`, `ffi_module_exit` | `src/module.rs` |
+| Module | `ffi_module_init`, `ffi_module_exit` | `src/ffi_module.rs` |
 | Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `src/ffi_flash.rs` |
 | Flash layouts | `flash_device`, `flash_operations` | `src/ffi_flash.rs` |
 | Page command | `PAGE_FTL_IOCTL_TRIM` | `include/page.h` |
@@ -160,21 +164,24 @@ while the C module and flash shims stay as the compatibility boundary.
 
 Inside the crate the remaining crossings are:
 
-- `src/module.rs`: `ffi_module_init` checks the output pointer and converts
-  the returned `FlashHandle` to `*mut flash_device`. `ffi_module_exit`
-  recovers the handle and reports teardown status.
+- `src/module.rs`: native module table and `module::init`, with no C symbols
+  or raw pointers.
+- `src/ffi_module.rs`: `ffi_module_init` checks the output pointer and
+  converts the returned `FlashHandle` to `*mut flash_device`.
+  `ffi_module_exit` recovers the handle and reports teardown status.
 - `src/flash.rs`: the safe `FlashHandle` used by Rust callers. It owns the
   lock and the boxed FTL, with no C types or raw pointers.
 - `src/ffi_flash.rs`: the `#[repr(C)]` mirrors, the `ffi_flash_*` init and exit
   functions, `FLASH_OPS` and the `shim_*` callbacks convert between C pointers
   and the safe `FlashHandle` interface. `flash_total_size` is a Rust-only
   helper for `nbd-ftl`.
-- `src/ftl/page_interface.rs`: `init_module` selects a concrete
-  `PageFtl` and returns `Box<dyn Ftl>`. The trait implementation receives
-  slices and `Option<&CStr>`, not C pointers.
+- `src/ftl/page_interface.rs`: `init_module` selects a concrete backend,
+  wraps the resulting `PageFtl` in `PageFtlHandle`, and returns `Box<dyn Ftl>`.
+  The trait implementation receives slices and `Option<&CStr>`, not C
+  pointers.
 - `src/device/mod.rs` and the backends: no C symbols. Unsafe blocks are limited
-  to the external libzbd, libmemio, libnand and syscall bindings and to the
-  collector's raw-pointer handoff.
+  to the external libzbd, libmemio, libnand and syscall bindings, plus the
+  `Send` marker for the raw-handle BlueDBM backend.
 
 The `ffi_*` helpers that used to expose FTL read/write/dispatch and device
 requests directly to Rust tests are gone. Tests call the native `Ftl`,
@@ -225,10 +232,10 @@ paths, records erase begin, erases the segment through
 GC bit, then records erase done. Recovery repeats an interrupted erase before
 installing the mapping.
 
-The collector thread sleeps for `PAGE_FTL_GC_RATIO` intervals, checks the
-per-FTL stop set, takes `PageFtlLock`, and calls `gc_pass` while free pages
-are under `PAGE_FTL_GC_THRESHOLD`. `PAGE_FTL_IOCTL_TRIM` drives
-`page_gc::gc_from_list` directly under the same lock.
+The collector thread sleeps for one-second intervals, checks the per-handle
+stop flag, locks the shared `PageFtl` state mutex, and calls `gc_pass` while
+free pages are under `PAGE_FTL_GC_THRESHOLD`. `PAGE_FTL_IOCTL_TRIM` drives
+`page_gc::gc_from_list` directly under the same state mutex.
 
 ## 8. Geometry and configuration
 

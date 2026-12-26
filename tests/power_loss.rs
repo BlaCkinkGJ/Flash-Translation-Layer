@@ -378,8 +378,7 @@ impl Ftl {
         let backend = FileFlash::new(path, fault, stats).expect("open file flash");
         let mut pgftl = Box::new(PageFtl::new());
         pgftl.install_device(Device::new(backend));
-        // SAFETY: `pgftl` is live and unmoved for the call.
-        let ret = unsafe { page_core::open(core::ptr::addr_of_mut!(*pgftl), None, FLAGS) };
+        let ret = page_core::open_without_collector(pgftl.as_mut(), None, FLAGS);
         assert_eq!(ret, 0, "page FTL open");
         Self { pgftl }
     }

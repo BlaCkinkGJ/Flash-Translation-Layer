@@ -17,16 +17,16 @@
 //!   exclusive borrow for the whole operation, so the lock had no reader
 //!   concurrency left. C's per-bus lock array, `pgftl->bus_rwlock` and
 //!   `page_ftl_init_bus_lock` (`page-core.c:183-205`), was never taken by any
-//!   caller. The `Mutex<()>` below is the port's only lock and serializes every
-//!   entry point.
-//! - The flash handle owns the lock shared with the FTL and its collector
-//!   thread. [`PageFtlLock`] takes that lock and hands out `&mut PageFtl` for
-//!   the collector pass, while the flash callback holds the same lock and
-//!   passes a shared borrow for reads and `&mut PageFtl` for mutating calls.
-//!   C's `gc_mutex` is dropped.
-//! - The one global lock stays, and serial throughput is its intended ceiling
-//!   (Issue #164). Its handoff spins on `try_lock` before parking so short
-//!   critical sections avoid a wakeup.
+//!   caller. Each open FTL has a `PageFtlHandle` mutex that serializes every
+//!   entry point with its collector, and `PageFtl` itself holds no lock.
+//! - The flash handle keeps an outer lock for its `RefCell` borrow, while the
+//!   production `PageFtlHandle` owns its state in an `Arc<Mutex<PageFtl>>`.
+//!   The collector thread holds a clone of that state and the stop flag, so no
+//!   raw pointer or manual `Send` wrapper crosses to the collector. C's
+//!   `gc_mutex` is dropped.
+//! - The per-FTL state mutex is the port's throughput ceiling (Issue #164).
+//!   Its handoff spins on `try_lock` before parking so short critical sections
+//!   avoid a wakeup.
 //! - A poisoned guard is recovered, not propagated. `lock_recover` logs and
 //!   takes the guarded state back, matching C, where a thread that died mid
 //!   operation left the mutex free. Only the collector can poison a lock here,
@@ -131,15 +131,15 @@
 //!   spawn error.
 //! - The collector is a `std::thread` and `pgftl->gc_thread` its
 //!   `Option<JoinHandle<()>>`, where C called `pthread_create`/`pthread_join` on
-//!   a `pthread_t`. The handle reaches the thread through a `Send` wrapper over
-//!   the FTL pointer. A collector that panics poisons the lock and the join
-//!   reports it. `close` logs the panic, skips compaction and still closes the
-//!   device. The next `open` recovers from the durable journal.
+//!   a `pthread_t`. The thread owns a clone of the shared state mutex and stop
+//!   flag. A collector that panics poisons the state mutex and the join reports
+//!   it. `close` logs the panic, skips compaction and still closes the device.
+//!   The next `open` recovers from the durable journal.
 //! - `open`'s error path runs `close`, which joined `pgftl->gc_thread`
 //!   (`page-core.c:423`) even when the open never created it, so C joined its
 //!   zeroed field. The port joins only a handle it holds and takes it out of
 //!   the field, so a second close cannot join twice.
-//! - The GC thread's exit request is keyed by FTL. C's single
+//! - The GC thread's exit request is a per-handle `AtomicBool`. C's single
 //!   `static int is_gc_thread_exit` (`page-core.c:24`, `:302`, `:422`) lets one
 //!   FTL's close stop every collector, and an `open` between another FTL's
 //!   close and its thread's next turn leaves that thread waiting forever.
@@ -226,7 +226,7 @@ use core::ffi::{c_int, c_uint};
 use core::sync::atomic::{AtomicI32, Ordering};
 use std::cell::OnceCell;
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
 use crate::device::Device;
@@ -236,9 +236,9 @@ use crate::pr_warn;
 ///
 /// Read takes `&self` because it only reads the mapping and device pages.
 /// Mutating methods take `&mut self`. The flash handle serializes every call
-/// behind one lock, shared with any collector thread the FTL starts, so an
-/// FTL does not need its own outer synchronization.
-pub(crate) trait Ftl {
+/// behind its own lock, and an implementation with a background collector
+/// shares its state through an `Arc<Mutex<_>>` as `PageFtlHandle` does.
+pub(crate) trait Ftl: Send {
     /// Open the FTL.
     fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int;
 
@@ -259,9 +259,6 @@ pub(crate) trait Ftl {
         let _ = self.close();
         0
     }
-
-    /// Share the flash handle's lock with background workers.
-    fn attach_lock(&mut self, _lock: Arc<Mutex<()>>) {}
 
     /// Native callers can query the backing device size without the C ABI.
     fn total_size(&self) -> Option<usize> {
@@ -292,10 +289,6 @@ impl<T: Ftl + ?Sized> Ftl for Box<T> {
 
     fn teardown(&mut self) -> c_int {
         (**self).teardown()
-    }
-
-    fn attach_lock(&mut self, lock: Arc<Mutex<()>>) {
-        (**self).attach_lock(lock)
     }
 
     fn total_size(&self) -> Option<usize> {
@@ -390,11 +383,11 @@ impl PageFtlSegment {
 /// for collection, most recently queued first, its first element being C's
 /// list head, and `gc_seg_bits` marks which are already queued. All four are
 /// owned where C used `malloc` and freed them in `page_ftl_close`
-/// ([`page_core::close`]).
+/// (`page_core::close`).
 ///
-/// `lock` is the lock [`PageFtlLock`] takes and `gc_thread` the collector's
-/// [`JoinHandle`]. See the deviations in [`crate::ftl`] for C's `gc_mutex` and
-/// rwlocks. The journal and checkpoint state live in the journal field.
+/// `gc_thread` is the collector's [`JoinHandle`]. See the deviations in
+/// [`crate::ftl`] for C's `gc_mutex` and rwlocks. The journal and checkpoint
+/// state live in the journal field.
 pub struct PageFtl {
     /// One `u32` physical address per logical page, [`crate::device::PADDR_EMPTY`] when free.
     pub trans_map: Vec<u32>,
@@ -404,9 +397,7 @@ pub struct PageFtl {
     pub segments: Vec<PageFtlSegment>,
     /// Backing device, installed once for the FTL's whole lifetime.
     pub(crate) dev: OnceCell<Device>,
-    /// Lock shared with the flash handle and the collector thread.
-    pub(crate) lock: Arc<Mutex<()>>,
-    /// C's `pgftl->gc_thread`, the handle [`page_core::close`] joins. `None`
+    /// C's `pgftl->gc_thread`, the handle the shared FTL wrapper joins. `None`
     /// outside an open and close pair.
     pub gc_thread: Option<JoinHandle<()>>,
     /// Flags the device was opened with.
@@ -419,13 +410,15 @@ pub struct PageFtl {
     /// checkpoint slots and the journal. Zero for a directly built test FTL
     /// and for a build with the `no-journal` feature.
     pub(crate) reserved_segments: usize,
-    /// On-device journal and checkpoint state, set by [`page_core::open`].
+    /// On-device journal and checkpoint state, set by
+    /// [`page_core::open_without_collector`].
     pub(crate) journal: Option<journal::JournalState>,
 }
 
 impl PageFtl {
-    /// An FTL with no buffers, no device and an unsynchronized lock value.
-    /// [`page_core::open`] and the test fixtures build from here.
+    /// An FTL with no buffers and no device.
+    /// [`page_core::open_without_collector`] and the test fixtures build from
+    /// here.
     #[must_use]
     pub fn new() -> PageFtl {
         PageFtl {
@@ -433,7 +426,6 @@ impl PageFtl {
             alloc_segnum: 0,
             segments: Vec::new(),
             dev: OnceCell::new(),
-            lock: Arc::new(Mutex::new(())),
             gc_thread: None,
             o_flags: 0,
             gc_list: Vec::new(),
@@ -532,46 +524,6 @@ impl PageFtl {
 impl Default for PageFtl {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// C's `pthread_mutex_lock(&pgftl->mutex)` / `unlock`, as an RAII guard.
-///
-/// The native layer models `pgftl->mutex` as an exclusive `&mut PageFtl`
-/// borrow, which only excludes another thread if whoever takes it also holds
-/// the mutex. Every entry point two C threads can reach takes one first.
-/// without it two callers could borrow the same FTL and hand out the same free
-/// page, which C's lock in `page_ftl_get_free_page`'s callers prevents
-/// (`ftl/page/page-write.c:187-189`).
-///
-/// [`page_core::open`] sets up before the collector exists and
-/// [`page_core::close`] takes the handle under the mutex, releasing it before
-/// the join. The operations `open` runs before the collector exists take their
-/// borrow directly. The guard releases the mutex on drop, so it is held for
-/// the lock's whole life even though nothing reads it.
-pub struct PageFtlLock<'a> {
-    _guard: MutexGuard<'a, ()>,
-    pgftl: &'a mut PageFtl,
-}
-
-impl<'a> PageFtlLock<'a> {
-    /// Take the FTL's mutex and borrow the FTL behind it.
-    ///
-    /// # Safety
-    /// `pgftl` is a live, opened FTL that no other thread holds the mutex of,
-    /// and it stays alive and unmoved until the lock is dropped.
-    #[must_use]
-    pub unsafe fn acquire(pgftl: *mut PageFtl) -> PageFtlLock<'a> {
-        PageFtlLock {
-            _guard: lock_recover(&(*pgftl).lock),
-            pgftl: &mut *pgftl,
-        }
-    }
-
-    /// The FTL behind the lock.
-    #[must_use]
-    pub fn get(&mut self) -> &mut PageFtl {
-        self.pgftl
     }
 }
 

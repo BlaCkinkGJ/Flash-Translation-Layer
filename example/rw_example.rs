@@ -1,9 +1,9 @@
 //! Read/write example over the ramdisk, the Rust port of `example/rw_example.c`.
 //!
-//! Brings the page FTL up over the ramdisk with [`module::ffi_module_init`],
+//! Brings the page FTL up over the ramdisk with [`ffi_module_init`],
 //! opens the device, writes and reads an `int` across `8192 * 10` offsets,
 //! collects garbage when the C predicate fires, then closes and tears down with
-//! [`module::ffi_module_exit`]. The behaviour is C's, call for call. The hooks
+//! [`ffi_module_exit`]. The behaviour is C's, call for call. The hooks
 //! reached through `flash->f_op` are the crate's own [`flash_device`].
 //!
 //! Deviations from C:
@@ -21,8 +21,9 @@ use core::ptr;
 
 use ftl_rust::device::DeviceModule;
 use ftl_rust::ffi_flash::flash_device;
+use ftl_rust::ffi_module::{ffi_module_exit, ffi_module_init};
 use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
-use ftl_rust::module::{self, PAGE_FTL_MODULE};
+use ftl_rust::module::PAGE_FTL_MODULE;
 use ftl_rust::pr_info;
 use libc::off_t;
 
@@ -43,7 +44,7 @@ fn main() {
     // C asserts `ffi_module_init(PAGE_FTL_MODULE, &flash, RAMDISK_MODULE)`
     // returns 0. `RAMDISK_MODULE` is `DeviceModule::Ramdisk`.
     let flags = DeviceModule::Ramdisk as u64;
-    let ret = unsafe { module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, flags) };
+    let ret = unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, flags) };
     assert_eq!(ret, 0, "module init failed");
     pr_info!("module initialize");
 
@@ -91,11 +92,7 @@ fn main() {
     // Safety: the loop has finished, so the handle is idle.
     unsafe { close(flash) };
     // Safety: `flash` came from the module init and is now closed.
-    assert_eq!(
-        unsafe { module::ffi_module_exit(flash) },
-        0,
-        "module exit failed"
-    );
+    assert_eq!(unsafe { ffi_module_exit(flash) }, 0, "module exit failed");
     pr_info!("module deallocation");
 }
 

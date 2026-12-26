@@ -6,7 +6,6 @@
 //! enough for every narrowed address.
 
 use core::ffi::c_int;
-use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::CStr;
 use std::io;
@@ -250,9 +249,7 @@ impl CoreFixture {
 impl Drop for CoreFixture {
     fn drop(&mut self) {
         if !self.pgftl.trans_map.is_empty() || !self.pgftl.segments.is_empty() {
-            // SAFETY: the fixture owns the live FTL and no other caller is
-            // using it while the fixture drops.
-            let _ = unsafe { crate::ftl::page_core::close(ptr::addr_of_mut!(*self.pgftl)) };
+            let _ = crate::ftl::page_core::close(self.pgftl.as_mut());
         }
     }
 }

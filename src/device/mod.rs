@@ -322,7 +322,7 @@ impl Board {
 /// Implementations receive the geometry through [`Board`] and transfer whole
 /// pages as slices. Read takes `&self`, while operations that change backend
 /// state take `&mut self`.
-pub trait DeviceBackend: 'static {
+pub trait DeviceBackend: Send + 'static {
     /// Open the backend and initialize its geometry and buffers.
     fn open(&mut self, board: &mut Board, name: Option<&CStr>, flags: c_int) -> c_int;
 

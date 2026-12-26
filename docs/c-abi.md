@@ -34,7 +34,7 @@ $ nm -g probe.o | grep ffi_module_init
 ```
 
 The Rust side defines the same symbol with `#[no_mangle]` and `extern "C"` in
-`src/module.rs`.
+`src/ffi_module.rs`.
 
 ## The `ffi_` naming rule
 
@@ -67,8 +67,8 @@ and no C symbol.
 ## Ownership and lifetime
 
 - The module handle comes from `ffi_module_init` and goes back to
-  `ffi_module_exit`. `ffi_module_exit` calls `Ftl::teardown` under the handle
-  lock. A non-zero teardown result leaves the handle live for a retry, and a
+  `ffi_module_exit`. `ffi_module_exit` calls `Ftl::teardown` with exclusive
+  access. A non-zero teardown result leaves the handle live for a retry, and a
   successful teardown drops the flash allocation.
 - `ffi_flash_module_init` allocates an empty `flash_device` handle and
   `ffi_flash_module_exit` releases it. A `NULL` handle is a logged no-op for
@@ -76,9 +76,11 @@ and no C symbol.
 - `FlashHandle` owns the shared `Arc<Mutex<()>>` and the optional boxed `Ftl`
   without any C layout. `ffi_flash::FfiFlash` wraps it for C, with
   `#[repr(C)] flash_device` first.
-- `PageFtl` owns `Device`, which owns `Board` and one boxed `DeviceBackend`.
-  Dropping the FTL drops the backend and its buffers. No C request type exists
-  between the FTL and the backend.
+- `PageFtlHandle` owns `Arc<Mutex<PageFtl>>` and a collector stop flag. Its
+  `Ftl` methods lock the state mutex, so the collector and callers share the
+  FTL without raw pointers. `PageFtl` owns `Device`, which owns `Board` and one
+  boxed `DeviceBackend`. Dropping the FTL drops the backend and its buffers.
+  No C request type exists between the FTL and the backend.
 
 ## The call boundary
 

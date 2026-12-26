@@ -221,10 +221,10 @@ pointers filled from the real symbols in `system` and from fakes in
 `fake_api`. `TestBackend` wraps a real ramdisk and injects read, erase, open
 and short-write failures for the page FTL tests.
 
-`page_core::open_without_collector` is the one test-only variant of a
-production entry point. It runs the same setup as `open` and leaves the
-collector unspawned, for the tests that call the internals directly and so
-could not share the FTL with a live thread (`src/ftl/page_core.rs`).
+`page_core::open_without_collector` is the safe setup entry point. The
+production `PageFtlHandle::open` calls it under the state mutex and then
+spawns the collector. Tests that drive internals directly call it without a
+background thread (`src/ftl/page_core.rs`).
 
 These compile only with `cargo test`, and the `#[cfg(test)]` attribute is what
 keeps a fake out of the release archive. Verified by `make test` and, for the

@@ -198,10 +198,7 @@ mod tests {
         fn try_open(state: Arc<Mutex<TestFlashState>>) -> Result<Self, c_int> {
             let mut pgftl = Box::new(PageFtl::new());
             pgftl.install_device(Device::new(TestFlash::new(state)));
-            // SAFETY: `pgftl` is live and unmoved for the call.
-            let ret = unsafe {
-                page_core::open_without_collector(core::ptr::addr_of_mut!(*pgftl), None, FLAGS)
-            };
+            let ret = page_core::open_without_collector(&mut pgftl, None, FLAGS);
             (ret == 0).then_some(Self { pgftl }).ok_or(ret)
         }
 
@@ -230,8 +227,7 @@ mod tests {
 
         fn close(self) {
             let Self { mut pgftl } = self;
-            // SAFETY: the FTL is live and unused after this call.
-            let ret = unsafe { page_core::close(core::ptr::addr_of_mut!(*pgftl)) };
+            let ret = page_core::close(&mut pgftl);
             assert_eq!(ret, 0);
         }
 
@@ -620,15 +616,8 @@ mod tests {
         fn open_file(name: &CString) -> Box<PageFtl> {
             let mut pgftl = Box::new(PageFtl::new());
             pgftl.install_device(Device::new(FileDevice::new()));
-            // SAFETY: `pgftl` is live and unmoved for the call.
             assert_eq!(
-                unsafe {
-                    page_core::open_without_collector(
-                        core::ptr::addr_of_mut!(*pgftl),
-                        Some(name.as_c_str()),
-                        OPEN_FLAGS,
-                    )
-                },
+                page_core::open_without_collector(&mut pgftl, Some(name.as_c_str()), OPEN_FLAGS,),
                 0
             );
             pgftl
@@ -665,11 +654,7 @@ mod tests {
                 assert!(data.iter().all(|&byte| byte == 0x20 + lpn as u8));
             });
             // Clean close writes a checkpoint and erases the journal.
-            // SAFETY: `pgftl` is live and no collector thread exists.
-            assert_eq!(
-                unsafe { page_core::close(core::ptr::addr_of_mut!(*pgftl)) },
-                0
-            );
+            assert_eq!(page_core::close(&mut pgftl), 0);
 
             let mut pgftl = open_file(&name);
             (0..2).for_each(|lpn| {
@@ -682,11 +667,7 @@ mod tests {
                 );
                 assert!(data.iter().all(|&byte| byte == 0x20 + lpn as u8));
             });
-            // SAFETY: `pgftl` is live and no collector thread exists.
-            assert_eq!(
-                unsafe { page_core::close(core::ptr::addr_of_mut!(*pgftl)) },
-                0
-            );
+            assert_eq!(page_core::close(&mut pgftl), 0);
         }
     }
 }

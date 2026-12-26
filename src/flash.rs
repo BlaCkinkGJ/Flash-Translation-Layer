@@ -28,11 +28,9 @@ pub struct FlashHandle {
 
 impl FlashHandle {
     /// Build a flash handle carrying `ftl`.
-    pub(crate) fn new(mut ftl: Box<dyn Ftl>) -> Self {
-        let lock = Arc::new(Mutex::new(()));
-        ftl.attach_lock(Arc::clone(&lock));
+    pub(crate) fn new(ftl: Box<dyn Ftl>) -> Self {
         Self {
-            lock,
+            lock: Arc::new(Mutex::new(())),
             ftl: RefCell::new(Some(ftl)),
             torn_down: false,
         }

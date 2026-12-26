@@ -26,8 +26,9 @@ enum {
 };
 
 /*
- * Task 16: `src/module.rs` is the only implementation and holds the submodule
- * table. The pair below is the whole C surface of the module layer.
+ * Task 16: `src/ffi_module.rs` owns the C entry points and `src/module.rs`
+ * holds the native submodule table. The pair below is the whole C surface of
+ * the module layer.
  */
 int ffi_module_init(const int modnum, struct flash_device **, uint64_t flags);
 int ffi_module_exit(struct flash_device *);

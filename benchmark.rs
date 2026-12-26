@@ -1,6 +1,6 @@
 //! Performance benchmark over the page FTL, the Rust port of `benchmark.c`.
 //!
-//! Drives C's ABI in C's order: [`module::ffi_module_init`] over the device
+//! Drives C's ABI in C's order: [`ffi_module_init`] over the device
 //! module `-d` names, `flash->f_op->open`, then the `write` and `read` hooks
 //! through the same table for every transfer. Nothing here mirrors a C struct.
 //!
@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 use ftl_rust::crc32;
 use ftl_rust::device::DeviceModule;
 use ftl_rust::ffi_flash::flash_device;
-use ftl_rust::module::{self, PAGE_FTL_MODULE};
+use ftl_rust::ffi_module::{ffi_module_exit, ffi_module_init};
+use ftl_rust::module::PAGE_FTL_MODULE;
 use libc::{off_t, ssize_t};
 
 /// `printf` to a stream, which C calls for its side effect and never checks.
@@ -86,7 +87,7 @@ const INT32_MAX: usize = i32::MAX as usize;
 const MIB: usize = 0x1 << 20;
 
 /// C's `module_str` and `module_list` as one table, in C's order: the `-m` name
-/// and the module number [`module::ffi_module_init`] takes.
+/// and the module number [`ffi_module_init`] takes.
 const MODULES: [(&str, c_int); 1] = [("pgftl", PAGE_FTL_MODULE)];
 
 /// C's `device_str` and `device_list` as one table, in C's order: the `-d` name
@@ -821,7 +822,7 @@ fn run(parm: Parameters) {
     let device = DEVICES[parm.device_idx].1;
     // Safety: `flash` is a writable out parameter, the module number is a table
     // index, and the device number is the flag word C passes.
-    let rc = unsafe { module::ffi_module_init(module, &mut flash, device as u64) };
+    let rc = unsafe { ffi_module_init(module, &mut flash, device as u64) };
     check(rc == 0, "module init failed");
     check(!flash.is_null(), "module init left no handle");
 
@@ -933,10 +934,7 @@ fn run(parm: Parameters) {
     let close = unsafe { (*(*flash).f_op).close }.expect("the FTL installs close");
     check(unsafe { close(flash) } == 0, "close failed");
     // Safety: `flash` came from the module init and the device is closed.
-    check(
-        unsafe { module::ffi_module_exit(flash) } == 0,
-        "module exit failed",
-    );
+    check(unsafe { ffi_module_exit(flash) } == 0, "module exit failed");
 
     print_parameters(&parm, &mut out);
 }

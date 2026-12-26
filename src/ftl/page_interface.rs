@@ -10,6 +10,7 @@
 //! boundary submits a partial first and last request.
 
 use core::ffi::{c_int, c_uint};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
 
@@ -27,11 +28,35 @@ use crate::ftl::page_gc;
 use crate::ftl::{Ftl, PageFtl, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
 use crate::{pr_debug, pr_err};
 
+/// Shared page FTL ownership used by the production flash handle.
+///
+/// The state mutex serializes FTL methods with the collector thread, and the
+/// stop flag tells that thread to leave after its current pass. No raw
+/// pointer or manual send wrapper is needed.
+pub(crate) struct PageFtlHandle {
+    pub(crate) state: Arc<Mutex<PageFtl>>,
+    pub(crate) stop: Arc<AtomicBool>,
+}
+
+impl PageFtlHandle {
+    pub(crate) fn new(pgftl: PageFtl) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(pgftl)),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Build a handle around `backend`.
+    fn from_backend<B: DeviceBackend + 'static>(backend: B) -> Self {
+        let pgftl = PageFtl::new();
+        pgftl.install_device(Device::new(backend));
+        Self::new(pgftl)
+    }
+}
+
 /// Build a page FTL over `backend` and return it as an erased FTL.
 fn page_ftl<B: DeviceBackend + 'static>(backend: B) -> Box<dyn Ftl> {
-    let pgftl = PageFtl::new();
-    pgftl.install_device(Device::new(backend));
-    Box::new(pgftl)
+    Box::new(PageFtlHandle::from_backend(backend))
 }
 
 /// Create the page FTL the device module number in `flags` selects.
@@ -93,11 +118,63 @@ pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
     }
 }
 
+impl Ftl for PageFtlHandle {
+    fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
+        let mut state = crate::ftl::lock_recover(&self.state);
+        let ret = page_core::open_without_collector(&mut state, name, flags);
+        if ret != 0 {
+            return ret;
+        }
+        self.stop.store(false, Ordering::SeqCst);
+        match page_core::spawn_collector(Arc::clone(&self.state), Arc::clone(&self.stop)) {
+            Ok(handle) => {
+                state.gc_thread = Some(handle);
+                0
+            }
+            Err(err) => {
+                pr_err!("garbage collection thread creation failed");
+                let errno = err.raw_os_error().unwrap_or(libc::EAGAIN);
+                let _ = page_core::close_with_status(&mut state, false);
+                -errno
+            }
+        }
+    }
+
+    fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize {
+        let mut state = crate::ftl::lock_recover(&self.state);
+        Ftl::write(&mut *state, buffer, offset)
+    }
+
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
+        let state = crate::ftl::lock_recover(&self.state);
+        Ftl::read(&*state, buffer, offset)
+    }
+
+    fn ioctl(&mut self, request: c_uint) -> c_int {
+        let mut state = crate::ftl::lock_recover(&self.state);
+        Ftl::ioctl(&mut *state, request)
+    }
+
+    fn close(&mut self) -> c_int {
+        self.stop.store(true, Ordering::SeqCst);
+        let collector = {
+            let mut state = crate::ftl::lock_recover(&self.state);
+            state.gc_thread.take()
+        };
+        let panicked = collector.is_some_and(|handle| handle.join().is_err());
+        let mut state = crate::ftl::lock_recover(&self.state);
+        page_core::close_with_status(&mut state, panicked)
+    }
+
+    fn total_size(&self) -> Option<usize> {
+        let state = crate::ftl::lock_recover(&self.state);
+        Ftl::total_size(&*state)
+    }
+}
+
 impl Ftl for PageFtl {
     fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
-        // SAFETY: the FTL lives in a stable box and the flash handle lock
-        // serializes this open with other callers.
-        unsafe { page_core::open(self as *mut Self, name, flags) }
+        page_core::open_without_collector(self, name, flags)
     }
 
     fn write(&mut self, mut buffer: &mut [u8], offset: usize) -> isize {
@@ -210,13 +287,7 @@ impl Ftl for PageFtl {
     }
 
     fn close(&mut self) -> c_int {
-        // SAFETY: the FTL lives in a stable box and the flash handle lock
-        // serializes this close with other callers.
-        unsafe { page_core::close(self as *mut Self) }
-    }
-
-    fn attach_lock(&mut self, lock: Arc<Mutex<()>>) {
-        self.lock = lock;
+        page_core::close(self)
     }
 
     fn total_size(&self) -> Option<usize> {

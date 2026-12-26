@@ -198,6 +198,11 @@ pub struct Bluedbm {
     counters: *mut EraseCounters,
 }
 
+// SAFETY: the FTL serializes every backend call under its state mutex. The
+// raw pointers are handles owned for the backend lifetime and the async
+// completion path already synchronizes through `ThreadCompletion`.
+unsafe impl Send for Bluedbm {}
+
 impl Bluedbm {
     /// Open-memio backend with no handle yet.
     pub(crate) fn new() -> Self {

@@ -92,12 +92,6 @@ static IS_OVERWRITE: AtomicBool = AtomicBool::new(false);
 /// handle's own shared lock still serializes calls with the collector thread.
 struct SharedFlash(Mutex<FlashHandle>);
 
-// SAFETY: every worker accesses the handle only through the mutex, and
-// lifecycle calls run before the workers start and after they join.
-unsafe impl Send for SharedFlash {}
-// SAFETY: shared access is serialized by the mutex and the handle lock.
-unsafe impl Sync for SharedFlash {}
-
 impl SharedFlash {
     fn with<R>(&self, body: impl FnOnce(&FlashHandle) -> R) -> R {
         let flash = self.0.lock().expect("flash mutex poisoned");

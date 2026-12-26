@@ -1,7 +1,7 @@
 //! Page FTL core lifecycle, journal recovery and request dispatch, ported from
 //! `ftl/page/page-core.c`.
 //!
-//! [`open`], [`close`] and [`submit_request`] mirror C's `page_ftl_open`,
+//! `open_without_collector`, `close_with_status` and [`submit_request`] mirror C's `page_ftl_open`,
 //! `page_ftl_close` and `page_ftl_submit_request`. The statics mirror the
 //! file's: `alloc_bitmap`, `init_segment`, `init_map`, the GC thread's
 //! `gc_thread_iteration` turn and `gc_pass` body. C's
@@ -10,18 +10,17 @@
 //! `page_ftl_init_bus_lock` have no port: the buffers are owned here and the
 //! lock array is deleted (see the deviations in [`crate::ftl`]).
 //!
-//! [`open`] recovers the newest on-device checkpoint and journal through the
-//! journal module, and [`close`] compacts the journal into a new checkpoint
+//! `open_without_collector` recovers the newest on-device checkpoint and journal through the
+//! journal module, and `close_with_status` compacts the journal into a new checkpoint
 //! before releasing the state. The `no-journal` feature skips both steps.
 
 use core::ffi::c_int;
 use core::mem::size_of;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 use crate::bits;
@@ -32,53 +31,12 @@ use crate::ftl::journal;
 use crate::ftl::page_gc;
 use crate::ftl::page_read;
 use crate::ftl::page_write;
-use crate::ftl::{
-    PageFtl, PageFtlLock, PageFtlSegment, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
-};
+use crate::ftl::{PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// C's `req.tv_sec = 1` (`ftl/page/page-core.c:35`), the pause between two GC
 /// thread turns.
 const GC_THREAD_INTERVAL: Duration = Duration::from_secs(1);
-
-/// The FTLs whose collector has been asked to stop, keyed by FTL address.
-///
-/// C keeps one `static int is_gc_thread_exit` for the whole process
-/// (`ftl/page/page-core.c:24`), so one FTL's close (`:422`) stops every
-/// collector. Keying by FTL here lets two FTLs shut down independently.
-/// `close` removes the key after the join.
-static GC_THREAD_STOP: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
-
-/// The GC thread stop set, taken through [`crate::ftl::lock_recover`]. The set
-/// holds addresses whose updates cannot panic, so recovery only ever sees a
-/// poison another thread left behind.
-fn gc_thread_stop() -> MutexGuard<'static, Option<HashSet<usize>>> {
-    crate::ftl::lock_recover(&GC_THREAD_STOP)
-}
-
-/// Ask the collector of the FTL at `key` to stop, C's
-/// `__atomic_store_n(&is_gc_thread_exit, 1)`.
-fn request_gc_stop(key: usize) {
-    gc_thread_stop()
-        .get_or_insert_with(HashSet::new)
-        .insert(key);
-}
-
-/// Forget the stop request of the FTL at `key`, C's
-/// `__atomic_store_n(&is_gc_thread_exit, 0)`.
-fn clear_gc_stop(key: usize) {
-    if let Some(stops) = gc_thread_stop().as_mut() {
-        stops.remove(&key);
-    }
-}
-
-/// Whether the collector of the FTL at `key` has been asked to stop, C's
-/// `__atomic_load_n(&is_gc_thread_exit)`.
-fn gc_stop_requested(key: usize) -> bool {
-    gc_thread_stop()
-        .as_ref()
-        .is_some_and(|stops| stops.contains(&key))
-}
 
 /// C's `BITS_TO_UINT64_ALIGN`: the bytes one bitmap of `bits` bits takes, one
 /// `u64` bucket per 64 bits.
@@ -217,131 +175,50 @@ fn gc_thread_iteration(pgftl: &mut PageFtl) -> bool {
     }
 }
 
-/// The FTL pointer the collector thread carries, as a `Send` handle.
+/// Spawn the collector thread over the shared page FTL.
 ///
-/// A Rust thread's closure must be `Send` and [`PageFtl`] is not, so the
-/// pointer is wrapped. C passed the same pointer to `pthread_create` with no
-/// such bound. Safety follows C: the FTL stays alive and unmoved until the join
-/// in [`close`], and the collector touches nothing but it.
-struct GcThreadTarget(*mut PageFtl);
-
-// SAFETY: `open` spawns the thread over an FTL it holds alive until `close`
-// joins it, and `GcThreadTarget` is a plain pointer wrapper whose only
-// operation is to be moved into that thread.
-unsafe impl Send for GcThreadTarget {}
+/// # Errors
+/// Returns the thread spawn error.
+pub(crate) fn spawn_collector(
+    state: Arc<Mutex<PageFtl>>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("page-ftl-gc".to_string())
+        .spawn(move || gc_thread_main(state, stop))
+}
 
 /// C's `page_ftl_gc_thread` (`ftl/page/page-core.c:33`): sleep, then run one
-/// [`gc_thread_iteration`] until the exit flag is raised or a pass fails. The
-/// target stays alive until the join in [`close`], the contract C's
-/// `pthread_create` relies on.
-fn gc_thread_main(target: GcThreadTarget) {
-    let pgftl = target.0;
-    assert!(!pgftl.is_null(), "the garbage collector has no page FTL");
-    // No startup field read: `open` checked the device, and `close` may join
-    // while the allocation is still owned.
-
+/// [`gc_thread_iteration`] until the stop flag is raised or a pass fails.
+fn gc_thread_main(state: Arc<Mutex<PageFtl>>, stop: Arc<AtomicBool>) {
     loop {
         std::thread::sleep(GC_THREAD_INTERVAL);
-        let exit_requested = gc_stop_requested(pgftl as usize);
-        // Leave before taking the FTL: `close` joins this thread while it
-        // still holds the fixture, and an exit request needs no pass.
-        if exit_requested {
+        if stop.load(Ordering::SeqCst) {
             break;
         }
-        // C's thread reaches the FTL through `page_ftl_gc_from_list`, which
-        // takes `pgftl->mutex` itself (`page-gc.c:259`, `:283`). The native
-        // path owns the borrow, so the mutex is held here.
-        // SAFETY: the target FTL stays live and unmoved until `close` joins
-        // this thread.
-        let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-        if !gc_thread_iteration(lock.get()) {
+        let mut pgftl = crate::ftl::lock_recover(&state);
+        if !gc_thread_iteration(&mut pgftl) {
             break;
         }
     }
 }
 
-/// C's `page_ftl_open` (`ftl/page/page-core.c:240`): bring an FTL up on its
-/// `dev`.
+/// C's `page_ftl_open` setup without a collector thread.
 ///
-/// Returns 0 or a negated errno. A failure releases everything by running
-/// [`close`], C's `exception` label. The flash boundary reaches this through
-/// the FTL implementation in [`crate::ftl::page_interface`].
-///
-/// # Safety
-/// `pgftl` is a live, unmoved FTL with a device or `NULL`, `name` is `NULL` or
-/// a NUL terminated string, and the allocation stays alive and unmoved until
-/// [`close`] joins the collector this call spawns.
-pub unsafe fn open(pgftl: *mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
-    open_impl(pgftl, name, flags, true)
-}
-
-/// [`open`] with no collector thread. Tests that drive the FTL internals
-/// directly hold a borrow without the lock, so a live collector would race. The
-/// collector has its own tests.
-///
-/// # Safety
-/// Same pointer and string contract as [`open`], without the thread lifetime.
-#[cfg(test)]
-pub(crate) unsafe fn open_without_collector(
-    pgftl: *mut PageFtl,
-    name: Option<&CStr>,
-    flags: c_int,
-) -> c_int {
-    open_impl(pgftl, name, flags, false)
-}
-
-/// # Safety
-/// Same pointer and string contract as [`open`]. When `spawn_collector` is
-/// true, the allocation must stay alive and unmoved until [`close`] joins the
-/// collector.
-unsafe fn open_impl(
-    pgftl: *mut PageFtl,
-    name: Option<&CStr>,
-    flags: c_int,
-    spawn_collector: bool,
-) -> c_int {
-    let err = open_setup(&mut *pgftl, name, flags);
+/// The shared page FTL handle spawns the collector under its state mutex after
+/// this returns success. Tests call this directly when they drive internals
+/// without a background thread.
+pub fn open_without_collector(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
+    let err = open_setup(pgftl, name, flags);
     if err != 0 {
         return open_failed(pgftl, err);
     }
-
-    let key = pgftl as usize;
-    clear_gc_stop(key);
-    if !spawn_collector {
-        return 0;
-    }
-    // C's `pthread_create`. The spawn error's errno is C's `status`, reported
-    // negated. `EAGAIN` is the fallback for an `io::Error` that carries none,
-    // the code resource exhaustion produces.
-    let target = GcThreadTarget(pgftl);
-    let collector = std::thread::Builder::new()
-        // `Builder::name` takes a `String` on this toolchain.
-        .name("page-ftl-gc".to_string())
-        .spawn(move || gc_thread_main(target));
-    match collector {
-        Ok(handle) => {
-            // Under the mutex, so an early-waking collector cannot be in a pass
-            // while the owner writes these fields.
-            let _guard = crate::ftl::lock_recover(&(*pgftl).lock);
-            (*pgftl).gc_thread = Some(handle);
-            0
-        }
-        Err(err) => {
-            pr_err!("garbage collection thread creation failed");
-            let errno = err.raw_os_error().unwrap_or(libc::EAGAIN);
-            open_failed(pgftl, -errno)
-        }
-    }
+    0
 }
 
-/// The part of [`open`] that runs before the collector exists, so it may hold
-/// the `&mut PageFtl`. Returns 0 or the negated errno [`open`] passes to
-/// `close` through its exception path.
-///
-/// # Safety
-/// `pgftl` is a live, unmoved FTL and `name` is `NULL` or a NUL terminated
-/// string.
-unsafe fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
+/// The part of open that runs before the collector exists. Returns 0 or the
+/// negated errno that open reports through its exception path.
+fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     if !pgftl.has_device() {
         pr_err!("page FTL has no device");
         return -libc::EINVAL;
@@ -401,49 +278,20 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> 
     }
 }
 
-/// C's `open` exception path: release what the call allocated and report
-/// `err`.
-fn open_failed(pgftl: *mut PageFtl, err: c_int) -> c_int {
-    // SAFETY: `open` owns the live, unmoved FTL pointer and no collector exists
-    // when setup fails, which is the contract `close` expects.
-    let _ = unsafe { close(pgftl) };
+/// Open's exception path: release what the call allocated and report `err`.
+fn open_failed(pgftl: &mut PageFtl, err: c_int) -> c_int {
+    let _ = close_with_status(pgftl, false);
     err
 }
 
-/// C's `page_ftl_close` (`ftl/page/page-core.c:414`): compact the journal into
-/// a checkpoint, stop the GC thread, release every allocation and close the
-/// device.
+/// C's `page_ftl_close` cleanup: compact the journal into a checkpoint,
+/// release every allocation and close the device.
 ///
 /// A panicked collector left the mapping half updated, so this close skips the
 /// checkpoint and leaves the durable journal for recovery.
 ///
 /// Returns the device's result, and 0 when there is no device to close.
-///
-/// # Safety
-/// `pgftl` came from [`open`] or is an empty structure, no other caller uses
-/// it while this runs, and it stays alive and unmoved until the join ends.
-pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
-    let key = pgftl as usize;
-    request_gc_stop(key);
-
-    // Take the handle under the mutex: the collector may be in a pass, and
-    // `gc_thread` sits in the allocation its borrow covers.
-    let collector = {
-        let _guard = crate::ftl::lock_recover(&(*pgftl).lock);
-        (*pgftl).gc_thread.take()
-    };
-    // C joins whatever `gc_thread` holds, including the zeroed field `open`
-    // left behind on failure. The port joins only the thread it spawned and
-    // takes the handle out, so a second close cannot join twice.
-    let collector_panicked = match collector {
-        Some(collector) => collector.join().is_err(),
-        None => false,
-    };
-    clear_gc_stop(key);
-
-    // The collector is gone, so the rest may borrow the FTL again.
-    let pgftl = &mut *pgftl;
-
+pub(crate) fn close_with_status(pgftl: &mut PageFtl, collector_panicked: bool) -> c_int {
     if collector_panicked {
         pr_err!("the garbage collection thread panicked, leaving the journal for recovery");
     } else {
@@ -475,35 +323,19 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     0
 }
 
+/// Close an FTL with no running collector.
+pub(crate) fn close(pgftl: &mut PageFtl) -> c_int {
+    close_with_status(pgftl, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
-    use crate::ftl::test_support::CoreFixture;
-    use core::ffi::c_char;
-    use core::ptr;
-
-    unsafe fn open(pgftl: *mut PageFtl, name: *const c_char, flags: c_int) -> c_int {
-        let name = if name.is_null() {
-            None
-        } else {
-            Some(CStr::from_ptr(name))
-        };
-        super::open(pgftl, name, flags)
-    }
-
-    unsafe fn open_without_collector(
-        pgftl: *mut PageFtl,
-        name: *const c_char,
-        flags: c_int,
-    ) -> c_int {
-        let name = if name.is_null() {
-            None
-        } else {
-            Some(CStr::from_ptr(name))
-        };
-        super::open_without_collector(pgftl, name, flags)
-    }
+    use crate::ftl::page_interface::PageFtlHandle;
+    use crate::ftl::test_support::{CoreFixture, TestFaults};
+    use crate::ftl::Ftl;
+    use std::sync::Arc;
 
     /// Two segments of four pages: small enough that a write and an overwrite
     /// reach the collection queue.
@@ -523,22 +355,21 @@ mod tests {
     /// pages each.
     fn opened_fixture() -> CoreFixture {
         let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), FLAGS)
-            },
-            0
-        );
+        assert_eq!(open_without_collector(f.pgftl.as_mut(), None, FLAGS), 0);
         f
     }
 
-    fn opened_fixture_with_collector() -> CoreFixture {
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe { open(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), FLAGS) },
-            0
-        );
-        f
+    fn into_handle(mut fixture: CoreFixture) -> (PageFtlHandle, Arc<TestFaults>) {
+        let pgftl = std::mem::replace(&mut fixture.pgftl, Box::new(PageFtl::new()));
+        let faults = Arc::clone(&fixture.faults);
+        (PageFtlHandle::new(*pgftl), faults)
+    }
+
+    fn opened_handle() -> (PageFtlHandle, Arc<TestFaults>) {
+        let fixture = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
+        let (mut handle, faults) = into_handle(fixture);
+        assert_eq!(handle.open(None, FLAGS), 0);
+        (handle, faults)
     }
 
     /// Whether `segment`'s `use_bits` bitmap is clear.
@@ -548,28 +379,19 @@ mod tests {
 
     #[test]
     fn open_close_lifecycle_releases_every_resource() {
-        let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        let key = core::ptr::addr_of!(*f.pgftl) as usize;
+        let (mut handle, _faults) = opened_handle();
 
-        assert_eq!(
-            unsafe { open(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), FLAGS) },
-            0
-        );
-
-        // The device is open: its backend filled the store, bad segment bitmap
-        // and geometry the FTL then read.
-        assert_eq!(f.pgftl.dev().board().badseg_bitmap_len(), 1);
-        assert_eq!(
-            f.pgftl.dev().nr_segments(),
-            NR_SEGMENTS + journal::RESERVED_SEGMENTS
-        );
-        assert_eq!(f.pgftl.dev().pages_per_segment(), PAGES_PER_SEGMENT);
-
-        // The open holds no lock. The collector takes it once a second.
-        assert!(f.pgftl.lock.try_lock().is_ok());
         {
-            let mut lock = unsafe { PageFtlLock::acquire(core::ptr::addr_of_mut!(*f.pgftl)) };
-            let pgftl = lock.get();
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            // The device is open: its backend filled the store, bad segment
+            // bitmap and geometry the FTL then read.
+            assert_eq!(pgftl.dev().board().badseg_bitmap_len(), 1);
+            assert_eq!(
+                pgftl.dev().nr_segments(),
+                NR_SEGMENTS + journal::RESERVED_SEGMENTS
+            );
+            assert_eq!(pgftl.dev().pages_per_segment(), PAGES_PER_SEGMENT);
+
             assert!(!pgftl.trans_map.is_empty());
             assert_eq!(pgftl.map_entries(), NR_SEGMENTS * PAGES_PER_SEGMENT + 1);
             assert_eq!(pgftl.trans_map[0], PADDR_EMPTY);
@@ -581,87 +403,67 @@ mod tests {
             assert_eq!(pgftl.o_flags, FLAGS);
             assert!(pgftl.gc_thread.is_some(), "the GC thread is running");
         }
-        assert!(!gc_stop_requested(key));
+        assert!(!handle.stop.load(Ordering::SeqCst));
 
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
+        assert_eq!(handle.close(), 0);
 
         // Everything the open allocated is gone again and the thread is joined.
-        let pgftl = f.pgftl.as_mut();
-        assert!(pgftl.trans_map.is_empty());
-        assert!(pgftl.segments.is_empty());
-        assert!(pgftl.gc_seg_bits.is_empty());
-        assert!(pgftl.gc_list.is_empty());
-        assert!(pgftl.gc_thread.is_none());
+        {
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(pgftl.trans_map.is_empty());
+            assert!(pgftl.segments.is_empty());
+            assert!(pgftl.gc_seg_bits.is_empty());
+            assert!(pgftl.gc_list.is_empty());
+            assert!(pgftl.gc_thread.is_none());
 
-        // The device is closed too: the ramdisk released its bitmap.
-        assert_eq!(f.pgftl.dev().board().badseg_bitmap_len(), 0);
+            // The device is closed too: the ramdisk released its bitmap.
+            assert_eq!(pgftl.dev().board().badseg_bitmap_len(), 0);
+        }
 
         // A second lifecycle without `O_CREAT`, which C warns about and
         // accepts. The open reinitializes everything the close released.
-        let mut reopened = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open(
-                    core::ptr::addr_of_mut!(*reopened.pgftl),
-                    ptr::null(),
-                    libc::O_RDWR,
-                )
-            },
-            0
-        );
+        let reopened = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
+        let (mut reopened, _) = into_handle(reopened);
+        assert_eq!(reopened.open(None, libc::O_RDWR), 0);
         {
-            let mut lock =
-                unsafe { PageFtlLock::acquire(core::ptr::addr_of_mut!(*reopened.pgftl)) };
-            let pgftl = lock.get();
+            let pgftl = crate::ftl::lock_recover(&reopened.state);
             assert_eq!(pgftl.o_flags, libc::O_RDWR);
             assert!(!pgftl.trans_map.is_empty());
             assert!(!pgftl.segments.is_empty());
             assert!(pgftl.gc_thread.is_some());
         }
-        assert_eq!(
-            unsafe { close(core::ptr::addr_of_mut!(*reopened.pgftl)) },
-            0
-        );
-        assert!(reopened.pgftl.trans_map.is_empty());
+        assert_eq!(reopened.close(), 0);
+        assert!(crate::ftl::lock_recover(&reopened.state)
+            .trans_map
+            .is_empty());
     }
 
     #[test]
     fn gc_stop_requests_are_per_ftl() {
         // C's one global flag means one FTL's close stops every collector
-        // (`ftl/page/page-core.c:24`, `:422`). The port keys the request by
-        // FTL, letting two FTLs shut down independently.
-        let mut first = opened_fixture_with_collector();
-        let mut second = opened_fixture_with_collector();
-        let first_key = core::ptr::addr_of!(*first.pgftl) as usize;
-        let second_key = core::ptr::addr_of!(*second.pgftl) as usize;
-        assert_ne!(first_key, second_key);
+        // (`ftl/page/page-core.c:24`, `:422`). Each handle owns its stop flag,
+        // so two FTLs shut down independently.
+        let (mut first, _first_faults) = opened_handle();
+        let (mut second, _second_faults) = opened_handle();
 
-        assert!(!gc_stop_requested(first_key));
-        assert!(!gc_stop_requested(second_key));
+        assert!(!first.stop.load(Ordering::SeqCst));
+        assert!(!second.stop.load(Ordering::SeqCst));
 
-        request_gc_stop(first_key);
-        assert!(gc_stop_requested(first_key));
-        assert!(!gc_stop_requested(second_key), "the request is keyed");
+        first.stop.store(true, Ordering::SeqCst);
+        assert!(first.stop.load(Ordering::SeqCst));
+        assert!(!second.stop.load(Ordering::SeqCst));
 
-        // Both lifecycle ends join their own thread, and the close releases
-        // the key it set.
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*first.pgftl)) }, 0);
-        assert!(!gc_stop_requested(first_key));
-        assert!(first.pgftl.gc_thread.is_none());
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*second.pgftl)) }, 0);
-        assert!(!gc_stop_requested(second_key));
-        assert!(second.pgftl.gc_thread.is_none());
+        assert_eq!(first.close(), 0);
+        assert!(crate::ftl::lock_recover(&first.state).gc_thread.is_none());
+        assert!(crate::ftl::lock_recover(&second.state).gc_thread.is_some());
+        assert_eq!(second.close(), 0);
+        assert!(crate::ftl::lock_recover(&second.state).gc_thread.is_none());
     }
 
     #[test]
     fn segment_and_bitmap_allocation_matches_c() {
         let mut f = CoreFixture::new(NR_SEGMENTS + 1, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), FLAGS)
-            },
-            0
-        );
+        assert_eq!(open_without_collector(f.pgftl.as_mut(), None, FLAGS), 0);
 
         let pgftl = f.pgftl.as_mut();
         let mut bitmaps = Vec::new();
@@ -801,12 +603,7 @@ mod tests {
         const FILL: usize = SEGMENTS * PAGES_PER_SEGMENT - 8;
 
         let mut f = CoreFixture::new(SEGMENTS, PAGES_PER_SEGMENT);
-        assert_eq!(
-            unsafe {
-                open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), FLAGS)
-            },
-            0
-        );
+        assert_eq!(open_without_collector(f.pgftl.as_mut(), None, FLAGS), 0);
 
         // The thread loop checks the exit request before this runs, so a pass
         // is the only thing left to test here.
@@ -888,7 +685,7 @@ mod tests {
         assert_eq!(pgftl.gc_list.len(), 1);
         assert!(!pgftl.segments[1].lpn_list.is_empty());
 
-        assert_eq!(unsafe { close(core::ptr::addr_of_mut!(*f.pgftl)) }, 0);
+        assert_eq!(close(f.pgftl.as_mut()), 0);
         assert!(f.pgftl.gc_list.is_empty());
         assert!(f.pgftl.segments.is_empty());
     }
@@ -898,20 +695,18 @@ mod tests {
         let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
         let mut bare: PageFtl = PageFtl::new();
 
-        unsafe {
-            assert_eq!(
-                open(core::ptr::addr_of_mut!(bare), ptr::null(), FLAGS),
-                -libc::EINVAL,
-                "a page FTL without a device"
-            );
+        assert_eq!(
+            open_without_collector(&mut bare, None, FLAGS),
+            -libc::EINVAL,
+            "a page FTL without a device"
+        );
 
-            // Closing an FTL that was never opened has nothing to release, no
-            // thread to join and reports the device's result.
-            assert_eq!(close(core::ptr::addr_of_mut!(*f.pgftl)), 0);
+        // Closing an FTL that was never opened has nothing to release, no
+        // thread to join and reports the device's result.
+        assert_eq!(close(f.pgftl.as_mut()), 0);
 
-            // The same without a device: nothing to close or release.
-            assert_eq!(close(core::ptr::addr_of_mut!(bare)), 0);
-        }
+        // The same without a device: nothing to close or release.
+        assert_eq!(close(&mut bare), 0);
 
         // The guards ran before anything was touched.
         assert!(f.pgftl.trans_map.is_empty());
@@ -923,9 +718,7 @@ mod tests {
     #[test]
     fn failed_device_open_maps_to_einval_and_leaves_nothing_allocated() {
         let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        let ret = f.with_failing_open(|f| unsafe {
-            open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), FLAGS)
-        });
+        let ret = f.with_failing_open(|f| open_without_collector(f.pgftl.as_mut(), None, FLAGS));
         assert_eq!(ret, -libc::EINVAL, "C maps every device failure to EINVAL");
         assert!(f.pgftl.trans_map.is_empty());
         assert!(f.pgftl.segments.is_empty());
@@ -940,9 +733,7 @@ mod tests {
         // segments of four pages ask for a 256TiB allocation, which `malloc`
         // refuses as C's `-ENOMEM` (`page-core.c:217-220`).
         let mut f = CoreFixture::new(1usize << 44, PAGES_PER_SEGMENT);
-        let ret = unsafe {
-            open_without_collector(core::ptr::addr_of_mut!(*f.pgftl), ptr::null(), FLAGS)
-        };
+        let ret = open_without_collector(f.pgftl.as_mut(), None, FLAGS);
         assert_eq!(ret, -libc::ENOMEM);
 
         // The failed open released everything it had taken.
