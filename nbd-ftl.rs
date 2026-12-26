@@ -6,8 +6,10 @@
 //!
 //! Build with `cargo build --features nbd --bin nbd-ftl`. Attaching needs
 //! Linux with the NBD driver and an open `/dev/nbdN`, normally as root.
-//! The FTL open name is also the checkpoint base (`-n`), and a zone backend
-//! needs its device node as that name.
+//! The FTL open name (`-n`) names the backend storage. A zone backend needs
+//! its device node and the file backend needs its backing file path. Recovery
+//! uses the on-device journal and checkpoint slots, so persistence across runs
+//! needs a persistent backend such as file or zone.
 
 use core::ffi::{c_int, c_void};
 use core::ptr;
@@ -71,8 +73,8 @@ const NBD_SET_FLAGS: c_ulong = 0xab0a;
 const USAGE: &str = "\
 usage: nbd-ftl [-d <device>] [-n <name>] <nbd-device>
 
-  -d <device>  device backend: ramdisk (default), bluedbm, zone or raspberry
-  -n <name>    FTL open name and checkpoint base (zone needs its device node)
+  -d <device>  device backend: ramdisk (default), file, bluedbm, zone or raspberry
+  -n <name>    FTL open name (zone device node or file backend path)
   -h           print this help";
 
 /// Set by the SIGINT/SIGTERM handler and polled by the request loop.
@@ -136,9 +138,9 @@ impl Ftl {
 
     /// Read the capacity exposed to the block layer.
     ///
-    /// The raw device keeps a fifth of its pages free for garbage collection
-    /// and overwrite allocation, so the advertised capacity is smaller than
-    /// the physical total.
+    /// The raw device keeps a fifth of its pages back for reserved journal and
+    /// checkpoint segments, garbage collection and overwrite allocation, so
+    /// the advertised capacity is smaller than the physical total.
     ///
     /// # Safety
     /// `flash` is an initialized flash handle whose page FTL open succeeded.
@@ -534,6 +536,7 @@ struct Options {
 fn device_from_name(name: &str) -> Option<DeviceModule> {
     match name {
         "ramdisk" => Some(DeviceModule::Ramdisk),
+        "file" => Some(DeviceModule::File),
         "bluedbm" => Some(DeviceModule::Bluedbm),
         "zone" => Some(DeviceModule::Zone),
         "raspberry" => Some(DeviceModule::Raspberry),
@@ -652,6 +655,14 @@ mod tests {
         );
         assert_eq!(parse_ok(&["-h"]), Invocation::Help);
         assert_eq!(
+            parse_ok(&["-d", "file", "-n", "/tmp/ftl-state", "/dev/nbd0"]),
+            Invocation::Run(Options {
+                nbd_device: PathBuf::from("/dev/nbd0"),
+                device: DeviceModule::File,
+                name: Some(CString::new("/tmp/ftl-state").unwrap()),
+            })
+        );
+        assert_eq!(
             parse_ok(&["--", "--nbd"]),
             Invocation::Run(Options {
                 nbd_device: PathBuf::from("--nbd"),
@@ -715,8 +726,6 @@ mod tests {
             std::env::temp_dir().display(),
             std::process::id()
         );
-        let checkpoint_path = format!("{base}.ckpt");
-        let _ = std::fs::remove_file(&checkpoint_path);
         let name = CString::new(base.as_bytes()).unwrap();
 
         let ftl = Ftl::open(DeviceModule::Ramdisk, Some(&name)).expect("open ramdisk");
@@ -802,9 +811,5 @@ mod tests {
             .join()
             .expect("server thread")
             .expect("server result");
-
-        let saved = std::fs::metadata(&checkpoint_path).expect("checkpoint saved on close");
-        assert!(saved.len() > 0);
-        let _ = std::fs::remove_file(&checkpoint_path);
     }
 }

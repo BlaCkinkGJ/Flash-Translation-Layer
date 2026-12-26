@@ -29,6 +29,12 @@ geometry:
     page_bits: 7
     block_bits: 19
     page_size: 8192
+  file:
+    bus_bits: 2
+    chip_bits: 2
+    page_bits: 7
+    block_bits: 6
+    page_size: 8192
   zone:
     bus_bits: 3
     chip_bits: 3
