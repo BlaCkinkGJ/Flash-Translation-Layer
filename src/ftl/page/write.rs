@@ -21,7 +21,7 @@
 //! 8K and doubles the physical bytes per logical byte. That amplification is
 //! inherent to the page geometry, not a buffer allocation cost.
 //!
-//! Deviations from C are in the [`crate::ftl::page`] module docs.
+//! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -33,7 +33,10 @@ use crate::bits;
 use crate::device::{
     device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
 };
-use crate::ftl::page::{map, read, PageFtl, PageFtlLock};
+use crate::ftl::journal;
+use crate::ftl::page::map as page_map;
+use crate::ftl::page::read as page_read;
+use crate::ftl::page::{PageFtl, PageFtlLock};
 use crate::{pr_debug, pr_err};
 
 std::thread_local! {
@@ -135,7 +138,7 @@ fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io:
     read_rq.data = buffer.as_mut_ptr() as *mut c_void;
     read_rq.end_rq = None;
 
-    if read::read_page(pgftl, &mut read_rq).is_err() {
+    if page_read::read_page(pgftl, &mut read_rq).is_err() {
         pr_err!("previous buffer read failed");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
@@ -157,7 +160,7 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
     // C discards `page_ftl_update_map`'s result here
     // (`ftl/page/page-write.c:133`), so an out of range mapping is not
     // reported and the write still counts as done.
-    let _ = map::update_map(pgftl, sector, paddr.lpn);
+    let _ = page_map::update_map(pgftl, sector, paddr.lpn);
 
     pr_debug!(
         "new address: {} => {} (seg: {})",
@@ -202,7 +205,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     // C checks `lpn > nr_entries` (`ftl/page/page-write.c:175-179`), letting
     // the slot one past the table through and reading `trans_map` out of
     // bounds. `update_map` already refuses that slot with `lpn >= map_size`
-    // (`src/ftl/page/map.rs`), and this guard matches it. See `crate::ftl::page`.
+    // (`src/ftl/page/map.rs`), and this guard matches it. See `crate::ftl`.
     let nr_entries = pgftl.map_entries();
     if lpn >= nr_entries {
         pr_err!("invalid lpn detected (lpn: {}, max: {})", lpn, nr_entries);
@@ -218,10 +221,12 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
 
-    let Some(paddr) = map::get_free_page(pgftl) else {
+    let Some(paddr) = page_map::get_free_page(pgftl) else {
         pr_err!("cannot allocate the valid page from device");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
+
+    journal::append_claim(pgftl, paddr).inspect_err(|_| pr_err!("journal claim failed"))?;
 
     // A whole-page write replaces every byte, so it needs neither a page buffer
     // nor the read for overwrite: the device takes the caller's bytes and the
@@ -324,6 +329,9 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         let errno = if ret < 0 { -ret as i32 } else { libc::EIO };
         return Err(io::Error::from_raw_os_error(errno));
     }
+
+    journal::flush_journal(pgftl)?;
+    journal::append_commit(pgftl, lpn, paddr).inspect_err(|_| pr_err!("journal commit failed"))?;
 
     update_metadata(pgftl, paddr, sector);
 
@@ -450,6 +458,7 @@ mod tests {
             read: Some(failing_read),
             erase: unsafe { (*saved).erase },
             close: unsafe { (*saved).close },
+            flush: unsafe { (*saved).flush },
         };
         unsafe { (*f.dev).d_op = &failing };
 
@@ -751,6 +760,7 @@ mod tests {
         read: None,
         erase: None,
         close: None,
+        flush: None,
     };
 
     /// Fails every device read with `EIO`.
@@ -764,6 +774,7 @@ mod tests {
         read: Some(failing_read),
         erase: None,
         close: None,
+        flush: None,
     };
 
     #[test]

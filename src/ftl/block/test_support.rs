@@ -205,6 +205,10 @@ impl DeviceOperations for TestBackend {
         }
         0
     }
+
+    unsafe fn flush(&self, _dev: *mut device) -> c_int {
+        0
+    }
 }
 
 /// A block FTL over a test backend, with lifecycle cleanup.

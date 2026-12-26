@@ -23,7 +23,9 @@ use crate::device::{
     device, device_address, device_operations, device_request, DeviceDirection, DeviceModule,
     Request, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
-use crate::ftl::page::{read, write, PageFtl, PageFtlSegment};
+use crate::ftl::page::read as page_read;
+use crate::ftl::page::write as page_write;
+use crate::ftl::page::{PageFtl, PageFtlSegment};
 
 /// `u64` words reserved for one segment's `use_bits` bitmap. C sizes it with
 /// `BITS_TO_UINT64_ALIGN(pages_per_segment)`, and this is comfortably past it
@@ -122,6 +124,7 @@ impl Fixture {
                 read: Some(failing_read),
                 erase: None,
                 close: None,
+                flush: None,
             },
             body,
         )
@@ -140,6 +143,7 @@ impl Fixture {
                 read: None,
                 erase: Some(failing_erase),
                 close: None,
+                flush: None,
             },
             body,
         )
@@ -161,6 +165,7 @@ impl Fixture {
             read: ops.read.or(real.read),
             erase: ops.erase.or(real.erase),
             close: real.close,
+            flush: ops.flush.or(real.flush),
         };
         (*self.dev).d_op = &broken;
         let ret = body(self);
@@ -231,7 +236,7 @@ unsafe fn dev_write(dev: *mut device, request: *mut device_request) -> isize {
     write(dev, request)
 }
 
-/// A ramdisk device plus an unopened [`PageFtl`], for the `core`
+/// A ramdisk device plus an unopened [`PageFtl`], for the `page_core`
 /// lifecycle tests.
 ///
 /// [`Fixture`] builds the FTL's state by hand because the read, write and GC
@@ -271,7 +276,7 @@ impl CoreFixture {
             assert_eq!(open_device(dev), 0);
             (*dev).info.nr_bus = 1;
             (*dev).info.nr_chips = 1;
-            (*dev).info.package.nr_blocks = nr_segments;
+            (*dev).info.package.nr_blocks = nr_segments + crate::ftl::journal::RESERVED_SEGMENTS;
             (*dev).info.package.block.nr_pages = pages_per_segment;
         }
 
@@ -286,6 +291,7 @@ impl CoreFixture {
             read: real.read,
             erase: real.erase,
             close: real.close,
+            flush: real.flush,
         }));
         unsafe { (*dev).d_op = ops };
 
@@ -327,6 +333,7 @@ impl CoreFixture {
             read: Some(failing_read),
             erase: real.erase,
             close: real.close,
+            flush: real.flush,
         };
         self.with_ops(&broken, body)
     }
@@ -358,7 +365,7 @@ impl Drop for Fixture {
 }
 
 /// Write `data.len()` bytes at absolute byte `sector` through
-/// [`write::write_page`].
+/// [`page_write::write_page`].
 pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<usize> {
     let mut request = Request::new().expect("allocate a request");
     request.flag = DeviceDirection::Write.into();
@@ -366,7 +373,7 @@ pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<u
     request.data_len = data.len();
     request.data = data.as_mut_ptr() as *mut core::ffi::c_void;
     request.end_rq = None;
-    write::write_page(&mut f.pgftl, &mut request)
+    page_write::write_page(&mut f.pgftl, &mut request)
 }
 
 /// Read `buf.len()` bytes at absolute byte `sector` through the read path.
@@ -376,7 +383,7 @@ pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usi
     request.sector = sector;
     request.data_len = buf.len();
     request.data = buf.as_mut_ptr() as *mut core::ffi::c_void;
-    read::read_page(&mut f.pgftl, &mut request)
+    page_read::read_page(&mut f.pgftl, &mut request)
 }
 
 /// Read physical page `ppn` straight from the device.

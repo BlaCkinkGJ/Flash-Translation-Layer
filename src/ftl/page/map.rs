@@ -40,7 +40,7 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
     }
 
     let dev = pgftl.dev();
-    let nr_segments = dev.nr_segments();
+    let nr_segments = pgftl.user_segments();
     let pages_per_segment = dev.pages_per_segment();
     let badseg_bitmap = dev.badseg_bitmap;
 
@@ -341,7 +341,7 @@ mod tests {
         // BITS_NOT_FOUND, so the port warns, retries, and re-assigns
         // alloc_segnum to the segment that supplied the page. C's scan returns
         // a bit at or past pages_per_segment, hands that out-of-range page from
-        // segment 0, and does not retry. See the deviation in `crate::ftl::page`.
+        // segment 0, and does not retry. See the deviation in `crate::ftl`.
         assert_eq!(f.pgftl.alloc_segnum, 1);
         // The desynced segment keeps its stale free-page counter, unlike C,
         // which decrements it for the out-of-range page.

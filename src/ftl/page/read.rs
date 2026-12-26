@@ -11,7 +11,7 @@
 //! for a partial page, then waits on the request's condition variable. The
 //! completion callback copies the subrange out only in the scratch case.
 //!
-//! Deviations from C are in the [`crate::ftl::page`] module docs.
+//! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -129,7 +129,7 @@ pub fn read_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resul
     // (`ftl/page/page-read.c:71-78`), so a sector past the L2P table reads one
     // entry past its end. The port refuses it with the bound `update_map`
     // already applies, and the C ABI mirror reports the same `-EINVAL`. See
-    // `crate::ftl::page`.
+    // `crate::ftl`.
     let map_entries = pgftl.map_entries();
     if lpn >= map_entries {
         pr_err!("invalid lpn detected (lpn: {}, max: {})", lpn, map_entries);
@@ -264,7 +264,7 @@ mod tests {
     use super::*;
     use crate::device::ramdisk;
     use crate::device::{device, DeviceModule, DeviceOperations, Request, DEVICE_PAGE_SIZE};
-    use crate::ftl::page::map;
+    use crate::ftl::page::map as page_map;
     use core::ffi::{c_char, c_int};
     use core::mem::MaybeUninit;
 
@@ -332,6 +332,10 @@ mod tests {
         unsafe fn close(&self, _dev: *mut device) -> c_int {
             0
         }
+
+        unsafe fn flush(&self, _dev: *mut device) -> c_int {
+            0
+        }
     }
 
     /// A position dependent byte, so a copy from the wrong page or the wrong
@@ -346,7 +350,7 @@ mod tests {
     }
 
     /// Program logical page `lpn` through the device layer, then record its
-    /// physical page in the L2P table through `map`.
+    /// physical page in the L2P table through `page_map`.
     fn program(f: &mut Fixture, lpn: usize) {
         unsafe {
             let ppn = 1024 + lpn as u32;
@@ -361,7 +365,7 @@ mod tests {
             request.end_rq = None;
             let write = (*(*f.dev).d_op).write.expect("ramdisk vtable has write");
             assert_eq!(write(f.dev, request.as_ptr()), DEVICE_PAGE_SIZE as isize);
-            map::update_map(&mut f.pgftl, lpn * DEVICE_PAGE_SIZE, ppn).unwrap();
+            page_map::update_map(&mut f.pgftl, lpn * DEVICE_PAGE_SIZE, ppn).unwrap();
         }
     }
 

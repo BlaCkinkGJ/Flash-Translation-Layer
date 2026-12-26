@@ -147,7 +147,8 @@ Other types are deliberately opaque. `PageFtlSegment` and `PageFtl`
 (`src/ftl/mod.rs:398,451`) are plain Rust types with no `repr` at all: C
 reaches the FTL through `flash_operations` and `flash->f_private`, never by
 offset, which `include/page.h:22-35` records. The same holds for the backend
-state in `ZoneBackend`, `Raspberry`, `Ramdisk` and `Bluedbm`, and for the
+state in `ZoneBackend`, `Raspberry`, `Ramdisk`, `Bluedbm` and `FileDevice`,
+and for the
 Rust-only tail of `lru_cache` (`src/lru.rs:72-86`). That last one has a
 consequence a consumer can trip over: `sizeof(struct lru_cache)` in C is
 smaller than the Rust value, so the header forbids sizing it by hand
@@ -235,6 +236,6 @@ the tree, which is why `gcc` is the only compiler a Linux build needs
 The C++ half of the wrapper is not exercised by any target, because no C++
 source lives here and the build deliberately needs no `g++`
 (`include/AGENTS.md:18`). It is checked by hand: a translation unit including
-all fourteen non-generated headers compiles clean under
+all non-generated headers compile clean under
 `g++ -std=c++17 -Wall -Wextra -Werror`. `docs/guards.md` records the same
 check.

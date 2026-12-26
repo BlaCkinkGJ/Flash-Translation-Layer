@@ -47,6 +47,7 @@ enum {
 	BLUEDBM_MODULE /**< select the bluedbm module */,
 	ZONE_MODULE /**< select the zone module */,
 	RASPBERRY_MODULE /**< select the raspberry module */,
+	FILE_MODULE /**< select the file-backed module */,
 };
 
 /**
@@ -185,6 +186,7 @@ struct device_operations {
 	ssize_t (*read)(struct device *, struct device_request *);
 	int (*erase)(struct device *, struct device_request *);
 	int (*close)(struct device *);
+	int (*flush)(struct device *);
 };
 
 /**
@@ -295,8 +297,8 @@ DEVICE_STATIC_ASSERT(sizeof(struct device_request) ==
 				     sizeof(void *),
 		     "device_request must end after rq_private");
 
-DEVICE_STATIC_ASSERT(sizeof(struct device_operations) == 5 * sizeof(void *),
-		     "device_operations must be five function pointers");
+DEVICE_STATIC_ASSERT(sizeof(struct device_operations) == 6 * sizeof(void *),
+		     "device_operations must be six function pointers");
 
 #undef DEVICE_STATIC_ASSERT
 #undef DEVICE_ALIGNOF

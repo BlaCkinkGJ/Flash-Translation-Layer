@@ -21,7 +21,7 @@
 //! callers. C has no such pair: its callers reach through `f_op` themselves
 //! (`integration-test.c:95`, `benchmark.c:646`).
 //!
-//! Deviations from C are in the [`crate::ftl::page`] module docs.
+//! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
@@ -29,7 +29,8 @@ use libc::{off_t, size_t, ssize_t};
 
 use crate::device::{device, DeviceDirection, Request};
 use crate::flash::{flash_device, flash_operations};
-use crate::ftl::page::{gc, page_core, PageFtl, PageFtlLock, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
+use crate::ftl::page::gc as page_gc;
+use crate::ftl::page::{page_core, PageFtl, PageFtlLock, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
 use crate::{pr_debug, pr_err, pr_info};
 
 /// The page FTL a flash handle carries, C's
@@ -82,7 +83,7 @@ unsafe extern "C" fn page_ftl_open_interface(
 ///
 /// The return value is C's, quirk included: a request that fails after an
 /// earlier one succeeded returns the byte count written so far, not an error
-/// (`ftl/page/page-interface.c:119-125`, `:140-144`). See [`crate::ftl::page`].
+/// (`ftl/page/page-interface.c:119-125`, `:140-144`). See [`crate::ftl`].
 ///
 /// # Safety
 /// `flash` is a live handle carrying an opened page FTL, and `buffer` points at
@@ -283,7 +284,7 @@ unsafe extern "C" fn page_ftl_close_interface(flash: *mut flash_device) -> c_int
 /// variadic argument. The two in-tree callers pass only the request
 /// (`integration-test.rs:322`, `example/rw_example.rs:97`), so the Rust slot is
 /// narrowed to that shape and the command reaches the operation type safely.
-/// See [`crate::ftl::page`].
+/// See [`crate::ftl`].
 ///
 /// # Safety
 /// `flash` is a live handle carrying an opened page FTL.
@@ -312,7 +313,7 @@ unsafe extern "C" fn page_ftl_ioctl_interface(flash: *mut flash_device, request:
     }
 
     device_rq.flag = DeviceDirection::Erase.into();
-    match gc::gc_from_list(pgftl, &mut device_rq, PAGE_FTL_GC_ALL) {
+    match page_gc::gc_from_list(pgftl, &mut device_rq, PAGE_FTL_GC_ALL) {
         Ok(ret) => ret as c_int,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO)),
     }

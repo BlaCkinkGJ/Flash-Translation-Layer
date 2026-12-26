@@ -783,6 +783,16 @@ impl DeviceOperations for Bluedbm {
         // `blocks_per_segment - 1` callbacks can still index these vectors.
         0
     }
+
+    /// libmemio exposes no barrier call, so this backend cannot prove a write
+    /// reached media before the journal continues. It reports success and stays
+    /// outside the power-loss guarantee.
+    ///
+    /// # Safety
+    /// `dev` is the device this backend was installed into.
+    unsafe fn flush(&self, _dev: *mut device) -> c_int {
+        0
+    }
 }
 
 /// The `memio_trim` erase callback, mirroring C's `bluedbm_erase_end_request`.

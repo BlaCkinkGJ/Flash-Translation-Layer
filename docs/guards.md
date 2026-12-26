@@ -22,6 +22,7 @@ struct or a prototype.
 | `BLOCK_H` | `include/block.h:8` | `make check` |
 | `BLUEDBM_H` | `include/bluedbm.h:8` | `make check` |
 | `CRC32_H` | `include/crc32.h:8` | `make check` |
+| `FILE_H` | `include/file.h:8` | `make check` |
 | `LIST_H` | `include/list.h:8` | `make check` |
 | `LRU_H` | `include/lru.h:10` | `make check` |
 | `RAMDISK_H` | `include/ramdisk.h:8` | `make check` |
@@ -116,30 +117,30 @@ a fake table into `MemioApi` for the erase path.
 
 ## Cargo features
 
-Six features gate backends, behaviours or the NBD binary. A feature that is off
-compiles its module out or skips its binary target, so the default build links
-no library it does not need.
+Eight features gate backends, behaviours or the NBD binary. A feature that is
+off compiles its module out, swaps in a no-op path or skips its binary target,
+so the default build links no library it does not need.
 
 | Feature | Protects | Verified by |
 | --- | --- | --- |
 | `silent` | `pr_*` macros are no-ops | `make test USE_LOG_SILENT=1` |
 | `legacy-random` | benchmark seed source | `make benchmark.out` |
+| `no-journal` | volatile mode | `cargo test --lib --features no-journal` |
+| `file` | file-backed persistent backend | `cargo test --features file` |
 | `nbd` | `nbd-ftl` binary | CI `nbd` job |
 | `bluedbm` | libmemio backend | `cargo build --features bluedbm` |
 | `raspberry` | libnand backend | `cargo test --features raspberry` |
 | `zone` | libzbd backend | `make zone-smoke`, `cargo test --features zone` |
 
-The features are declared at `Cargo.toml:43` (`silent`), `:48`
-(`legacy-random`), `:51` (`nbd`), `:57` (`bluedbm`), `:58` (`raspberry`)
-and `:59` (`zone`). The `silent` feature is the Rust side of
-`-DENABLE_LOG_SILENT` and swaps `pr_info!`, `pr_warn!` and `pr_err!` for
-no-ops (`src/log.rs:50-87`), which CI builds with
-`make clean && make test USE_LOG_SILENT=1` (`.github/workflows/build.yml:73-74`).
-`legacy-random` drops the `getentropy` seed (`benchmark.rs:555`). The three
-backend features are what select a backend module into the tree:
-`#[cfg(feature = "zone")] mod zone;` and the matching entry in the device
-table (`src/device/mod.rs:597-629`). The `nbd` feature only enables the
-`nbd-ftl` binary (`Cargo.toml:33-38`, `:50-51`).
+The features are declared in `Cargo.toml`'s `[features]` section. The `silent`
+feature is the Rust side of `-DENABLE_LOG_SILENT` and swaps `pr_info!`,
+`pr_warn!` and `pr_err!` for no-ops (`src/log.rs:50-87`), which CI builds with
+`make clean && make test USE_LOG_SILENT=1`
+(`.github/workflows/build.yml:78-79`). `legacy-random` drops the `getentropy`
+seed (`benchmark.rs:555`). The four backend features are what select a backend
+module into the tree: `#[cfg(feature = "zone")] mod zone;` and the matching
+entry in the device table (`src/device/mod.rs:597-629`). The `nbd` feature only
+enables the `nbd-ftl` binary (`Cargo.toml`).
 
 ## Makefile switches
 
@@ -149,15 +150,17 @@ with.
 
 | Switch | Selects | Effect |
 | --- | --- | --- |
+| `USE_FILE_DEVICE=1` | `file` | geometry `2/2/7/6`, no extra library |
 | `USE_ZONE_DEVICE=1` | `zone` | `-lzbd`, geometry `3/3/5/21` |
 | `USE_BLUEDBM_DEVICE=1` | `bluedbm` | `-lmemio`, geometry `3/3/7/19` |
 | `USE_RASPBERRY_DEVICE=1` | `raspberry` | `-lnand -lwiringPi` |
 | `USE_LOG_SILENT=1` | `silent` | no-op log macros |
 | `USE_LEGACY_RANDOM=1` | `legacy-random` | legacy benchmark seed |
+| `USE_NO_JOURNAL=1` | `no-journal` | volatile benchmark mode |
 | `USE_DEBUG=1` | none | debug cargo profile |
 
-The switch table is `Makefile:12-19`, the geometry and library each one sets
-is `Makefile:37-79`, and the feature mapping is `Makefile:97-115`. The
+The switch table is `Makefile:12-22`, the geometry and library each one sets
+is `Makefile:40-71`, and the feature mapping is `Makefile:86-113`. The
 raspberry switch also sets the `1/1/4/24` bit counts and a 2048 byte page
 (`Makefile:67-71`). The geometry macros matter beyond the Rust build:
 `make consumer-check` passes the same `DEVICE_INFO` to the C consumer
@@ -180,10 +183,10 @@ Six jobs run on every pull request, and Codacy runs a seventh check.
 | `zone-emulator` | the libzbd build and the zoned paths against a real device |
 | `concurrency-checker` | a lost wakeup in the completion handshake |
 | `memory-safety-checker` | a pointer tag outliving its borrow |
-| `nbd` | the `nbd-ftl` build, NBD protocol and ext4 mount |
+| `nbd` | the `nbd-ftl` build, NBD protocol, file backend and ext4 mount |
 | Codacy | markdownlint over the documentation |
 
-`build-and-test-x86_64` (`.github/workflows/build.yml:10-106`) runs `make
+`build-and-test-x86_64` (`.github/workflows/build.yml:15-122`) runs `make
 check` (cppcheck, flawfinder and lizard over the headers,
 `Makefile:222-228`), `make flow` (cflow, `Makefile:233-234`), builds the
 archive and the two programs, runs the integration test and the benchmark
@@ -192,13 +195,13 @@ feature, runs clippy as `-D warnings`, runs `make cargo-fmt` and `make
 cargo-doc`, and builds `--features silent`. It is the only job that compiles C
 and the only one that runs the consumer.
 
-`bluedbm-feature` (`.github/workflows/build.yml:115-145`) runs the suite for the
+`bluedbm-feature` (`.github/workflows/build.yml:123-155`) runs the suite for the
 `BlueDBM` backend, which a test build can do without libmemio because it defines
 the seven symbols itself, runs clippy with the `bluedbm` feature and measures
 the coverage of those lines. It catches a regression in the erase bound that no
 other job compiles with the tests on.
 
-`zone-emulator` (`.github/workflows/build.yml:138-214`) installs `libzbd-dev`,
+`zone-emulator` (`.github/workflows/build.yml:156-237`) installs `libzbd-dev`,
 builds and lints with `--features zone`, creates an emulated zoned device
 through `null_blk`, falling back to `zloop`, and runs `make zone-smoke` plus
 `cargo test --features zone`. It also measures coverage of those paths. It
@@ -206,7 +209,7 @@ catches what the first job cannot: a break in the libzbd binding or in the
 zoned request path, neither of which can run without the library and a zoned
 device.
 
-`concurrency-checker` (`.github/workflows/build.yml:227-241`)
+`concurrency-checker` (`.github/workflows/build.yml:238-253`)
 runs `make cargo-loom`, which builds the crate with `--cfg loom` and puts
 Loom in place of the thread scheduler. The model tests drive
 `completion::finish` and `completion::wait`,
@@ -214,7 +217,7 @@ the same functions `read_end_rq` and `read_page` call, so the interleavings
 Loom explores are the production ones. Storing the finished word outside the
 lock deadlocks the model, which is what makes the job worth its minutes.
 
-`memory-safety-checker` (`.github/workflows/build.yml:243-256`)
+`memory-safety-checker` (`.github/workflows/build.yml:254-267`)
 installs nightly with the Miri component and runs `make cargo-miri`, which
 puts the page and block FTL paths (read, write, GC, merge, map, core,
 interface and checkpoint) and the container, module and bit helpers under
@@ -222,12 +225,13 @@ Miri with Tree Borrows. It catches a raw pointer used outside the borrow it
 came from, which is the shape of every buffer handoff these paths make. The
 `device::` tests are not in the loop.
 
-`nbd` (`.github/workflows/build.yml:258-319`) installs `e2fsprogs` and the
-NBD driver, builds, tests and lints `nbd-ftl` with `--features nbd`, then
-attaches `/dev/nbd0`, formats it with ext4, mounts it, writes a 64 KiB file,
-unmounts and remounts read-only to read the file back from the device, stops
-the process with SIGTERM and checks the saved checkpoint. It is the only job
-that compiles `nbd-ftl.rs` and exercises a real block device.
+`nbd` (`.github/workflows/build.yml:268-326`) installs `e2fsprogs` and the
+NBD driver, builds, tests and lints `nbd-ftl` with `--features 'nbd file'`,
+then attaches `/dev/nbd0` over the file backend, formats it with ext4, mounts
+it, writes a 64 KiB file, unmounts and remounts read-only to read the file back
+from the device, and stops the process with SIGTERM. It checks the file-backed
+store that holds the on-device journal and checkpoint. It is the only job that
+compiles `nbd-ftl.rs` and exercises a real block device.
 
 Codacy runs markdownlint, which is the gate for any line this document
 touches. Where those six jobs are declared in the workflow, Codacy is
@@ -245,8 +249,9 @@ real dependency cannot run on every machine.
 | `NandApi` | `src/device/raspberry.rs:181` | the libnand entry points |
 | `MemioApi` | `src/device/bluedbm.rs:242` | the libmemio entry points |
 | libmemio symbols | `src/device/bluedbm.rs:962` | the library in a test build |
-| `Fixture` | `src/ftl/page/test_support.rs:35` | a small ramdisk geometry |
-| `BlockFixture` | `src/ftl/block/test_support.rs:211` | ordering and faults |
+| `Fixture` | `src/ftl/page/test_support.rs:37` | a small ramdisk geometry |
+| `BlockFixture` | `src/ftl/block/test_support.rs:215` | ordering and faults |
+| `TestFlash` | `src/device/test_flash.rs` | persistent fault backend |
 
 The dispatch functions take their table as a parameter, so the shipped table
 and a mock table run the same code. That is how

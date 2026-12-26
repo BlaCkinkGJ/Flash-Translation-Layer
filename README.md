@@ -3,10 +3,10 @@
 ![build-and-test](https://github.com/BlaCkinkGJ/Flash-Translation-Layer/actions/workflows/build.yml/badge.svg)
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/9b16f37d8a314e14a049312b5cfad674)](https://www.codacy.com/gh/BlaCkinkGJ/Flash-Translation-Layer/dashboard?utm_source=github.com&utm_medium=referral&utm_content=BlaCkinkGJ/Flash-Translation-Layer&utm_campaign=Badge_Grade)
 
-A NAND flash translation layer for Linux userspace, written in Rust, with a
-page-mapping module and a block-mapping module. C and C++ programs link one
-static library, `libftl_rust.a`, through the headers in `include/`. The device
-backend is pluggable: a ramdisk by default, with zoned, bluedbm and raspberry
+A NAND flash translation layer for Linux userspace, written in Rust, with
+page-mapping and block-mapping modules. C and C++ programs link one static
+library, `libftl_rust.a`, through the headers in `include/`. The device backend
+is pluggable: a ramdisk by default, with file, zoned, bluedbm and raspberry
 backends behind cargo features.
 
 ## Structure
@@ -22,6 +22,7 @@ flowchart TB
         block["ftl/block: block map, log blocks, merge, checkpoint"]
         device["device: geometry and backend table"]
         ramdisk["ramdisk (in-memory, default)"]
+        file["file (persistent, feature)"]
         zone["zone (feature)"]
         bluedbm["bluedbm (feature)"]
         raspberry["raspberry (feature)"]
@@ -40,6 +41,7 @@ flowchart TB
         ftl --> crc
         block --> crc
         device --> ramdisk
+        device --> file
         device --> zone
         device --> bluedbm
         device --> raspberry
@@ -54,7 +56,7 @@ flowchart TB
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Rust crate: device layer, four backends, page and block FTLs |
+| `src/` | Rust crate: device layer, five backends, page and block FTLs |
 | `include/` | C ABI headers |
 | `ftl.yaml` | GC tuning and per-backend geometry |
 | `tools/` | generator from `ftl.yaml` and its tests |
@@ -62,7 +64,7 @@ flowchart TB
 | `benchmark.rs`, `integration-test.rs` | cargo bins at the crate root |
 | `nbd-ftl.rs` | NBD block device front end behind the `nbd` feature |
 | `Makefile` | authoritative targets and `USE_*` switches |
-| `docs/` | architecture, C ABI, guards, build matrix, permissions |
+| `docs/` | architecture, journal, C ABI, guards, build matrix, permissions |
 
 ## Installation
 
@@ -124,6 +126,10 @@ block count:
 ./benchmark.out -m bftl -d ramdisk -t randwrite -j 4 -b 8192 -n 1000
 ```
 
+For volatile performance measurements, build with `--features no-journal` or
+`make USE_NO_JOURNAL=1` to disable the journal and checkpoints. That mode has
+no recovery or persistence guarantee and should use a fresh ramdisk device.
+
 ### NBD block device
 
 Linux systems with the `nbd` driver can expose the page FTL as `/dev/nbdN`.
@@ -135,12 +141,14 @@ cargo build --features nbd --bin nbd-ftl
 sudo ./target/debug/nbd-ftl /dev/nbd0
 ```
 
-`-d` selects the FTL backend. `-n` sets the FTL open name and checkpoint base,
-for example `-n /dev/nullb0` for a zone device. The block device uses
-4096-byte logical blocks and exposes four fifths of the page store, keeping
-the rest for garbage collection and overwrite allocation. The checkpoint
-stores the L2P mapping and segment counters, not page data, so recovery across
-runs needs a persistent backend. Send SIGINT or SIGTERM to disconnect.
+`-d` selects the FTL backend, and `file` needs `--features 'nbd file'`. `-n`
+sets the FTL open name, for example `-n /dev/nullb0` for zone or the backing
+file path for `file`. The block device uses 4096-byte logical blocks and
+exposes four fifths of the device. The rest leaves room for the reserved
+journal and checkpoint segments, garbage collection and overwrite allocation.
+Recovery uses the on-device journal and checkpoints,
+so persistence across runs needs `file` or `zone`. Send SIGINT or SIGTERM to
+disconnect.
 
 Format and mount a kernel filesystem on it, or point FIO at `/dev/nbd0`:
 
@@ -186,6 +194,8 @@ switches are not forwarded, so pass them inside `make docker-console`.
 ## Documentation
 
 - [Architecture](docs/architecture.md): layers, data paths, GC and locking.
+- [Journal and checkpoints](docs/journal.md): device layout, records and
+  recovery.
 - [C ABI](docs/c-abi.md): the header surface and ownership across it.
 - [Build and test](docs/build-and-test.md): targets, requirements and backend
   matrix.

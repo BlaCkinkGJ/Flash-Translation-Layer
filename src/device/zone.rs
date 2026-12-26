@@ -651,6 +651,22 @@ impl DeviceOperations for ZoneBackend {
         self.close_state();
         0
     }
+
+    /// Flush the write descriptor so an earlier `pwrite` survives a power
+    /// loss, the barrier the journal relies on.
+    ///
+    /// # Safety
+    /// `dev` is the device this backend was installed into.
+    unsafe fn flush(&self, _dev: *mut device) -> c_int {
+        let state = &*self.state.get();
+        if state.write_fd < 0 {
+            return -libc::EBADF;
+        }
+        if libc::fsync(state.write_fd) != 0 {
+            return -last_errno();
+        }
+        0
+    }
 }
 
 /// C's `zone_do_rw`: move `count` bytes at `offset`, looping while the

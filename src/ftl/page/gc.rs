@@ -15,7 +15,7 @@
 //! list), erase through `d_op->erase`, then reset segment metadata and the
 //! `gc_seg_bits` bit.
 //!
-//! Deviations from C are in the [`crate::ftl::page`] module docs.
+//! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
@@ -25,7 +25,10 @@ use crate::bits;
 use crate::device::{
     self, device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST,
 };
-use crate::ftl::page::{page_core, read, write, PageFtl, PageFtlLock};
+use crate::ftl::journal;
+use crate::ftl::page::read as page_read;
+use crate::ftl::page::write as page_write;
+use crate::ftl::page::{page_core, PageFtl, PageFtlLock};
 use crate::{pr_debug, pr_err};
 
 /// C's `page_ftl_erase_end_rq`: free the erase request. Runs on the device's
@@ -131,7 +134,7 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     request.data = buffer.as_mut_ptr() as *mut c_void;
     request.end_rq = None;
 
-    let ret = match read::read_page(pgftl, &mut request) {
+    let ret = match page_read::read_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -170,7 +173,7 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
     request.data = data.as_mut_ptr() as *mut c_void;
     request.end_rq = None;
 
-    let ret = match write::write_page(pgftl, &mut request) {
+    let ret = match page_write::write_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -240,15 +243,19 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
         return Err(err);
     }
 
+    journal::append_erase_begin(pgftl, segnum)?;
+
     // C: `paddr.lpn = 0; paddr.format.block = (uint16_t)segnum;`.
     let paddr = device_address::from_segment_page(segnum as u16, 0);
     if let Err(err) = segment_erase(pgftl, paddr) {
         pr_err!("do erase failed");
         return Err(err);
     }
+    journal::flush_journal(pgftl)?;
 
     page_core::segment_data_init(pgftl, segnum);
     bits::reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
+    journal::append_erase_done(pgftl, segnum)?;
 
     Ok(())
 }
@@ -273,7 +280,7 @@ pub fn gc_from_list(
     request: &mut device_request,
     gc_ratio: f64,
 ) -> io::Result<isize> {
-    let nr_segments = pgftl.dev().nr_segments();
+    let nr_segments = pgftl.user_segments();
     let nr_gc_segments = (nr_segments as f64 * gc_ratio) as usize;
 
     let mut idx = 0usize;
