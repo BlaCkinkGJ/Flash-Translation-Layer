@@ -145,13 +145,14 @@ between layers.
 
 ## 4. C ABI crossings
 
-The C ABI surface is deliberately narrow:
+The C ABI surface is deliberately narrow. Rust source paths in the table are
+under `src/`.
 
 | Area | Exported items | Source |
 | --- | --- | --- |
-| Module | `ffi_module_init`, `ffi_module_exit` | `src/ffi_module.rs` |
-| Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `src/ffi_flash.rs` |
-| Flash layouts | `flash_device`, `flash_operations` | `src/ffi_flash.rs` |
+| Module | `ffi_module_init`, `ffi_module_exit` | `ffi_module.rs` |
+| Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `ffi_flash.rs` |
+| Flash layouts | `flash_device`, `flash_operations` | `ffi_flash.rs` |
 | Page command | `PAGE_FTL_IOCTL_TRIM` | `include/page.h` |
 
 `include/device.h`, `include/file.h`, the backend headers, the utility headers,
