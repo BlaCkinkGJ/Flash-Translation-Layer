@@ -9,11 +9,13 @@
 //! unsafe operation in a safe function carries a `SAFETY:` comment explaining
 //! the invariant it relies on.
 
+// Assertion macros count as branches in test functions.
 #![cfg_attr(test, allow(clippy::cognitive_complexity))]
 #![cfg_attr(not(test), deny(clippy::undocumented_unsafe_blocks))]
 
 pub mod bits;
 #[cfg(any(feature = "bluedbm", test))]
+// Test builds reach only part of the completion helpers without bluedbm.
 #[cfg_attr(not(any(feature = "bluedbm", loom)), allow(dead_code))]
 pub(crate) mod completion;
 pub mod crc32;

@@ -2,7 +2,7 @@
 //! `integration-test.c`.
 //!
 //! C brings the ramdisk and page FTL up with
-//! `ffi_module_init(PAGE_FTL_MODULE, &flash, RAMDISK_MODULE)`
+//! `ffi_module::ffi_module_init(PAGE_FTL_MODULE, &flash, RAMDISK_MODULE)`
 //! (`integration-test.c:184-190`), opens the device (`:192`), runs two writers,
 //! two readers, one overwriter and one forced erase thread over one handle
 //! (`:193-235`), closes and tears down (`:237-238`), then reports the blocks
@@ -11,8 +11,8 @@
 //! The point of a binary is the consumer side of the exported symbols.
 //! `tests/integration.rs` covers the native `FlashHandle` path from inside the
 //! crate, while `make integration-test` links this program against the crate
-//! the way a C consumer does. The entry points are `ffi_module_init` /
-//! `ffi_module_exit`, and every operation, including `open`, `write`, `read`,
+//! the way a C consumer does. The entry points are `ffi_module::ffi_module_init` /
+//! `ffi_module::ffi_module_exit`, and every operation, including `open`, `write`, `read`,
 //! `ioctl` and `close`, goes through `flash->f_op` like the C consumer.
 //!
 //! Deviations from `integration-test.c`:
@@ -42,18 +42,26 @@ use std::time::{Duration, Instant};
 
 use ftl_rust::device::DeviceModule;
 use ftl_rust::ffi_flash::flash_device;
-use ftl_rust::ffi_module::{ffi_module_exit, ffi_module_init};
+use ftl_rust::ffi_module;
 use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
 use ftl_rust::module::PAGE_FTL_MODULE;
 use libc::{off_t, ssize_t};
 
 /// Drive the flash table's `read` hook for `buffer` at `offset`.
+///
+/// # Safety
+/// `flash` is a live handle whose `f_op` is installed, and `buffer` is valid
+/// for `buffer.len()` bytes.
 unsafe fn flash_read(flash: *mut flash_device, buffer: &mut [u8], offset: off_t) -> ssize_t {
     let read = (*(*flash).f_op).read.expect("page FTL installs read");
     read(flash, buffer.as_mut_ptr().cast(), buffer.len(), offset)
 }
 
 /// Drive the flash table's `write` hook for `buffer` at `offset`.
+///
+/// # Safety
+/// `flash` is a live handle whose `f_op` is installed, and `buffer` is valid
+/// for `buffer.len()` bytes.
 unsafe fn flash_write(flash: *mut flash_device, buffer: &mut [u8], offset: off_t) -> ssize_t {
     let write = (*(*flash).f_op).write.expect("page FTL installs write");
     write(flash, buffer.as_mut_ptr().cast(), buffer.len(), offset)
@@ -107,7 +115,7 @@ static IS_OVERWRITE: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy)]
 struct SharedFlash(*mut flash_device);
 
-// Safety: every worker reaches the handle through the page FTL's hooks, which
+// SAFETY: every worker reaches the handle through the page FTL's hooks, which
 // hold `pgftl->mutex` across the whole operation. No worker touches the handle
 // itself, and each closure captures its own copy, so only `Send` is needed.
 unsafe impl Send for SharedFlash {}
@@ -122,10 +130,10 @@ impl Rng {
     }
 
     fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
+        let x = self.0;
+        let x = x ^ (x << 13);
+        let x = x ^ (x >> 7);
+        let x = x ^ (x << 17);
         self.0 = x;
         x
     }
@@ -153,16 +161,13 @@ fn record_block(value: i64) -> bool {
 /// C's sweep over `is_check` (`integration-test.c:240-248`): report every block
 /// that never came back and say whether the run was complete.
 fn report_missing_blocks() -> bool {
-    let mut is_all_valid = true;
-
-    for (block, seen) in IS_CHECK.iter().enumerate() {
-        if !seen.load(Ordering::Relaxed) {
-            println!("read failed offset: {:<20}", block * BLOCK_SIZE);
-            is_all_valid = false;
-        }
-    }
-
-    is_all_valid
+    IS_CHECK
+        .iter()
+        .enumerate()
+        .filter(|(_, seen)| !seen.load(Ordering::Relaxed))
+        .inspect(|(block, _)| println!("read failed offset: {:<20}", block * BLOCK_SIZE))
+        .count()
+        == 0
 }
 
 /// C's `read_thread` (`integration-test.c:44-77`): sweep the range block by
@@ -177,7 +182,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
 
     while offset < WRITE_SIZE {
         buffer.fill(0);
-        // Safety: `flash` is the live handle the module init returned and stays
+        // SAFETY: `flash` is the live handle the module init returned and stays
         // open until every worker has joined, and `buffer` is `BLOCK_SIZE`
         // writable bytes.
         let ret = unsafe { flash_read(flash, &mut buffer, offset as off_t) };
@@ -228,7 +233,7 @@ fn write_thread(flash: SharedFlash, seed: u64) {
         buffer.fill(0);
         buffer[..8].copy_from_slice(&(offset as i64).to_ne_bytes());
 
-        // Safety: `flash` is the live, opened handle, and `buffer` is
+        // SAFETY: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
         let ret = unsafe { flash_write(flash, &mut buffer, offset as off_t) };
         assert_eq!(
@@ -256,7 +261,7 @@ fn overwrite_thread(flash: SharedFlash) {
         buffer.fill(0);
         buffer[..8].copy_from_slice(&(offset as i64).to_ne_bytes());
 
-        // Safety: `flash` is the live, opened handle, and `buffer` is
+        // SAFETY: `flash` is the live, opened handle, and `buffer` is
         // `BLOCK_SIZE` readable bytes.
         let ret = unsafe { flash_write(flash, &mut buffer, offset as off_t) };
         assert_eq!(
@@ -278,13 +283,15 @@ fn erase_thread(flash: SharedFlash) {
         thread::sleep(Duration::from_micros(100));
     }
 
-    // Safety: `flash` is the live, opened handle, and the ioctl the page FTL
+    // SAFETY: `flash` is the live, opened handle, and the ioctl the page FTL
     // installed takes the FTL lock itself.
     let ioctl = unsafe { (*(*flash).f_op).ioctl }.expect("the page FTL installs ioctl");
 
     for _ in 0..NR_ERASE {
         thread::sleep(Duration::from_millis(1000));
         // The return value is ignored, as in C (`integration-test.c:162`).
+        // SAFETY: `ioctl` is the installed callback, `flash` is live, and the
+        // request is the trim command.
         let _ = unsafe { ioctl(flash, PAGE_FTL_IOCTL_TRIM as c_uint) };
     }
 }
@@ -293,15 +300,17 @@ fn erase_thread(flash: SharedFlash) {
 fn main() {
     let mut flash: *mut flash_device = core::ptr::null_mut();
 
-    // Safety: `flash` is a writable out parameter and `DeviceModule::Ramdisk`
+    // SAFETY: `flash` is a writable out parameter and `DeviceModule::Ramdisk`
     // is C's `RAMDISK_MODULE` (`integration-test.c:190`).
-    let ret = unsafe { ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64) };
+    let ret = unsafe {
+        ffi_module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64)
+    };
     assert_eq!(ret, 0, "module init failed");
     assert!(!flash.is_null(), "module init left no handle");
 
-    // Safety: `flash` is the handle the module init just returned.
+    // SAFETY: `flash` is the handle the module init just returned.
     let open = unsafe { (*(*flash).f_op).open }.expect("the page FTL installs open");
-    // Safety: `flash` carries the page FTL and `DEVICE_PATH` is NUL terminated.
+    // SAFETY: `flash` carries the page FTL and `DEVICE_PATH` is NUL terminated.
     let ret = unsafe { open(flash, DEVICE_PATH.as_ptr().cast::<c_char>(), OPEN_FLAGS) };
     assert_eq!(ret, 0, "open failed");
 
@@ -318,12 +327,17 @@ fn main() {
         worker.join().expect("a worker thread panicked");
     }
 
-    // Safety: every worker has joined, so the handle is idle again.
+    // SAFETY: every worker has joined, so the handle is idle again.
     let close = unsafe { (*(*flash).f_op).close }.expect("the page FTL installs close");
+    // SAFETY: `close` is the installed callback for the live handle.
     assert_eq!(unsafe { close(flash) }, 0, "close failed");
 
-    // Safety: `flash` came from the module init and is now closed.
-    assert_eq!(unsafe { ffi_module_exit(flash) }, 0, "module exit failed");
+    // SAFETY: `flash` came from the module init and is now closed.
+    assert_eq!(
+        unsafe { ffi_module::ffi_module_exit(flash) },
+        0,
+        "module exit failed"
+    );
 
     if !report_missing_blocks() {
         // C exits 0 here too, which a CI step cannot use. See the deviations

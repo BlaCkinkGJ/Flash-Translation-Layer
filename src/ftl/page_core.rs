@@ -15,7 +15,7 @@
 //! before releasing the state. The `no-journal` feature skips both steps.
 
 use core::ffi::c_int;
-use core::mem::size_of;
+use core::mem;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::ffi::CStr;
@@ -41,13 +41,13 @@ const GC_THREAD_INTERVAL: Duration = Duration::from_secs(1);
 /// C's `BITS_TO_UINT64_ALIGN`: the bytes one bitmap of `bits` bits takes, one
 /// `u64` bucket per 64 bits.
 fn bits_to_bytes(bits: usize) -> usize {
-    (bits / 64 + 1) * size_of::<u64>()
+    (bits / 64 + 1) * mem::size_of::<u64>()
 }
 
 /// C's `page_ftl_alloc_bitmap` (`ftl/page/page-core.c:85`): a zeroed bitmap of
 /// `bits` bits, or `None` where C reports `-ENOMEM` through its out parameter.
 fn alloc_bitmap(bits: usize) -> Option<Vec<u64>> {
-    let words = bits_to_bytes(bits) / size_of::<u64>();
+    let words = bits_to_bytes(bits) / mem::size_of::<u64>();
     let mut bitmap = Vec::new();
     bitmap.try_reserve_exact(words).ok()?;
     bitmap.resize(words, 0);
@@ -248,11 +248,11 @@ fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     };
     pgftl.reserved_segments = reserved;
 
-    let mut err = init_map(pgftl);
+    let err = init_map(pgftl);
     if err != 0 {
         return err;
     }
-    err = init_segment(pgftl);
+    let err = init_segment(pgftl);
     if err != 0 {
         return err;
     }
