@@ -117,8 +117,8 @@ a fake table into `MemioApi` for the erase path.
 ## Cargo features
 
 Eight features gate backends, behaviours or the NBD binary. A feature that is
-off compiles its module out or skips its binary target, so the default build
-links no library it does not need.
+off compiles its module out, swaps in a no-op path or skips its binary target,
+so the default build links no library it does not need.
 
 | Feature | Protects | Verified by |
 | --- | --- | --- |

@@ -119,9 +119,8 @@ block count:
 ```
 
 For volatile performance measurements, build with `--features no-journal` or
-`make USE_NO_JOURNAL=1` to compile out the journal and checkpoints. That mode
-has no recovery or persistence guarantee and should use a fresh ramdisk
-device.
+`make USE_NO_JOURNAL=1` to disable the journal and checkpoints. That mode has
+no recovery or persistence guarantee and should use a fresh ramdisk device.
 
 ### NBD block device
 

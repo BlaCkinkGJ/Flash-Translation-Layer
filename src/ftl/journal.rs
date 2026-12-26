@@ -14,6 +14,10 @@
 //! returns from open. [`append`] writes one record with a device flush after
 //! it. [`compact`] writes a new checkpoint to the inactive slot, flushes it,
 //! then erases and resets the journal.
+//!
+//! With the `no-journal` feature, the module keeps the same entry points and
+//! returns success without reserving segments, reading state or writing
+//! records.
 
 use std::io;
 
@@ -101,8 +105,8 @@ pub(crate) fn reserved_segments(
 /// # Errors
 /// `EINVAL` for unsupported format or geometry and `EIO` for a failed device
 /// read or corrupt durable state. A fresh erased device opens empty.
-pub(crate) fn recover(pgftl: &mut PageFtl) -> io::Result<JournalState> {
-    recovery::recover(pgftl)
+pub(crate) fn recover(pgftl: &mut PageFtl) -> io::Result<Option<JournalState>> {
+    recovery::recover(pgftl).map(Some)
 }
 
 /// Write a checkpoint covering the current in-memory state to the inactive
@@ -597,6 +601,171 @@ mod tests {
                 0,
                 "recovery crash_at {crash_at}"
             );
+        }
+    }
+
+    #[cfg(feature = "file")]
+    mod file_backend {
+        use super::*;
+        use crate::device::{
+            device, ffi_device_module_exit, ffi_device_module_init, DeviceDirection, DeviceModule,
+            Request, DEVICE_PAGE_SIZE,
+        };
+        use crate::ftl::{page_core, page_read, page_write, PageFtl};
+        use core::ffi::c_void;
+        use std::ffi::CString;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const OPEN_FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
+
+        struct TempPath(PathBuf);
+
+        impl TempPath {
+            fn new(tag: &str) -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let path = std::env::temp_dir().join(format!(
+                    "ftl-journal-file-{}-{}-{}",
+                    std::process::id(),
+                    tag,
+                    NEXT.fetch_add(1, Ordering::SeqCst)
+                ));
+                let _ = std::fs::remove_file(&path);
+                Self(path)
+            }
+
+            fn cstring(&self) -> CString {
+                CString::new(self.0.to_str().expect("utf8 temp path")).expect("no interior NUL")
+            }
+        }
+
+        impl Drop for TempPath {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        fn init_device() -> *mut device {
+            let mut dev: *mut device = core::ptr::null_mut();
+            // SAFETY: `dev` is a writable out parameter and File names this
+            // backend.
+            let ret = unsafe { ffi_device_module_init(DeviceModule::File as u64, &mut dev, 0) };
+            assert_eq!(ret, 0, "file device module init");
+            assert!(!dev.is_null());
+            dev
+        }
+
+        fn ftl_request(direction: DeviceDirection, sector: usize, data: &mut [u8]) -> Request {
+            let mut request = Request::new().expect("allocate request");
+            request.flag = direction.into();
+            request.sector = sector;
+            request.data_len = data.len();
+            request.data = data.as_mut_ptr().cast::<c_void>();
+            request.end_rq = None;
+            request
+        }
+
+        #[test]
+        fn page_ftl_recovers_over_file_device() {
+            let path = TempPath::new("ftl-recover");
+            let name = path.cstring();
+
+            let dev = init_device();
+            let mut pgftl = Box::new(PageFtl::new());
+            pgftl.dev = dev;
+            // SAFETY: `pgftl` is live and unmoved for the call, and `name` is
+            // a C string.
+            assert_eq!(
+                unsafe {
+                    page_core::open_without_collector(
+                        core::ptr::addr_of_mut!(*pgftl),
+                        name.as_ptr(),
+                        OPEN_FLAGS,
+                    )
+                },
+                0
+            );
+            for lpn in 0..2 {
+                let mut data = vec![0x20 + lpn as u8; DEVICE_PAGE_SIZE];
+                let mut request =
+                    ftl_request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut data);
+                assert_eq!(
+                    page_write::write_page(&mut pgftl, &mut request).expect("write page"),
+                    DEVICE_PAGE_SIZE
+                );
+            }
+            // Abandon without the page FTL close: the journal alone must
+            // recover.
+            drop(pgftl);
+            // SAFETY: no FTL uses the device now.
+            assert_eq!(unsafe { ffi_device_module_exit(dev) }, 0);
+
+            let dev = init_device();
+            let mut pgftl = Box::new(PageFtl::new());
+            pgftl.dev = dev;
+            // SAFETY: `pgftl` is live and unmoved for the call, and `name` is
+            // a C string.
+            assert_eq!(
+                unsafe {
+                    page_core::open_without_collector(
+                        core::ptr::addr_of_mut!(*pgftl),
+                        name.as_ptr(),
+                        OPEN_FLAGS,
+                    )
+                },
+                0
+            );
+            for lpn in 0..2 {
+                let mut data = vec![0u8; DEVICE_PAGE_SIZE];
+                let mut request =
+                    ftl_request(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut data);
+                assert_eq!(
+                    page_read::read_page(&mut pgftl, &mut request).expect("read page"),
+                    DEVICE_PAGE_SIZE
+                );
+                assert!(data.iter().all(|&byte| byte == 0x20 + lpn as u8));
+            }
+            // Clean close writes a checkpoint and erases the journal.
+            // SAFETY: `pgftl` is live and no collector thread exists.
+            assert_eq!(
+                unsafe { page_core::close(core::ptr::addr_of_mut!(*pgftl)) },
+                0
+            );
+            // SAFETY: the FTL closed the device and no request is in flight.
+            assert_eq!(unsafe { ffi_device_module_exit(dev) }, 0);
+
+            let dev = init_device();
+            let mut pgftl = Box::new(PageFtl::new());
+            pgftl.dev = dev;
+            // SAFETY: `pgftl` is live and unmoved for the call, and `name` is
+            // a C string.
+            assert_eq!(
+                unsafe {
+                    page_core::open_without_collector(
+                        core::ptr::addr_of_mut!(*pgftl),
+                        name.as_ptr(),
+                        OPEN_FLAGS,
+                    )
+                },
+                0
+            );
+            for lpn in 0..2 {
+                let mut data = vec![0u8; DEVICE_PAGE_SIZE];
+                let mut request =
+                    ftl_request(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut data);
+                assert_eq!(
+                    page_read::read_page(&mut pgftl, &mut request).expect("read page"),
+                    DEVICE_PAGE_SIZE
+                );
+                assert!(data.iter().all(|&byte| byte == 0x20 + lpn as u8));
+            }
+            // SAFETY: `pgftl` is live and no collector thread exists.
+            assert_eq!(
+                unsafe { page_core::close(core::ptr::addr_of_mut!(*pgftl)) },
+                0
+            );
+            // SAFETY: the FTL closed the device and no request is in flight.
+            assert_eq!(unsafe { ffi_device_module_exit(dev) }, 0);
         }
     }
 }

@@ -264,8 +264,8 @@ claim record and flushes, programs the data page and flushes, then appends a
 commit record and flushes (`src/ftl/page_write.rs:229`). GC appends erase
 begin, erases and flushes, resets the segment, then appends erase done
 (`src/ftl/page_gc.rs:247`). [Journal and checkpoints](journal.md) covers the
-record formats, slot layout and recovery flow. A `no-journal` build removes
-this layer and provides no recovery guarantee.
+record formats, slot layout and recovery flow. A `no-journal` build replaces
+the journal entry points with no-ops and provides no recovery guarantee.
 
 `open` loads the newest valid checkpoint, replays the complete journal prefix
 after it and discards an incomplete tail before spawning the collector

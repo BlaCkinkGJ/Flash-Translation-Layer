@@ -219,10 +219,10 @@ cargo test --lib --features no-journal
 make USE_NO_JOURNAL=1 benchmark.out
 ```
 
-In that build the journal module is compiled out. `open` reserves no segments,
-skips recovery and starts with an empty mapping. Writes and GC skip journal
-records and flush calls. `close` writes no checkpoint. The FTL uses every
-device segment for user data, so its capacity differs from the journaled
+In that build the journal entry points compile to no-ops. `open` reserves no
+segments, skips recovery and starts with an empty mapping. Writes and GC skip
+journal records and flush calls. `close` writes no checkpoint. The FTL uses
+every device segment for user data, so its capacity differs from the journaled
 build.
 
 This mode has no recovery or persistence guarantee. The mapping is lost when
@@ -241,3 +241,4 @@ previously programmed pages.
 | `src/ftl/journal/write.rs` | append, checkpoint write and compaction |
 | `src/ftl/journal/recovery.rs` | checkpoint selection, replay, state rebuild |
 | `src/ftl/journal/storage.rs` | page read, page write, erase and device flush |
+| `src/ftl/journal/disabled.rs` | no-op entry points for `no-journal` builds |

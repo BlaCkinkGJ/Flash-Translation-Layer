@@ -95,9 +95,9 @@ jobs:
     # feature's code is exercised.
     - name: cargo test --lib --features bluedbm
       run: cargo test --lib --features bluedbm
-    # The no-journal feature compiles out the journal and checkpoints for
-    # volatile benchmark runs. The lib tests cover the no-recovery path, and
-    # clippy checks every target in that build.
+    # The no-journal feature replaces journal entry points with no-ops and
+    # skips checkpoint writes for volatile benchmark runs. The lib tests cover
+    # the no-recovery path, and clippy checks every target in that build.
     - name: cargo test --lib --features no-journal
       run: cargo test --lib --features no-journal
     - name: cargo clippy --all-targets --features no-journal

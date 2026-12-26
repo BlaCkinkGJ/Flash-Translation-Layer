@@ -33,7 +33,6 @@ use crate::bits;
 use crate::device::{
     device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
 };
-#[cfg(not(feature = "no-journal"))]
 use crate::ftl::journal;
 use crate::ftl::page_map;
 use crate::ftl::page_read;
@@ -227,7 +226,6 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
 
-    #[cfg(not(feature = "no-journal"))]
     journal::append_claim(pgftl, paddr).inspect_err(|_| pr_err!("journal claim failed"))?;
 
     // A whole-page write replaces every byte, so it needs neither a page buffer
@@ -332,12 +330,8 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         return Err(io::Error::from_raw_os_error(errno));
     }
 
-    #[cfg(not(feature = "no-journal"))]
-    {
-        journal::flush_journal(pgftl)?;
-        journal::append_commit(pgftl, lpn, paddr)
-            .inspect_err(|_| pr_err!("journal commit failed"))?;
-    }
+    journal::flush_journal(pgftl)?;
+    journal::append_commit(pgftl, lpn, paddr).inspect_err(|_| pr_err!("journal commit failed"))?;
 
     update_metadata(pgftl, paddr, sector);
 

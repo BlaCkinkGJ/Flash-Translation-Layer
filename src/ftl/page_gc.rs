@@ -25,7 +25,6 @@ use crate::bits;
 use crate::device::{
     self, device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST,
 };
-#[cfg(not(feature = "no-journal"))]
 use crate::ftl::journal;
 use crate::ftl::page_core;
 use crate::ftl::page_read;
@@ -245,7 +244,6 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
         return Err(err);
     }
 
-    #[cfg(not(feature = "no-journal"))]
     journal::append_erase_begin(pgftl, segnum)?;
 
     // C: `paddr.lpn = 0; paddr.format.block = (uint16_t)segnum;`.
@@ -254,12 +252,10 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
         pr_err!("do erase failed");
         return Err(err);
     }
-    #[cfg(not(feature = "no-journal"))]
     journal::flush_journal(pgftl)?;
 
     page_core::segment_data_init(pgftl, segnum);
     bits::reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
-    #[cfg(not(feature = "no-journal"))]
     journal::append_erase_done(pgftl, segnum)?;
 
     Ok(())
