@@ -54,26 +54,21 @@ no-journal = []
 # NBD block device front end over the page FTL.
 nbd = []
 
-# Hardware-specific device backends. Each gates the matching `src/device/*.rs`
-# stub and its `SUBMODULE_INIT` entry, so the default build links no backend
-# that needs libmemio / libzbd / libnand. Full implementations land once the
-# hardware is available.
+# Device backends. Each feature compiles the matching `src/device`
+# implementation and its geometry arm from `ftl.yaml`.
+# The default build links no device library and uses only the ramdisk.
 bluedbm = []
 file = []
 raspberry = []
 zone = []
 
 [dependencies]
-# Standard logging facade. Backend-agnostic: swap env_logger for
-# tracing-subscriber / Loki exporter when observability story lands.
+# Logging facade and its env_logger backend.
 log = "0.4"
 env_logger = "0.11"
 # Error context and composition for internal FTL paths.
 anyhow = "1"
-# C ABI types for the ported C headers: the device layer mirrors structs that
-# embed `pthread_mutex_t` / `pthread_cond_t`, and the exact size and alignment
-# of those types is part of the layout contract with C. `libc` is the standard
-# binding crate (no dependencies of its own).
+# C ABI types, POSIX errors and syscalls used by the device backends.
 libc = "0.2"
 
 [target.'cfg(loom)'.dev-dependencies]

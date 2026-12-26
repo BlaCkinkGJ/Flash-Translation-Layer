@@ -5,11 +5,10 @@
 //! `ffi_module_init(PAGE_FTL_MODULE, &flash, RAMDISK_MODULE)`
 //! (`integration-test.c:190`), opens the device (`:192`), and runs two writers,
 //! two readers, one overwriter and one forced erase thread over one handle
-//! before closing and tearing down (`:237-238`). This test drives the same C
-//! ABI in the same order, using [`module::ffi_module_init`], the `open` /
-//! `close` / `ioctl` hooks through `flash->f_op`, and
-//! [`interface::ffi_flash_write`] / [`interface::ffi_flash_read`] for the data
-//! path.
+//! before closing and tearing down (`:237-238`). This test drives the native
+//! Rust boundary: [`module::init`] returns a [`FlashHandle`], and every
+//! operation goes through its safe methods. The C ABI consumer path is covered
+//! by `integration-test.rs` and the `ffi_flash` unit tests.
 //!
 //! Each writer stamps its offset into the first word of every block
 //! (`integration-test.c:94`, `:132`), and each reader records the blocks it
@@ -32,17 +31,17 @@
 //! - The ioctl return is ignored, as in C (`:162`). `gc_from_list` reports one
 //!   fewer segment than it erased, so its count is not asserted.
 
-use core::ffi::{c_char, c_int, c_uint};
+use core::ffi::{c_int, c_uint};
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use ftl_rust::device::DeviceModule;
-use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page::interface;
-use ftl_rust::ftl::page::PAGE_FTL_IOCTL_TRIM;
+use ftl_rust::flash::FlashHandle;
+use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
 use ftl_rust::module::{self, PAGE_FTL_MODULE};
-use libc::{off_t, ssize_t};
 
 /// C's `BLOCK_SIZE`, the transfer size of every request
 /// (`integration-test.c:37`).
@@ -87,16 +86,30 @@ static IS_CHECK: [AtomicBool; NR_BLOCKS] = [const { AtomicBool::new(false) }; NR
 /// thread (`integration-test.c:113`, `:124`, `:157`).
 static IS_OVERWRITE: AtomicBool = AtomicBool::new(false);
 
-/// The flash handle every worker shares (C's `void *data` to `pthread_create`).
-/// The page FTL hooks take `pgftl->mutex` for the whole transfer, so one handle
-/// is callable from every thread.
-#[derive(Clone, Copy)]
-struct SharedFlash(*mut flash_device);
+/// The flash handle every worker shares.
+///
+/// The mutex serializes access to the `RefCell` inside `FlashHandle`, and the
+/// handle's own shared lock still serializes calls with the collector thread.
+struct SharedFlash(Mutex<FlashHandle>);
 
-// Safety: every worker reaches the handle through the page FTL's hooks, which
-// hold `pgftl->mutex` across the whole operation. No worker touches the handle
-// itself, and each closure captures its own copy, so only `Send` is needed.
-unsafe impl Send for SharedFlash {}
+impl SharedFlash {
+    fn with<R>(&self, body: impl FnOnce(&FlashHandle) -> R) -> R {
+        let flash = self.0.lock().expect("flash mutex poisoned");
+        body(&flash)
+    }
+
+    fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
+        self.with(|flash| flash.read(buffer, offset))
+    }
+
+    fn write(&self, buffer: &mut [u8], offset: usize) -> isize {
+        self.with(|flash| flash.write(buffer, offset))
+    }
+
+    fn ioctl(&self, request: c_uint) -> c_int {
+        self.with(|flash| flash.ioctl(request))
+    }
+}
 
 /// A fixed stream standing in for C's `srand(time(NULL) * offset)` + `rand()`.
 /// xorshift64 draws are cheap and repeat run to run.
@@ -126,8 +139,7 @@ impl Rng {
 /// C's `read_thread` (`integration-test.c:44-77`): sweep the range block by
 /// block, spin on the current offset until it reads content back, and record
 /// the block the content came from.
-fn read_thread(flash: SharedFlash, seed: u64) {
-    let flash = flash.0;
+fn read_thread(flash: &SharedFlash, seed: u64) {
     let mut rng = Rng::new(seed);
     let mut buffer = vec![0u8; BLOCK_SIZE];
     let mut offset = 0usize;
@@ -138,17 +150,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
 
     while offset < WRITE_SIZE {
         buffer.fill(0);
-        // Safety: `flash` is the live handle the module init returned and stays
-        // opened until every thread has joined, and `buffer` is `BLOCK_SIZE`
-        // writable bytes.
-        let ret = unsafe {
-            interface::ffi_flash_read(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
+        let ret = flash.read(&mut buffer, offset);
         let first = i64::from_ne_bytes(buffer[..8].try_into().expect("8 bytes"));
 
         // C retries the same offset on a device error or a zero first word past
@@ -170,7 +172,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
             );
             continue;
         }
-        assert_eq!(ret, BLOCK_SIZE as ssize_t, "short read (offset: {offset})");
+        assert_eq!(ret, BLOCK_SIZE as isize, "short read (offset: {offset})");
         attempt_started = std::time::Instant::now();
 
         let block =
@@ -188,8 +190,7 @@ fn read_thread(flash: SharedFlash, seed: u64) {
 
 /// C's `write_thread` (`integration-test.c:80-109`): stamp each block's offset
 /// into its first word and write it.
-fn write_thread(flash: SharedFlash, seed: u64) {
-    let flash = flash.0;
+fn write_thread(flash: &SharedFlash, seed: u64) {
     let mut rng = Rng::new(seed);
     let mut buffer = vec![0u8; BLOCK_SIZE];
     let mut offset = 0usize;
@@ -198,20 +199,8 @@ fn write_thread(flash: SharedFlash, seed: u64) {
         buffer.fill(0);
         buffer[..8].copy_from_slice(&(offset as i64).to_ne_bytes());
 
-        // Safety: `flash` is the live, opened handle, and `buffer` is
-        // `BLOCK_SIZE` readable bytes.
-        let ret = unsafe {
-            interface::ffi_flash_write(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
-        assert_eq!(
-            ret, BLOCK_SIZE as ssize_t,
-            "write failed (offset: {offset})"
-        );
+        let ret = flash.write(&mut buffer, offset);
+        assert_eq!(ret, BLOCK_SIZE as isize, "write failed (offset: {offset})");
 
         offset += BLOCK_SIZE;
         thread::sleep(rng.wait(100, 500));
@@ -220,8 +209,7 @@ fn write_thread(flash: SharedFlash, seed: u64) {
 
 /// C's `overwrite_thread` (`integration-test.c:115-149`): hand the erase thread
 /// its start signal, wait for it to arm, then rewrite every block.
-fn overwrite_thread(flash: SharedFlash) {
-    let flash = flash.0;
+fn overwrite_thread(flash: &SharedFlash) {
     let mut rng = Rng::new(SEED_OVERWRITE);
     let mut buffer = vec![0u8; BLOCK_SIZE];
     let mut offset = 0usize;
@@ -233,17 +221,9 @@ fn overwrite_thread(flash: SharedFlash) {
         buffer.fill(0);
         buffer[..8].copy_from_slice(&(offset as i64).to_ne_bytes());
 
-        // Safety: same as [`write_thread`].
-        let ret = unsafe {
-            interface::ffi_flash_write(
-                flash,
-                buffer.as_mut_ptr().cast(),
-                BLOCK_SIZE,
-                offset as off_t,
-            )
-        };
+        let ret = flash.write(&mut buffer, offset);
         assert_eq!(
-            ret, BLOCK_SIZE as ssize_t,
+            ret, BLOCK_SIZE as isize,
             "overwrite failed (offset: {offset})"
         );
 
@@ -254,21 +234,15 @@ fn overwrite_thread(flash: SharedFlash) {
 
 /// C's `erase_thread` (`integration-test.c:151-172`): once the overwriter runs,
 /// force `NR_ERASE` collections a second apart.
-fn erase_thread(flash: SharedFlash) {
-    let flash = flash.0;
-
+fn erase_thread(flash: &SharedFlash) {
     while !IS_OVERWRITE.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_micros(100));
     }
 
-    // Safety: `flash` is the live, opened handle, and the ioctl the page FTL
-    // installed takes the FTL lock itself.
-    let ioctl = unsafe { (*(*flash).f_op).ioctl }.expect("the page FTL installs ioctl");
-
     for _ in 0..NR_ERASE {
         thread::sleep(Duration::from_millis(1000));
         // The return value is ignored, as in C (`integration-test.c:162`).
-        let _ = unsafe { ioctl(flash, PAGE_FTL_IOCTL_TRIM as c_uint) };
+        let _ = flash.ioctl(PAGE_FTL_IOCTL_TRIM as c_uint);
     }
 }
 
@@ -280,43 +254,49 @@ fn integration_over_ramdisk() {
     }
     IS_OVERWRITE.store(false, Ordering::SeqCst);
 
-    let mut flash: *mut flash_device = core::ptr::null_mut();
-    // Safety: `flash` is a writable out parameter and `DeviceModule::Ramdisk`
-    // is C's `RAMDISK_MODULE` (`integration-test.c:190`).
-    let ret = unsafe {
-        module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, DeviceModule::Ramdisk as u64)
-    };
-    assert_eq!(ret, 0, "module init failed");
-    assert!(!flash.is_null(), "module init left no handle");
+    let mut flash =
+        module::init(PAGE_FTL_MODULE, DeviceModule::Ramdisk as u64).expect("module init failed");
+    let device_path =
+        CStr::from_bytes_with_nul(DEVICE_PATH).expect("device path is not NUL terminated");
+    assert_eq!(flash.open(Some(device_path), OPEN_FLAGS), 0, "open failed");
 
-    // Safety: `flash` is the handle the module init just returned.
-    let open = unsafe { (*(*flash).f_op).open }.expect("the page FTL installs open");
-    // Safety: `flash` carries the page FTL. `DEVICE_PATH` is NUL terminated.
-    let ret = unsafe { open(flash, DEVICE_PATH.as_ptr().cast::<c_char>(), OPEN_FLAGS) };
-    assert_eq!(ret, 0, "open failed");
-
-    let shared = SharedFlash(flash);
+    let shared = Arc::new(SharedFlash(Mutex::new(flash)));
     let workers = [
-        thread::spawn(move || write_thread(shared, SEED_WRITE_0)),
-        thread::spawn(move || write_thread(shared, SEED_WRITE_1)),
-        thread::spawn(move || read_thread(shared, SEED_READ_0)),
-        thread::spawn(move || read_thread(shared, SEED_READ_1)),
-        thread::spawn(move || overwrite_thread(shared)),
-        thread::spawn(move || erase_thread(shared)),
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || write_thread(&shared, SEED_WRITE_0))
+        },
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || write_thread(&shared, SEED_WRITE_1))
+        },
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || read_thread(&shared, SEED_READ_0))
+        },
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || read_thread(&shared, SEED_READ_1))
+        },
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || overwrite_thread(&shared))
+        },
+        {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || erase_thread(&shared))
+        },
     ];
     for worker in workers {
         worker.join().expect("a worker thread panicked");
     }
 
-    // Safety: every worker has joined, so the handle is idle again.
-    let close = unsafe { (*(*flash).f_op).close }.expect("the page FTL installs close");
-    assert_eq!(unsafe { close(flash) }, 0, "close failed");
-    // Safety: `flash` came from the module init and is now closed.
-    assert_eq!(
-        unsafe { module::ffi_module_exit(flash) },
-        0,
-        "module exit failed"
-    );
+    let shared = Arc::try_unwrap(shared)
+        .ok()
+        .expect("workers kept the flash handle");
+    let mut flash = shared.0.into_inner().expect("flash mutex poisoned");
+    assert_eq!(flash.close(), 0, "close failed");
+    assert_eq!(flash.teardown(), 0, "module exit failed");
 
     // C's sweep over `is_check` (`integration-test.c:240-250`).
     for (block, seen) in IS_CHECK.iter().enumerate() {

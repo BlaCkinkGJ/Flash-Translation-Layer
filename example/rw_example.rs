@@ -1,9 +1,9 @@
 //! Read/write example over the ramdisk, the Rust port of `example/rw_example.c`.
 //!
-//! Brings the page FTL up over the ramdisk with [`module::ffi_module_init`],
+//! Brings the page FTL up over the ramdisk with [`ffi_module::ffi_module_init`],
 //! opens the device, writes and reads an `int` across `8192 * 10` offsets,
 //! collects garbage when the C predicate fires, then closes and tears down with
-//! [`module::ffi_module_exit`]. The behaviour is C's, call for call. The hooks
+//! [`ffi_module::ffi_module_exit`]. The behaviour is C's, call for call. The hooks
 //! reached through `flash->f_op` are the crate's own [`flash_device`].
 //!
 //! Deviations from C:
@@ -16,13 +16,14 @@
 //!   as `(i % 8192) * 5`. The port writes it the same way.
 
 use core::ffi::{c_char, c_int, c_uint};
-use core::mem::size_of;
+use core::mem;
 use core::ptr;
 
 use ftl_rust::device::DeviceModule;
-use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page::PAGE_FTL_IOCTL_TRIM;
-use ftl_rust::module::{self, PAGE_FTL_MODULE};
+use ftl_rust::ffi_flash::flash_device;
+use ftl_rust::ffi_module;
+use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
+use ftl_rust::module::PAGE_FTL_MODULE;
 use ftl_rust::pr_info;
 use libc::off_t;
 
@@ -33,21 +34,22 @@ const BUFFER_SIZE: usize = 8192;
 const ROUNDS: usize = 8192 * 10;
 
 /// C's `sizeof(int)`, the bytes each round writes and reads back.
-const INT_SIZE: usize = size_of::<c_int>();
+const INT_SIZE: usize = mem::size_of::<c_int>();
 
 /// C's `O_CREAT | O_RDWR`, the open flags.
 const OPEN_FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
 
 fn main() {
     let mut flash: *mut flash_device = ptr::null_mut();
-    // C asserts `ffi_module_init(PAGE_FTL_MODULE, &flash, RAMDISK_MODULE)`
+    // C asserts `ffi_module::ffi_module_init(PAGE_FTL_MODULE, &flash, RAMDISK_MODULE)`
     // returns 0. `RAMDISK_MODULE` is `DeviceModule::Ramdisk`.
     let flags = DeviceModule::Ramdisk as u64;
-    let ret = unsafe { module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, flags) };
+    // SAFETY: `flash` is a writable out pointer and `flags` names the ramdisk.
+    let ret = unsafe { ffi_module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, flags) };
     assert_eq!(ret, 0, "module init failed");
     pr_info!("module initialize");
 
-    // Safety: `flash` is the live handle the module init just returned, and the
+    // SAFETY: `flash` is the live handle the module init just returned, and the
     // page FTL installs all five hooks.
     let f_op = unsafe { &*(*flash).f_op };
     let open = f_op.open.expect("the page FTL installs open");
@@ -58,6 +60,7 @@ fn main() {
 
     // C opens with a `NULL` name, which the ramdisk ignores, and does not read
     // the return value.
+    // SAFETY: `open` is the installed callback and `flash` is live.
     unsafe { open(flash, ptr::null::<c_char>(), OPEN_FLAGS) };
 
     let mut buffer = [0u8; BUFFER_SIZE];
@@ -68,13 +71,13 @@ fn main() {
         buffer[..INT_SIZE].copy_from_slice(&num.to_ne_bytes());
         let sector = rand_sector();
 
-        // Safety: `flash` carries the opened page FTL, and the first
+        // SAFETY: `flash` carries the opened page FTL, and the first
         // `INT_SIZE` bytes of `buffer` are readable.
         unsafe { write(flash, buffer.as_mut_ptr().cast(), INT_SIZE, sector) };
         pr_info!("write value: {}", num);
 
         buffer.fill(0);
-        // Safety: same handle, and the first `INT_SIZE` bytes of `buffer` are
+        // SAFETY: same handle, and the first `INT_SIZE` bytes of `buffer` are
         // writable.
         unsafe { read(flash, buffer.as_mut_ptr().cast(), INT_SIZE, sector) };
         let value = read_int(&buffer);
@@ -82,17 +85,17 @@ fn main() {
 
         // C's `i % 8192 * 5 == 0`, binding left to right as `(i % 8192) * 5`.
         if (i % 8192) * 5 == 0 {
-            // Safety: same handle, and the ioctl the page FTL installed takes
+            // SAFETY: same handle, and the ioctl the page FTL installed takes
             // the FTL lock itself.
             unsafe { ioctl(flash, PAGE_FTL_IOCTL_TRIM as c_uint) };
         }
     }
 
-    // Safety: the loop has finished, so the handle is idle.
+    // SAFETY: the loop has finished, so the handle is idle.
     unsafe { close(flash) };
-    // Safety: `flash` came from the module init and is now closed.
+    // SAFETY: `flash` came from the module init and is now closed.
     assert_eq!(
-        unsafe { module::ffi_module_exit(flash) },
+        unsafe { ffi_module::ffi_module_exit(flash) },
         0,
         "module exit failed"
     );
@@ -110,7 +113,7 @@ fn read_int(buffer: &[u8]) -> c_int {
 /// divisor is `2^31` as an `i64`. `rand()` stays below it, so the modulo
 /// returns the draw.
 fn rand_sector() -> off_t {
-    // Safety: `rand` takes no arguments and needs no preconditions.
+    // SAFETY: `rand` takes no arguments and needs no preconditions.
     let draw = unsafe { libc::rand() } as i64;
     (draw % (1i64 << 31)) as off_t
 }

@@ -1,13 +1,14 @@
 //! Block FTL lifecycle: geometry derivation, open, close and state teardown.
 
-use ::core::ffi::{c_char, c_int};
+use ::core::ffi::c_int;
 use anyhow::{bail, Result};
 use std::collections::VecDeque;
+use std::ffi::CStr;
 
-use crate::device::{device, DEVICE_NR_BLOCKS_BITS, PADDR_EMPTY};
+use crate::device::{DEVICE_NR_BLOCKS_BITS, PADDR_EMPTY};
 use crate::ftl::block::{
-    checkpoint, errno, map, os_error, try_collect, try_collect_deque, try_collect_results, try_vec,
-    BlockFtl, BlockFtlLock, LogSlot, SegmentKind,
+    checkpoint, errno, os_error, try_collect, try_collect_deque, try_collect_results, try_vec,
+    BlockFtl, LogSlot, SegmentKind,
 };
 use crate::{pr_debug, pr_err, pr_warn};
 
@@ -17,15 +18,7 @@ use crate::{pr_debug, pr_err, pr_warn};
 /// Returns `0` on success or a negated errno. A failing setup closes the
 /// device again and leaves no mapping state. A malformed checkpoint is logged
 /// and the FTL starts with an empty mapping.
-///
-/// # Safety
-/// `ftl` is a live, unmoved block FTL with a device installed, and `name` is
-/// `NULL` or a NUL-terminated string.
-pub unsafe fn open(ftl: *mut BlockFtl, name: *const c_char, flags: c_int) -> c_int {
-    let Some(ftl) = ftl.as_mut() else {
-        pr_err!("block FTL is NULL");
-        return -libc::EINVAL;
-    };
+pub(crate) fn open(ftl: &mut BlockFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     open_impl(ftl, name, flags).map_or_else(|err| -errno(&err), |()| 0)
 }
 
@@ -34,42 +27,17 @@ pub unsafe fn open(ftl: *mut BlockFtl, name: *const c_char, flags: c_int) -> c_i
 ///
 /// Returns the device close result or `0` when there is no device. A checkpoint
 /// save failure is logged and does not fail close.
-///
-/// # Safety
-/// `ftl` is `NULL` or a live block FTL with no other caller using it while this
-/// runs.
-pub unsafe fn close(ftl: *mut BlockFtl) -> c_int {
-    if ftl.is_null() {
-        pr_err!("block FTL is NULL");
-        return -libc::EINVAL;
-    }
-    let dev = (*ftl).dev;
-
-    // SAFETY: `ftl` is live from the null check and the caller gives this
-    // function exclusive access to it.
-    let (guard, ftl_ref) = unsafe { BlockFtlLock::acquire(ftl) }.into_parts();
-    if !ftl_ref.block_map.is_empty() {
-        if let Some(path) = ftl_ref.checkpoint.take() {
-            match checkpoint::save(ftl_ref, &path) {
+pub(crate) fn close(ftl: &mut BlockFtl) -> c_int {
+    if !ftl.block_map.is_empty() {
+        if let Some(path) = ftl.checkpoint.take() {
+            match checkpoint::save(ftl, &path) {
                 Ok(()) => pr_debug!("checkpoint {} saved", path),
                 Err(err) => pr_warn!("checkpoint {} cannot be written ({:#})", path, err),
             }
         }
     }
-    clear_state(ftl_ref);
-    drop(guard);
-
-    if dev.is_null() {
-        return 0;
-    }
-    // SAFETY: `dev` is the live device installed by the block module init.
-    let ops = unsafe { (*dev).d_op.as_ref() };
-    let Some(close) = ops.and_then(|ops| ops.close) else {
-        pr_err!("device backend has no close operation");
-        return -libc::ENODEV;
-    };
-    // SAFETY: `dev` is live and its backend installed this close hook.
-    unsafe { close(dev) }
+    clear_state(ftl);
+    ftl.dev.get_mut().map_or(0, |dev| dev.close())
 }
 
 /// Derived geometry for a block FTL over a device.
@@ -81,8 +49,8 @@ struct Geometry {
     capacity: usize,
 }
 
-fn open_impl(ftl: &mut BlockFtl, name: *const c_char, flags: c_int) -> Result<()> {
-    if ftl.dev.is_null() {
+fn open_impl(ftl: &mut BlockFtl, name: Option<&CStr>, flags: c_int) -> Result<()> {
+    if ftl.dev.get().is_none() {
         pr_err!("block FTL has no device");
         bail!(os_error(libc::EINVAL));
     }
@@ -90,18 +58,9 @@ fn open_impl(ftl: &mut BlockFtl, name: *const c_char, flags: c_int) -> Result<()
         pr_warn!("current version needs to O_CREAT flag");
     }
 
-    let dev = ftl.dev;
-    // SAFETY: `dev` is non-null from the check above and points at the live
-    // device installed by the block module init.
-    let Some(open) = (unsafe { (*dev).d_op.as_ref() }).and_then(|ops| ops.open) else {
-        pr_err!("device backend has no open operation");
-        bail!(os_error(libc::ENODEV));
-    };
-    // SAFETY: `dev` is live and `name` follows the device open contract (NULL
-    // or a NUL-terminated string).
-    if unsafe { open(dev, name, flags) } != 0 {
-        pr_err!("device open failed");
-        bail!(os_error(libc::EINVAL));
+    if let Err(err) = ftl.dev_mut().open(name, flags) {
+        pr_err!("device open failed (errno: {})", err);
+        bail!(os_error(if err < 0 { -err } else { libc::EINVAL }));
     }
 
     clear_state(ftl);
@@ -151,8 +110,8 @@ fn derive_geometry(
         bail!(os_error(libc::EINVAL));
     }
 
-    let log_slots = (usable_segments / 8).max(1);
-    if usable_segments <= log_slots.saturating_add(1) {
+    let log_slots = (usable_segments / crate::ftl::block::LOG_SLOTS_DIVISOR).max(1);
+    if usable_segments <= log_slots.saturating_add(crate::ftl::block::RESERVED_SEGMENTS) {
         pr_err!(
             "not enough usable segments for block FTL (usable: {}, log slots: {})",
             usable_segments,
@@ -160,7 +119,7 @@ fn derive_geometry(
         );
         bail!(os_error(libc::EINVAL));
     }
-    let logical_blocks = usable_segments - log_slots - 1;
+    let logical_blocks = usable_segments - log_slots - crate::ftl::block::RESERVED_SEGMENTS;
     let segment_size = pages_per_segment.checked_mul(page_size).ok_or_else(|| {
         pr_err!("block FTL segment size overflows");
         os_error(libc::EINVAL)
@@ -193,20 +152,13 @@ fn clear_state(ftl: &mut BlockFtl) {
 }
 
 fn init_empty(ftl: &mut BlockFtl) -> Result<()> {
-    let dev_ptr = ftl.dev;
-    if dev_ptr.is_null() {
-        pr_err!("block FTL has no device");
-        bail!(os_error(libc::EINVAL));
-    }
-    // SAFETY: `dev_ptr` is the live device the module init installed and the
-    // caller keeps it alive while this FTL is open.
-    let dev: &device = unsafe { &*dev_ptr };
-
+    let dev = ftl.dev();
     let nr_segments = dev.nr_segments();
     let pages_per_segment = dev.pages_per_segment();
     let page_size = dev.page_size();
-    let is_bad = |segment: usize| map::device_segment_is_bad(dev, segment as u32);
-    let usable_segments = (0..nr_segments).filter(|&segment| !is_bad(segment)).count();
+    let usable_segments = (0..nr_segments)
+        .filter(|&segment| !dev.is_bad_segment(segment))
+        .count();
     let geometry = derive_geometry(nr_segments, usable_segments, pages_per_segment, page_size)?;
     let log_slots = geometry.log_slots;
     let logical_blocks = geometry.logical_blocks;
@@ -215,7 +167,7 @@ fn init_empty(ftl: &mut BlockFtl) -> Result<()> {
     let segments = try_collect(
         nr_segments,
         (0..nr_segments).map(|segment| {
-            if is_bad(segment) {
+            if dev.is_bad_segment(segment) {
                 SegmentKind::Bad
             } else {
                 SegmentKind::Free
@@ -269,18 +221,8 @@ fn init_empty(ftl: &mut BlockFtl) -> Result<()> {
 
 /// Close the device after a failed open, ignoring its result.
 fn cleanup_open(ftl: &mut BlockFtl) {
-    let dev = ftl.dev;
     clear_state(ftl);
-    if dev.is_null() {
-        return;
-    }
-    // SAFETY: `dev` is the live device the module init installed before this
-    // open attempt.
-    let ops = unsafe { (*dev).d_op.as_ref() };
-    if let Some(close) = ops.and_then(|ops| ops.close) {
-        // SAFETY: `dev` is live and its backend installed this close hook.
-        let _ = unsafe { close(dev) };
-    }
+    let _ = ftl.dev.get_mut().map(|dev| dev.close());
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
-use core::ffi::c_void;
 use std::collections::HashSet;
 use std::io;
 
 use crate::crc32;
 use crate::device::{device_address, PADDR_EMPTY};
-use crate::ftl::page::PageFtl;
+use crate::ftl::PageFtl;
 
 use super::{
     CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CRC32_INIT, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN,
@@ -115,6 +114,7 @@ impl CheckpointHeader {
         }))
     }
 
+    #[must_use]
     pub(super) fn new(pgftl: &PageFtl, generation: u64, end_seq: u64, body_len: usize) -> Self {
         Self {
             generation,
@@ -129,6 +129,7 @@ impl CheckpointHeader {
         }
     }
 
+    #[must_use]
     pub(super) fn encode(&self, body: &[u8]) -> Vec<u8> {
         let prefix: Vec<u8> = CHECKPOINT_MAGIC
             .to_le_bytes()
@@ -148,12 +149,14 @@ impl CheckpointHeader {
         prefix.into_iter().chain(crc.to_le_bytes()).collect()
     }
 
+    #[must_use]
     pub(super) fn checksum_matches(&self, header: &[u8], body: &[u8]) -> bool {
         checksum_parts(&header[..68], body) == self.crc
     }
 }
 
 impl CheckpointBody {
+    #[must_use]
     pub(super) fn encode(&self) -> Vec<u8> {
         self.trans_map
             .iter()
@@ -212,33 +215,29 @@ impl CheckpointBody {
     }
 }
 
+#[must_use]
 pub(super) fn paddr_parts(paddr: u32) -> (usize, usize) {
     let address = device_address::from(paddr);
     (address.block() as usize, address.segment_page() as usize)
 }
 
+#[must_use]
 fn checksum_parts(first: &[u8], second: &[u8]) -> u32 {
-    // SAFETY: both slices are live and `crc32` reads exactly their lengths.
-    let crc = unsafe { crc32::crc32(first.as_ptr().cast::<c_void>(), first.len(), CRC32_INIT) };
-    // SAFETY: `second` is live and the final xor is undone for the
-    // incremental form documented by `crc32`.
-    unsafe {
-        crc32::crc32(
-            second.as_ptr().cast::<c_void>(),
-            second.len(),
-            crc ^ CRC32_INIT,
-        )
-    }
+    let crc = crc32::crc32(first, CRC32_INIT);
+    crc32::crc32(second, crc ^ CRC32_INIT)
 }
 
+#[must_use]
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
+#[must_use]
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
+#[must_use]
 fn blank(page: &[u8]) -> bool {
     page.iter().all(|&byte| byte == 0) || page.iter().all(|&byte| byte == 0xff)
 }

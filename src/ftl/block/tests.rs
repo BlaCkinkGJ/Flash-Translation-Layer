@@ -1,14 +1,10 @@
 //! Behavioral tests for the block FTL.
 
-use ::core::ptr;
-use std::ffi::CString;
-
 use crate::bits;
-use crate::device::PADDR_EMPTY;
-use crate::flash::{flash_device, flash_operations};
-use crate::ftl::block::interface::BLOCK_FOPS;
+use crate::device::{DeviceModule, PADDR_EMPTY};
 use crate::ftl::block::test_support::{BlockFixture, TestConfig};
 use crate::ftl::block::{optional_errno, SegmentKind, BLOCK_FTL_IOCTL_TRIM};
+use crate::ftl::Ftl;
 use crate::module::{self, BLOCK_FTL_MODULE};
 
 const PAGE: usize = 64;
@@ -79,7 +75,7 @@ fn open_rejects_small_geometry_and_bad_segments_reduce_usable_space() {
     assert_eq!(too_small.open(None), -libc::EINVAL);
     assert!(too_small.ftl.block_map.is_empty());
     assert!(too_small.ftl.segments.is_empty());
-    assert!(unsafe { (*too_small.dev).badseg_bitmap.is_null() });
+    assert_eq!(too_small.ftl.dev().board().badseg_bitmap_len(), 0);
 
     let mut with_bad = BlockFixture::with_config(TestConfig::new(4, 2).bad_segment(3));
     assert_eq!(with_bad.open(None), 0);
@@ -411,140 +407,85 @@ fn exhausted_free_pool_after_quarantines_returns_enospc() {
 }
 
 #[test]
-fn flash_hooks_transfer_bytes_validate_requests_and_trim() {
+fn block_ftl_trait_transfers_bytes_validates_flags_and_trims() {
     let mut fixture = BlockFixture::new(4, 2);
-    let mut flash = flash_device {
-        f_op: &BLOCK_FOPS,
-        f_private: ptr::addr_of_mut!(*fixture.ftl) as *mut core::ffi::c_void,
-        f_submodule_exit: None,
-    };
-    let open = BLOCK_FOPS.open.expect("block FTL installs open");
-    let empty_name = CString::new("").unwrap();
     assert_eq!(
-        unsafe {
-            open(
-                &mut flash,
-                empty_name.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR,
-            )
-        },
+        Ftl::open(&mut *fixture.ftl, None, libc::O_CREAT | libc::O_RDWR),
         0
     );
-
-    let write = BLOCK_FOPS.write.expect("block FTL installs write");
-    let read = BLOCK_FOPS.read.expect("block FTL installs read");
-    let ioctl = BLOCK_FOPS.ioctl.expect("block FTL installs ioctl");
-    let close = BLOCK_FOPS.close.expect("block FTL installs close");
-
     let mut payload: Vec<u8> = (0..150u8).collect();
     assert_eq!(
-        unsafe {
-            write(
-                &mut flash,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                10 as libc::off_t,
-            )
-        },
-        payload.len() as libc::ssize_t
+        Ftl::write(&mut *fixture.ftl, &mut payload, 10),
+        payload.len() as isize
     );
     let mut buffer = vec![0u8; payload.len()];
     assert_eq!(
-        unsafe {
-            read(
-                &mut flash,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                10 as libc::off_t,
-            )
-        },
-        payload.len() as libc::ssize_t
+        Ftl::read(&*fixture.ftl, &mut buffer, 10),
+        payload.len() as isize
     );
     assert_eq!(buffer, payload);
-
     assert_eq!(
-        unsafe { write(&mut flash, payload.as_mut_ptr().cast(), 0, -1) },
-        -(libc::EINVAL as libc::ssize_t)
+        Ftl::ioctl(&mut *fixture.ftl, BLOCK_FTL_IOCTL_TRIM as u32),
+        0
     );
     assert_eq!(
-        unsafe { read(&mut flash, buffer.as_mut_ptr().cast(), 1, -1) },
-        -(libc::EINVAL as libc::ssize_t)
-    );
-    assert_eq!(unsafe { ioctl(&mut flash, BLOCK_FTL_IOCTL_TRIM as u32) }, 0);
-    assert_eq!(
-        unsafe { ioctl(&mut flash, (BLOCK_FTL_IOCTL_TRIM + 7) as u32) },
+        Ftl::ioctl(&mut *fixture.ftl, (BLOCK_FTL_IOCTL_TRIM + 7) as u32),
         -libc::EINVAL
     );
     assert_ne!(fixture.ftl.block_map[0], PADDR_EMPTY);
-    assert_eq!(unsafe { close(&mut flash) }, 0);
+    assert_eq!(Ftl::close(&mut *fixture.ftl), 0);
 }
 
 #[test]
-fn block_module_dispatch_installs_the_block_operations() {
-    let mut flash: *mut flash_device = ptr::null_mut();
-    assert_eq!(
-        unsafe { module::ffi_module_init(BLOCK_FTL_MODULE, &mut flash, 0) },
-        0
-    );
-    unsafe {
-        assert_eq!((*flash).f_op, &BLOCK_FOPS as *const flash_operations);
-        assert!(!(*flash).f_private.is_null());
-        assert!((*flash).f_submodule_exit.is_some());
-    }
-    assert_eq!(unsafe { module::ffi_module_exit(flash) }, 0);
-
-    let mut bad: *mut flash_device = ptr::null_mut();
-    assert_eq!(
-        unsafe { module::ffi_module_init(BLOCK_FTL_MODULE, &mut bad, u64::MAX) },
-        -libc::EINVAL
-    );
-    assert!(bad.is_null());
-}
-
-#[test]
-fn invalid_module_handle_and_unknown_names_are_rejected_or_ignored() {
-    let mut flash = flash_device {
-        f_op: ptr::null(),
-        f_private: ptr::null_mut(),
-        f_submodule_exit: None,
-    };
-    assert_eq!(
-        unsafe { crate::ftl::block::interface::ffi_block_ftl_module_init(&mut flash, u64::MAX) },
-        -libc::EINVAL
-    );
-    assert_eq!(flash.f_op, &BLOCK_FOPS as *const flash_operations);
-    assert!(flash.f_private.is_null());
-    assert!(flash.f_submodule_exit.is_none());
-    assert_eq!(
-        unsafe { crate::ftl::block::interface::ffi_block_ftl_module_exit(&mut flash) },
-        0
-    );
-    assert_eq!(
-        unsafe { crate::ftl::block::interface::ffi_block_ftl_module_exit(ptr::null_mut()) },
-        0
-    );
-
+fn open_flags_guard_reads_and_writes() {
     let mut fixture = BlockFixture::new(4, 2);
-    let mut flash = flash_device {
-        f_op: &BLOCK_FOPS,
-        f_private: ptr::addr_of_mut!(*fixture.ftl) as *mut core::ffi::c_void,
-        f_submodule_exit: None,
-    };
-    let open = BLOCK_FOPS.open.expect("open");
-    let name = CString::new("").unwrap();
     assert_eq!(
-        unsafe { open(&mut flash, name.as_ptr(), libc::O_CREAT | libc::O_RDWR) },
+        Ftl::open(&mut *fixture.ftl, None, libc::O_CREAT | libc::O_RDONLY),
         0
     );
-    let read = BLOCK_FOPS.read.expect("read");
     let mut byte = [0u8; 1];
     assert_eq!(
-        unsafe { read(ptr::null_mut(), byte.as_mut_ptr().cast(), 1, 0) },
-        -(libc::EINVAL as libc::ssize_t)
+        Ftl::write(&mut *fixture.ftl, &mut byte, 0),
+        -libc::EINVAL as isize
+    );
+    assert_eq!(Ftl::read(&*fixture.ftl, &mut byte, 0), 1);
+    assert_eq!(Ftl::close(&mut *fixture.ftl), 0);
+
+    assert_eq!(
+        Ftl::open(&mut *fixture.ftl, None, libc::O_CREAT | libc::O_WRONLY),
+        0
     );
     assert_eq!(
-        unsafe { read(&mut flash, ptr::null_mut(), 1, 0) },
-        -(libc::EINVAL as libc::ssize_t)
+        Ftl::read(&*fixture.ftl, &mut byte, 0),
+        -libc::EINVAL as isize
     );
-    assert_eq!(unsafe { BLOCK_FOPS.close.expect("close")(&mut flash) }, 0);
+    assert_eq!(Ftl::write(&mut *fixture.ftl, &mut byte, 0), 1);
+    assert_eq!(Ftl::close(&mut *fixture.ftl), 0);
+}
+
+#[test]
+fn block_module_dispatch_builds_a_working_handle() {
+    let mut handle = module::init(BLOCK_FTL_MODULE, DeviceModule::Ramdisk as u64)
+        .expect("block FTL module init");
+    assert_eq!(handle.total_size(), Some(0));
+    assert_eq!(handle.open(None, libc::O_CREAT | libc::O_RDWR), 0);
+    let mut byte = [0x5au8; 1];
+    assert_eq!(handle.write(&mut byte, 0), 1);
+    assert_eq!(handle.read(&mut byte, 0), 1);
+    assert_eq!(byte[0], 0x5a);
+    assert_eq!(handle.close(), 0);
+    assert_eq!(handle.teardown(), 0);
+}
+
+#[test]
+fn module_factory_rejects_unknown_device_modules() {
+    assert_eq!(
+        module::init(BLOCK_FTL_MODULE, u64::MAX).err(),
+        Some(-libc::EINVAL)
+    );
+    assert_eq!(
+        module::init(crate::module::MODULE_COUNT as i32, 0).err(),
+        Some(-libc::EINVAL)
+    );
+    assert_eq!(module::init(-1, 0).err(), Some(-libc::EINVAL));
 }

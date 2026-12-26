@@ -8,30 +8,25 @@
 //! the crate.
 //!
 //! One log block pool is shared by every LBN. It has
-//! `M = max(1, N / 8)` slots, where `N` is the number of device segments not
-//! marked bad in `dev.badseg_bitmap`. The logical capacity is
-//! `L = N - M - 1` logical blocks, leaving one segment reserved so a merge
-//! target is always available while every log slot is active. Quarantined
-//! segments still count in `N`. They stay out of the free list and can make a
-//! later merge return `ENOSPC`.
+//! `M = max(1, N / 8)` slots, where `N` is the number of device segments.
+//! The logical capacity is `L = N - M - 1` logical blocks, leaving one segment
+//! reserved so a merge target is always available while every log slot is
+//! active. Quarantined segments still count in `N` and stay out of the free
+//! list, so a later merge can return `ENOSPC`.
 //!
 //! Every physical page is programmed once between erases, in increasing page
 //! order within its segment. A merge target is filled from page 0 upwards and
 //! a log block appends the same way, which keeps the zone backend's write
 //! pointer contract intact.
-//!
-//! The first version persists only a clean-close checkpoint. Power-loss
-//! recovery and journaling for both FTL modules are tracked as required
-//! follow-up work in issue #177.
 
 use ::core::ffi::c_int;
-use ::core::ptr;
-use anyhow::Result;
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Mutex, MutexGuard};
 
-use crate::device::device;
+use anyhow::Result;
+
+use crate::device::Device;
 
 pub mod checkpoint;
 pub mod core;
@@ -50,6 +45,13 @@ mod tests;
 /// C's `enum { BLOCK_FTL_IOCTL_TRIM = 0 }`.
 pub const BLOCK_FTL_IOCTL_TRIM: c_int = 0;
 
+/// One logical block owns one data segment, and one log block owns one
+/// update segment per active LBN.
+pub const LOG_SLOTS_DIVISOR: usize = 8;
+
+/// One physical segment is one data block or one log block.
+pub const RESERVED_SEGMENTS: usize = 1;
+
 /// State of one physical segment in the block FTL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentKind {
@@ -66,6 +68,7 @@ pub enum SegmentKind {
 }
 
 /// One log block slot. A slot is inactive when `owner == PADDR_EMPTY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogSlot {
     /// Physical segment holding this log block, or `PADDR_EMPTY`.
     pub pbn: u32,
@@ -112,10 +115,8 @@ pub struct BlockFtl {
     pub next_age: u64,
     /// Logical capacity in bytes, `L * pages_per_segment * page_size`.
     pub capacity: usize,
-    /// Backing device, owned by the device module.
-    pub dev: *mut device,
-    /// Lock serializing every public operation on this FTL.
-    pub mutex: Box<Mutex<()>>,
+    /// Backing device, installed once for the FTL's whole lifetime.
+    pub(crate) dev: OnceCell<Device>,
     /// Flags the device was opened with.
     pub o_flags: c_int,
     /// Clean-close checkpoint path, or `None` when no usable name was given.
@@ -137,34 +138,63 @@ impl BlockFtl {
             log_slots: 0,
             next_age: 0,
             capacity: 0,
-            dev: ptr::null_mut(),
-            mutex: Box::new(Mutex::new(())),
+            dev: OnceCell::new(),
             o_flags: 0,
             checkpoint: None,
         }
     }
 
+    /// Install the owned backing device once.
+    ///
+    /// # Panics
+    /// Panics if a backing device is already installed.
+    pub fn install_device(&self, dev: Device) {
+        assert!(
+            self.dev.set(dev).is_ok(),
+            "block FTL already has a backing device"
+        );
+    }
+
     /// Borrow the backing device.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
-    fn dev(&self) -> &device {
-        // SAFETY: open installs a live device before any method that reads it
-        // can be reached, and close clears the FTL after the device operation.
-        unsafe { self.dev.as_ref().expect("block FTL has no backing device") }
+    pub(crate) fn dev(&self) -> &Device {
+        self.dev.get().expect("block FTL has no backing device")
+    }
+
+    /// Mutably borrow the backing device.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
+    #[must_use]
+    pub(crate) fn dev_mut(&mut self) -> &mut Device {
+        self.dev.get_mut().expect("block FTL has no backing device")
     }
 
     /// Page size in bytes of the backing device.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
     pub fn page_size(&self) -> usize {
         self.dev().page_size()
     }
 
     /// Number of pages in one segment.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
     pub fn pages_per_segment(&self) -> usize {
         self.dev().pages_per_segment()
     }
 
     /// Size of one segment in bytes.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
     pub fn segment_size(&self) -> usize {
         self.pages_per_segment() * self.page_size()
@@ -192,36 +222,6 @@ impl BlockFtl {
 impl Default for BlockFtl {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// The block FTL's mutex guard and exclusive state borrow.
-///
-/// Every public read, write and trim entry point takes this guard for the whole
-/// transfer. The lock uses the shared spin and poison-recovery policy in
-/// `crate::ftl::lock::lock_recover`.
-pub struct BlockFtlLock<'a> {
-    _guard: MutexGuard<'a, ()>,
-    ftl: &'a mut BlockFtl,
-}
-
-impl<'a> BlockFtlLock<'a> {
-    /// Take the FTL's mutex and borrow its state.
-    ///
-    /// # Safety
-    /// `ftl` is a live, unmoved block FTL that no other caller currently holds
-    /// the mutex of, and it stays alive until the lock is dropped.
-    #[must_use]
-    pub unsafe fn acquire(ftl: *mut BlockFtl) -> BlockFtlLock<'a> {
-        Self {
-            _guard: crate::ftl::lock::lock_recover(&(*ftl).mutex),
-            ftl: &mut *ftl,
-        }
-    }
-
-    /// Split the guard into its mutex guard and exclusive FTL borrow.
-    pub fn into_parts(self) -> (MutexGuard<'a, ()>, &'a mut BlockFtl) {
-        (self._guard, self.ftl)
     }
 }
 

@@ -20,9 +20,8 @@ Build and test details live in
 - Every C-visible symbol sits in an `extern "C"` function beside the native code
   it wraps, and documents its safety contract.
 - The C ABI rules bind the Rust side too, and `include/AGENTS.md` holds them:
-  the `ffi_` prefix, `#[repr(C)]` with its offsets asserted on both sides, the
-  one JSON object per line in the log, and the `pthread` fields in
-  `struct device` and `struct device_request`.
+  the `ffi_` prefix, `#[repr(C)]` with its offsets asserted on both sides, and
+  the one JSON object per line in the log.
 - Rust formatting is rustfmt's, at its default width of 100 columns.
   `make cargo-fmt` runs `cargo fmt --all -- --check` and is a build blocker, so
   run `cargo fmt --all` instead of wrapping by hand.
@@ -52,7 +51,7 @@ Structure](https://kentcdodds.com/blog/newspaper-code-structure).
   beside their caller when moving them would break the port's order.
 - Import types and traits unqualified and import their module
   (`use crate::bits`). Qualify calls to free functions with the module name
-  (`bits::set_bit`, `map::get_free_page`, `module::ffi_module_init`). Keep
+  (`bits::set_bit`, `page_map::get_free_page`, `module::ffi_module_init`). Keep
   one module per `use` statement. Glob imports are limited to `use super::*` in
   inline test modules.
 - Document every public item. Add `# Errors`, `# Panics` and `# Safety`
@@ -68,28 +67,23 @@ Structure](https://kentcdodds.com/blog/newspaper-code-structure).
   `#[allow]` carries a comment naming why. `cognitive_complexity` holds each
   production function at clippy's default threshold of 25 and is relaxed
   under `cfg(test)` because assertion macros count as branches.
-- New and refactored FTL paths return `anyhow::Result`. Convert errors to
-  errno only at the C ABI boundary.
 
 ## Adding a new device backend
 
-Implement it in `src/device/<name>.rs`, add a `USE_<NAME>_DEVICE` switch, a
-geometry section in `ftl.yaml` (whose rules are `tools/AGENTS.md`, then run
-`make config`), a `DEVICE_LIBS` entry (the library the backend binds) and a
-cargo feature mirroring the existing ones, wire the entry into the table in
-`src/device/mod.rs`, declare its `ffi_` pair in a header under `include/`
-(whose rules are `include/AGENTS.md`), and add a Rust test beside the backend.
+Implement it in `src/device/<name>.rs` as a `DeviceBackend`. Add a
+`USE_<NAME>_DEVICE` switch, a geometry section in `ftl.yaml` (whose rules are
+`tools/AGENTS.md`, then run `make config`), a `DEVICE_LIBS` entry and a cargo
+feature mirroring the existing ones. Add the `DeviceModule` arm and the
+matching factory arm in `src/ftl/page/interface.rs::init_module`, and add a
+Rust test beside the backend. Backends export no C symbols and need no header.
 
 ## Adding a new FTL policy
 
-The page FTL lives under `src/ftl/page/` and the block FTL under
-`src/ftl/block/`. Declare a new module in that directory's `mod.rs`. Register
-its C ABI entry point in `src/ftl/page/interface.rs` or
-`src/ftl/block/interface.rs` and declare it in `include/page.h` or
-`include/block.h` when C calls it. Shared lock policy lives in
-`src/ftl/lock.rs` and the shared module root is `src/ftl/mod.rs`. Keep
-allocation, GC or merge ownership and locking in one place, with Rust owning
-the FTL state and the device IO.
+New module under `src/ftl/` implementing `crate::ftl::Ftl`. Register its factory
+`fn(u64) -> Result<Box<dyn Ftl>, c_int>` in `src/module.rs`. If C selects it by
+module number, add the enum to `include/module.h`. Keep allocation, GC
+ownership and locking in one place, with Rust owning the FTL state and the
+device IO.
 
 ## Mixing Rust
 

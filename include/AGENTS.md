@@ -19,14 +19,13 @@ commands, the permissions and the writing rules. Build and test details live in
 - Every `.h` carries the doxygen `@file @brief @author @version @date` block, a
   `#ifndef FOO_H` guard, and `extern "C"` around public declarations, so a C++
   consumer links them. No C++ source lives here, so the build needs no `g++`.
-- Every exported symbol carries the `ffi_` prefix. `crc32` (`src/crc32.rs`,
-  `include/crc32.h`) predates the migration and keeps its plain name.
+- Every exported symbol carries the `ffi_` prefix.
 - A struct both sides see stays `#[repr(C)]` with its offsets asserted on both
-  sides: `include/device.h`, `include/flash.h`, `include/list.h` and
-  `include/lru.h` against `src/device/mod.rs`, `src/flash.rs`, `src/list.rs` and
-  `src/lru.rs`. Drift breaks a build, not memory at runtime.
+  sides: `include/flash.h` against `src/ffi_flash.rs`. Drift breaks a build, not
+  memory at runtime. Internal FTL, utility and device types stay plain Rust.
 - Logging: one JSON object per line from the Rust side (`src/log.rs`), silenced
-  by `USE_LOG_SILENT=1`. `include/log.h` is what a C consumer uses.
-- Concurrency and warnings: `struct device` and `struct device_request` embed
-  `pthread_mutex_t` / `pthread_cond_t` that Rust locks behind, and a header
-  line has to keep `make consumer-check`'s `-Wall -Wextra -Werror` clean.
+  by `USE_LOG_SILENT=1`. Rust log macros have no C header or exported symbols.
+- Warnings: every header line has to keep `make consumer-check`'s
+  `-Wall -Wextra -Werror` clean. The C boundary is only `module.h`, `flash.h`
+  and `page.h`. Utilities, generated config, device backends and the page FTL
+  have no C declarations.

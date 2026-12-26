@@ -1,29 +1,11 @@
 //! Block FTL segment allocation, log slot lookup and range checks.
 
-use ::core::slice;
 use anyhow::{bail, Result};
 
 use crate::bits;
-use crate::device::{device, PADDR_EMPTY};
+use crate::device::PADDR_EMPTY;
 use crate::ftl::block::{os_error, BlockFtl, LogSlot, SegmentKind};
 use crate::{pr_debug, pr_err, pr_warn};
-
-/// Whether `segment` is marked bad in the backing device's bitmap.
-pub(crate) fn device_segment_is_bad(dev: &device, segment: u32) -> bool {
-    let nr_segments = dev.nr_segments();
-    if segment as usize >= nr_segments {
-        return true;
-    }
-    let bitmap = dev.badseg_bitmap;
-    if bitmap.is_null() {
-        return false;
-    }
-    let words = nr_segments.div_ceil(bits::BITS_PER_UINT64);
-    // SAFETY: the backend owns the bad segment bitmap with one `u64` per
-    // `bits::BITS_PER_UINT64` segments, and `segment < nr_segments` above.
-    let bits = unsafe { slice::from_raw_parts(bitmap, words) };
-    bits::get_bit(bits, segment as u64)
-}
 
 /// Take one erased segment from the free list.
 ///

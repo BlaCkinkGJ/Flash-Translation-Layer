@@ -5,7 +5,6 @@
 //! loads it, so it only covers a clean shutdown. Power-loss recovery and
 //! journaling are tracked as follow-up work in issue #177.
 
-use ::core::ffi::{c_char, c_void};
 use ::core::mem::size_of;
 use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::{HashSet, VecDeque};
@@ -17,7 +16,7 @@ use crate::bits;
 use crate::crc32;
 use crate::device::PADDR_EMPTY;
 use crate::ftl::block::{
-    map, optional_errno, os_error, try_collect, try_collect_deque, try_collect_results, try_vec,
+    optional_errno, os_error, try_collect, try_collect_deque, try_collect_results, try_vec,
     BlockFtl, LogSlot, SegmentKind,
 };
 use crate::{pr_debug, pr_warn};
@@ -29,32 +28,14 @@ const CHECKPOINT_CRC_OFFSET: usize = 48;
 const CHECKPOINT_HEADER_BYTES: usize = 52;
 const SLOT_FIXED_BYTES: usize = 20;
 
-pub(crate) fn checkpoint_path(name: *const c_char) -> Option<Box<str>> {
-    if name.is_null() {
-        return None;
-    }
-    // SAFETY: the open contract says `name` is NULL or NUL terminated.
-    let name = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
+pub(crate) fn checkpoint_path(name: Option<&CStr>) -> Option<Box<str>> {
+    let name = name?.to_str().ok()?;
     (!name.is_empty()).then(|| format!("{name}.bftl.ckpt").into_boxed_str())
 }
 
 fn checkpoint_crc(before_crc: &[u8], body: &[u8]) -> u32 {
-    // SAFETY: both slices are live for the duration of their calls.
-    let crc = unsafe {
-        crc32::crc32(
-            before_crc.as_ptr() as *const c_void,
-            before_crc.len(),
-            CRC32_INIT,
-        )
-    };
-    // SAFETY: `body` is live for the duration of this call.
-    unsafe {
-        crc32::crc32(
-            body.as_ptr() as *const c_void,
-            body.len(),
-            crc ^ 0xFFFF_FFFF,
-        )
-    }
+    let crc = crc32::crc32(before_crc, CRC32_INIT);
+    crc32::crc32(body, crc ^ 0xFFFF_FFFF)
 }
 
 fn slot_bytes(pages_per_segment: usize) -> Option<usize> {
@@ -419,7 +400,7 @@ fn decode_body(
     let mut segments = try_collect(
         nr_segments,
         (0..nr_segments).map(|segment| {
-            if map::device_segment_is_bad(ftl.dev(), segment as u32) {
+            if ftl.dev().is_bad_segment(segment) {
                 SegmentKind::Bad
             } else if bits::get_bit(&quarantine, segment as u64) {
                 SegmentKind::Quarantined

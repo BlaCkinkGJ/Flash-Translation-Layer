@@ -1,14 +1,8 @@
-//! Bitmap helpers ported from `include/bits.h`.
-//!
-//! Safe Rust API on slices, plus `ffi_*` wrappers for C interop. The `ffi_`
-//! prefix avoids the `static inline` symbols the header still exposes. The
-//! wrappers do not null-check, matching C.
+//! Bitmap helpers used by the FTL and the device layer.
 //!
 //! The Rust port fixes two C bugs: `find_first_*_bit` stays in `[idx, size)`,
 //! where C can return a position `>= size`, and honours an `idx` that is not a
 //! multiple of 64, where C can return a position `< idx`.
-
-use std::os::raw::c_int;
 
 /// Sentinel returned when no matching bit is found.
 pub const BITS_NOT_FOUND: u64 = u64::MAX;
@@ -42,29 +36,27 @@ fn find_first_bit_matching(bits: &[u64], size: u64, idx: u64, want: bool) -> u64
     if idx >= size {
         return BITS_NOT_FOUND;
     }
-    let mut start = idx;
-    while start < size {
-        let bucket_idx = start as usize / BITS_PER_UINT64;
-        let bucket = bits[bucket_idx];
-        // Mask off bits below `idx` so the result is never `< idx`.
-        let lo = if start == idx {
-            (start % BITS_PER_UINT64 as u64) as u32
-        } else {
-            0
-        };
-        let mask = if lo == 0 { u64::MAX } else { u64::MAX << lo };
-        let probe = if want {
-            bucket & mask
-        } else {
-            (!bucket) & mask
-        };
-        if probe != 0 {
+    let first_bucket = idx as usize / BITS_PER_UINT64;
+    let end_bucket = size.div_ceil(BITS_PER_UINT64 as u64) as usize;
+    (first_bucket..end_bucket)
+        .find_map(|bucket_idx| {
+            let bucket = bits[bucket_idx];
+            // Mask off bits below `idx` so the result is never `< idx`.
+            let lo = if bucket_idx == first_bucket {
+                (idx % BITS_PER_UINT64 as u64) as u32
+            } else {
+                0
+            };
+            let mask = if lo == 0 { u64::MAX } else { u64::MAX << lo };
+            let probe = if want {
+                bucket & mask
+            } else {
+                (!bucket) & mask
+            };
             let pos = (bucket_idx as u64) * BITS_PER_UINT64 as u64 + probe.trailing_zeros() as u64;
-            return if pos < size { pos } else { BITS_NOT_FOUND };
-        }
-        start = (bucket_idx as u64 + 1) * BITS_PER_UINT64 as u64;
-    }
-    BITS_NOT_FOUND
+            (probe != 0 && pos < size).then_some(pos)
+        })
+        .unwrap_or(BITS_NOT_FOUND)
 }
 
 /// First `1` bit at or after `idx`. Returns `BITS_NOT_FOUND` when none, and
@@ -81,55 +73,6 @@ pub fn find_first_one_bit(bits: &[u64], size: u64, idx: u64) -> u64 {
 #[must_use]
 pub fn find_first_zero_bit(bits: &[u64], size: u64, idx: u64) -> u64 {
     find_first_bit_matching(bits, size, idx, false)
-}
-
-/// # Safety
-/// `bits` must be non-null and point to at least `index / BITS_PER_UINT64 + 1`
-/// writable `u64`s.
-#[no_mangle]
-pub unsafe extern "C" fn ffi_set_bit(bits: *mut u64, index: u64) {
-    *bits.add(index as usize / BITS_PER_UINT64) |= 1u64 << (index % BITS_PER_UINT64 as u64) as u32;
-}
-
-/// # Safety
-/// `bits` must be non-null and point to at least `index / BITS_PER_UINT64 + 1`
-/// readable `u64`s.
-#[no_mangle]
-pub unsafe extern "C" fn ffi_get_bit(bits: *const u64, index: u64) -> c_int {
-    let bucket = *bits.add(index as usize / BITS_PER_UINT64);
-    let mask = 1u64 << (index % BITS_PER_UINT64 as u64) as u32;
-    (bucket & mask > 0) as c_int
-}
-
-/// # Safety
-/// `bits` must be non-null and point to at least `index / BITS_PER_UINT64 + 1`
-/// writable `u64`s.
-#[no_mangle]
-pub unsafe extern "C" fn ffi_reset_bit(bits: *mut u64, index: u64) {
-    *bits.add(index as usize / BITS_PER_UINT64) &=
-        !(1u64 << (index % BITS_PER_UINT64 as u64) as u32);
-}
-
-/// # Safety
-/// `bits` must be non-null and point to at least
-/// `size.div_ceil(BITS_PER_UINT64 as u64)` readable `u64`s.
-#[no_mangle]
-pub unsafe extern "C" fn ffi_find_first_zero_bit(bits: *const u64, size: u64, idx: u64) -> u64 {
-    let len = size.div_ceil(BITS_PER_UINT64 as u64) as usize;
-    // SAFETY: caller guarantees `bits` is valid for `len` `u64`s.
-    let slice = unsafe { std::slice::from_raw_parts(bits, len) };
-    find_first_zero_bit(slice, size, idx)
-}
-
-/// # Safety
-/// `bits` must be non-null and point to at least
-/// `size.div_ceil(BITS_PER_UINT64 as u64)` readable `u64`s.
-#[no_mangle]
-pub unsafe extern "C" fn ffi_find_first_one_bit(bits: *const u64, size: u64, idx: u64) -> u64 {
-    let len = size.div_ceil(BITS_PER_UINT64 as u64) as usize;
-    // SAFETY: caller guarantees `bits` is valid for `len` `u64`s.
-    let slice = unsafe { std::slice::from_raw_parts(bits, len) };
-    find_first_one_bit(slice, size, idx)
 }
 
 #[cfg(test)]
@@ -280,70 +223,5 @@ mod tests {
         reset_bit(&mut bits, 64);
         assert_eq!(find_first_zero_bit(&bits, 65, 0), 64);
         assert_eq!(find_first_zero_bit(&bits, 63, 0), BITS_NOT_FOUND);
-    }
-
-    #[test]
-    fn ffi_set_get_reset_bit_round_trip() {
-        let mut storage = [0u64; 2];
-        let ptr = storage.as_mut_ptr();
-        unsafe {
-            ffi_set_bit(ptr, 5);
-            assert_eq!(ffi_get_bit(ptr, 5), 1);
-            assert_eq!(ffi_get_bit(ptr, 6), 0);
-            ffi_reset_bit(ptr, 5);
-            assert_eq!(ffi_get_bit(ptr, 5), 0);
-        }
-        assert_eq!(storage[0], 0);
-    }
-
-    #[test]
-    fn ffi_find_first_one_bit_basic() {
-        let mut storage = [0u64; 2];
-        let ptr = storage.as_mut_ptr();
-        unsafe {
-            ffi_set_bit(ptr, 70);
-        }
-        let r = unsafe { ffi_find_first_one_bit(ptr, 128, 0) };
-        assert_eq!(r, 70);
-    }
-
-    #[test]
-    fn ffi_find_first_zero_bit_basic() {
-        let storage = [u64::MAX, u64::MAX];
-        let ptr = storage.as_ptr();
-        let r = unsafe { ffi_find_first_zero_bit(ptr, 128, 0) };
-        assert_eq!(r, BITS_NOT_FOUND);
-    }
-
-    #[test]
-    fn ffi_find_first_one_bit_unaligned_idx() {
-        let mut storage = [0u64; 2];
-        let ptr = storage.as_mut_ptr();
-        unsafe {
-            ffi_set_bit(ptr, 70);
-        }
-        let r = unsafe { ffi_find_first_one_bit(ptr, 128, 66) };
-        assert_eq!(r, 70);
-    }
-
-    #[test]
-    fn ffi_find_first_zero_bit_unaligned_idx() {
-        let mut storage = [u64::MAX, u64::MAX];
-        let ptr = storage.as_mut_ptr();
-        unsafe {
-            ffi_reset_bit(ptr, 70);
-        }
-        let r = unsafe { ffi_find_first_zero_bit(ptr, 128, 66) };
-        assert_eq!(r, 70);
-    }
-
-    #[test]
-    fn ffi_find_first_one_bit_size_zero() {
-        // `NonNull::dangling` is a valid pointer we never deref, since size is 0.
-        let ptr = std::ptr::NonNull::<u64>::dangling().as_ptr();
-        let r = unsafe { ffi_find_first_one_bit(ptr, 0, 0) };
-        assert_eq!(r, BITS_NOT_FOUND);
-        let r = unsafe { ffi_find_first_zero_bit(ptr, 0, 0) };
-        assert_eq!(r, BITS_NOT_FOUND);
     }
 }

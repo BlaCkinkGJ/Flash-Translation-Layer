@@ -11,7 +11,7 @@
 //! uses the on-device journal and checkpoint slots, so persistence across runs
 //! needs a persistent backend such as file or zone.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::ptr;
 use std::ffi::{CString, OsString};
 use std::fs::{File, OpenOptions};
@@ -27,10 +27,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ftl_rust::device::DeviceModule;
-use ftl_rust::flash::flash_device;
-use ftl_rust::ftl::page::{interface as page_interface, PageFtl, PageFtlLock};
+use ftl_rust::flash::FlashHandle;
 use ftl_rust::module::{self, PAGE_FTL_MODULE};
-use libc::{c_ulong, off_t, ssize_t};
+use libc::{c_ulong, ssize_t};
 
 /// Logical block size reported to the block layer.
 const BLOCK_SIZE: u32 = 4096;
@@ -82,80 +81,29 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 /// The opened page FTL and the device capacity the block layer sees.
 struct Ftl {
-    flash: *mut flash_device,
+    flash: FlashHandle,
     size: u64,
 }
-
-// SAFETY: read and write go through the FTL's own lock in `page_interface`.
-// `Drop` runs after the NBD server loop has stopped. The handle moves to the
-// server thread in tests, which is the one `Send` use.
-unsafe impl Send for Ftl {}
 
 impl Ftl {
     /// Bring the page FTL up over `device` and open it with `name`.
     fn open(device: DeviceModule, name: Option<&CString>) -> Result<Self, i32> {
-        let mut flash: *mut flash_device = ptr::null_mut();
-        // SAFETY: `flash` is a writable output slot and `device` is a device
-        // module number.
-        let ret = unsafe { module::ffi_module_init(PAGE_FTL_MODULE, &mut flash, device as u64) };
+        let mut flash = module::init(PAGE_FTL_MODULE, device as u64)
+            .map_err(|err| ftl_errno(err as ssize_t))?;
+        let ret = flash.open(
+            name.map(|name| name.as_c_str()),
+            libc::O_CREAT | libc::O_RDWR,
+        );
         if ret != 0 {
             return Err(ftl_errno(ret as ssize_t));
         }
 
-        // SAFETY: `flash` is the live handle module init returned.
-        if let Err(err) = unsafe { Self::open_ftl(flash, name) } {
-            close_flash(flash);
-            return Err(err);
-        }
-
-        // SAFETY: the FTL open succeeded on the live handle.
-        let size = match unsafe { Self::size(flash) } {
-            Ok(size) => size,
-            Err(err) => {
-                close_flash(flash);
-                return Err(err);
-            }
-        };
+        let size = flash
+            .total_size()
+            .and_then(|size| u64::try_from(size).ok())
+            .and_then(usable_capacity)
+            .ok_or(libc::EIO)?;
         Ok(Self { flash, size })
-    }
-
-    /// Run the installed `f_op->open` hook on `flash`.
-    ///
-    /// # Safety
-    /// `flash` is a live flash handle from `ffi_module_init`.
-    unsafe fn open_ftl(flash: *mut flash_device, name: Option<&CString>) -> Result<(), i32> {
-        let Some(open) = (*flash).f_op.as_ref().and_then(|ops| ops.open) else {
-            return Err(libc::EINVAL);
-        };
-        let name = name.map_or(ptr::null(), |name| name.as_ptr());
-        let ret = open(flash, name, libc::O_CREAT | libc::O_RDWR);
-        if ret == 0 {
-            Ok(())
-        } else {
-            Err(ftl_errno(ret as ssize_t))
-        }
-    }
-
-    /// Read the capacity exposed to the block layer.
-    ///
-    /// The raw device keeps a fifth of its pages back for reserved journal and
-    /// checkpoint segments, garbage collection and overwrite allocation, so
-    /// the advertised capacity is smaller than the physical total.
-    ///
-    /// # Safety
-    /// `flash` is an initialized flash handle whose page FTL open succeeded.
-    unsafe fn size(flash: *mut flash_device) -> Result<u64, i32> {
-        let pgftl = (*flash).f_private as *mut PageFtl;
-        if pgftl.is_null() {
-            return Err(libc::EIO);
-        }
-        // SAFETY: `pgftl` is the live FTL the handle owns and this thread holds
-        // no lock yet.
-        let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-        let pgftl = lock.get();
-        let dev = pgftl.dev.as_ref().ok_or(libc::EIO)?;
-        let total = u64::try_from(dev.total_size()).map_err(|_| libc::EFBIG)?;
-        usable_capacity(total).ok_or(libc::EIO)
     }
 
     /// Whether `[offset, offset + len)` lies inside the file.
@@ -172,17 +120,8 @@ impl Ftl {
         if len == 0 {
             return Ok(());
         }
-        let offset = off_t::try_from(offset).map_err(|_| libc::EINVAL)?;
-        // SAFETY: `buffer` holds `len` writable bytes and the FTL handle is
-        // live for the duration of the call.
-        let ret = unsafe {
-            page_interface::ffi_flash_read(
-                self.flash,
-                buffer.as_mut_ptr().cast::<c_void>(),
-                len,
-                offset,
-            )
-        };
+        let offset = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
+        let ret = self.flash.read(buffer, offset);
         if ret < 0 {
             return Err(ftl_errno(ret));
         }
@@ -201,17 +140,8 @@ impl Ftl {
         if len == 0 {
             return Ok(());
         }
-        let offset = off_t::try_from(offset).map_err(|_| libc::EINVAL)?;
-        // SAFETY: `buffer` holds `len` bytes and the FTL handle is live for the
-        // call. The write path only reads the buffer.
-        let ret = unsafe {
-            page_interface::ffi_flash_write(
-                self.flash,
-                buffer.as_mut_ptr().cast::<c_void>(),
-                len,
-                offset,
-            )
-        };
+        let offset = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
+        let ret = self.flash.write(buffer, offset);
         if ret < 0 {
             return Err(ftl_errno(ret));
         }
@@ -224,17 +154,7 @@ impl Ftl {
 
 impl Drop for Ftl {
     fn drop(&mut self) {
-        // SAFETY: the NBD server loop has stopped and this is the only owner.
-        close_flash(self.flash);
-    }
-}
-
-/// Release a flash handle from `ffi_module_init` and its page FTL module.
-fn close_flash(flash: *mut flash_device) {
-    // SAFETY: `flash` came from `ffi_module_init`, is still live, and no other
-    // thread is using it.
-    unsafe {
-        let _ = module::ffi_module_exit(flash);
+        let _ = self.flash.teardown();
     }
 }
 

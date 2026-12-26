@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Result};
 
-use super::device_io;
+use super::{device_io, read};
 use crate::device::PADDR_EMPTY;
 use crate::ftl::block::{map, os_error, BlockFtl, SegmentKind};
 use crate::{pr_debug, pr_err};
@@ -119,27 +119,21 @@ fn rollback_target(ftl: &mut BlockFtl, target: u32) {
 
 /// Copy one logical page into the merge target, zero filling if unmapped.
 fn copy_merge_page(
-    ftl: &BlockFtl,
+    ftl: &mut BlockFtl,
     lbn: usize,
     target: u32,
     offset: usize,
     mut page: Vec<u8>,
 ) -> Result<Vec<u8>> {
-    match map::lookup(ftl, lbn, offset) {
-        Some((segment, source_page)) => {
-            device_io::read_page(ftl, segment, source_page, &mut page).inspect_err(|err| {
-                pr_err!(
-                    "merge read failed (lbn: {}, offset: {}, segment: {}, page: {}): {:#}",
-                    lbn,
-                    offset,
-                    segment,
-                    source_page,
-                    err
-                );
-            })?;
-        }
-        None => page.fill(0),
-    }
+    read::read_logical_page(ftl, lbn, offset, &mut page).inspect_err(|err| {
+        pr_err!(
+            "merge read failed (lbn: {}, offset: {}, target: {}): {:#}",
+            lbn,
+            offset,
+            target,
+            err
+        );
+    })?;
 
     device_io::write_page(ftl, target, offset as u32, &page).inspect_err(|err| {
         pr_err!(

@@ -53,12 +53,6 @@ geometry:
     page_bits: 4
     block_bits: 24
     page_size: 2048
-  default:
-    bus_bits: 3
-    chip_bits: 3
-    page_bits: 7
-    block_bits: 19
-    page_size: 8192
 """
 
 
@@ -232,23 +226,18 @@ class GenerationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         (self.root / "src").mkdir()
-        (self.root / "include").mkdir()
         (self.root / "ftl.yaml").write_text(VALID, encoding="utf-8")
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_generates_both_files_and_is_idempotent(self):
+    def test_generates_the_file_and_is_idempotent(self):
         written = gen_config.generate(self.root)
-        self.assertEqual(
-            written, ["src/ftl_config.rs", "include/ftl-config.h"]
-        )
+        self.assertEqual(written, ["src/ftl_config.rs"])
         rust = (self.root / "src" / "ftl_config.rs").read_text()
-        header = (self.root / "include" / "ftl-config.h").read_text()
         self.assertIn("pub const PAGE_FTL_GC_RATIO: f64 = 0.1;", rust)
         self.assertIn("pub const DEVICE_PAGE_SIZE: usize = 2048;", rust)
-        self.assertIn("#define DEVICE_PAGE_SIZE (2048)", header)
-        self.assertIn("#ifndef FTL_CONFIG_H", header)
+        self.assertFalse((self.root / "include").exists())
         self.assertEqual(gen_config.generate(self.root), [])
 
     def test_values_come_from_the_yaml(self):
@@ -260,23 +249,21 @@ class GenerationTests(unittest.TestCase):
         )
         gen_config.generate(self.root)
         rust = (self.root / "src" / "ftl_config.rs").read_text()
-        header = (self.root / "include" / "ftl-config.h").read_text()
         self.assertIn("pub const PAGE_FTL_GC_RATIO: f64 = 0.25;", rust)
-        self.assertIn("#define DEVICE_PAGE_SIZE (4096)", header)
+        self.assertIn("pub const DEVICE_PAGE_SIZE: usize = 4096;", rust)
 
     def test_check_detects_a_stale_generated_file(self):
         gen_config.generate(self.root)
         self.assertEqual(gen_config.check(self.root), 0)
-        path = self.root / "include" / "ftl-config.h"
-        path.write_text(path.read_text() + "/* drift */\n", encoding="utf-8")
+        path = self.root / "src" / "ftl_config.rs"
+        path.write_text(path.read_text() + "// drift\n", encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(
             io.StringIO()
         ):
             self.assertEqual(gen_config.check(self.root), 1)
-        self.assertIn("-/* drift */", out.getvalue())
-        expected = ["include/ftl-config.h"]
-        self.assertEqual(gen_config.generate(self.root), expected)
+        self.assertIn("-// drift", out.getvalue())
+        self.assertEqual(gen_config.generate(self.root), ["src/ftl_config.rs"])
         self.assertEqual(gen_config.check(self.root), 0)
 
     def test_check_detects_a_changed_yaml(self):

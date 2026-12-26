@@ -18,8 +18,8 @@ flowchart TB
     subgraph crate["crate (src/)"]
         module["module: entry point"]
         flash["flash: vtable handle"]
-        ftl["ftl/page: page core, interface, read, write, gc, map"]
-        block["ftl/block: block map, log blocks, merge, checkpoint"]
+        page["ftl/page: page map, read, write, gc"]
+        block["ftl/block: block map, log blocks, merge"]
         device["device: geometry and backend table"]
         ramdisk["ramdisk (in-memory, default)"]
         file["file (persistent, feature)"]
@@ -31,14 +31,13 @@ flowchart TB
 
         module --> flash
         module --> ftl
-        module --> block
-        ftl -->|"installs PAGE_FOPS"| flash
-        block -->|"installs BLOCK_FOPS"| flash
-        ftl --> device
+        page -->|"implements Ftl"| flash
+        block -->|"implements Ftl"| flash
+        page --> device
         block --> device
-        ftl --> shared
+        page --> shared
         block --> shared
-        ftl --> crc
+        page --> crc
         block --> crc
         device --> ramdisk
         device --> file
@@ -49,6 +48,7 @@ flowchart TB
     end
 
     consumer -->|"ffi_* calls"| module
+    file --> storage
     zone --> storage
     bluedbm --> storage
     raspberry --> storage
@@ -86,28 +86,29 @@ says what each enables, and
 requirement.
 
 `ftl.yaml` is the source of truth for GC tuning and backend geometry.
-`make config` regenerates `src/ftl_config.rs` and `include/ftl-config.h`, and
-`make check-config` fails on drift. Do not edit the generated files by hand.
+`make config` regenerates `src/ftl_config.rs`, and `make check-config` fails
+on drift. Do not edit the generated file by hand.
 
 To use the library from C:
 
 ```bash
 sudo make install
-gcc -I/usr/local/include/ftl -DFTL_BACKEND_RAMDISK consumer.c \
+gcc -I/usr/local/include/ftl consumer.c \
     -L/usr/local/lib -lftl_rust -lm -lpthread
 ```
 
-Pass the `FTL_BACKEND_*` macro matching the archive and put the matching
-backend library on the link line. `make consumer-check` compiles and runs a
+Put the backend library matching the archive on the link line.
+`make consumer-check` compiles and runs a
 consumer against a staging install. `make install` depends on the archive, so
 `DESTDIR=<dir>` stages the files without root.
 
 ## Usage
 
-A caller passes a byte offset and a length. `PAGE_FTL_MODULE` maps pages
-through an L2P table and collects garbage in a background thread.
-`BLOCK_FTL_MODULE` maps logical blocks to segments and merges per-LBN log
-blocks synchronously. Both drive the backend one NAND operation at a time.
+A caller passes a byte offset and a length. The page FTL maps every logical
+page through an L2P table and collects garbage in a background thread. The
+block FTL maps logical blocks to segments, appends updates to per-LBN log
+blocks and merges synchronously. Both drive the backend one NAND operation at
+a time.
 
 Run the Rust example over the ramdisk:
 
@@ -123,7 +124,7 @@ block count:
 
 ```bash
 ./benchmark.out -m pgftl -d ramdisk -t write -j 4 -b 1048576 -n 100
-./benchmark.out -m bftl -d ramdisk -t randwrite -j 4 -b 8192 -n 1000
+./benchmark.out -m bftl -d ramdisk -t randwrite -j 1 -b 8192 -n 4096
 ```
 
 For volatile performance measurements, build with `--features no-journal` or
@@ -157,7 +158,7 @@ sudo mkfs.ext4 /dev/nbd0
 sudo mount /dev/nbd0 /mnt
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the page and block FTL
+See [docs/architecture.md](docs/architecture.md) for the read, write and GC
 paths and [docs/c-abi.md](docs/c-abi.md) for the C surface and ownership.
 
 ## Testing
