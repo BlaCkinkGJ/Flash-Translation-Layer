@@ -9,11 +9,11 @@
 //! the readers got back (`:240-252`). This program keeps that order.
 //!
 //! The point of a binary is the consumer side of the exported symbols.
-//! `tests/integration.rs` drives the same entry points from inside the crate,
-//! while `make integration-test` links this program against the crate the way a
-//! C consumer does. The entry points are `ffi_module_init` / `ffi_module_exit`,
-//! and every operation, including `open`, `write`, `read`, `ioctl` and `close`,
-//! goes through `flash->f_op` like the C consumer.
+//! `tests/integration.rs` covers the native `FlashHandle` path from inside the
+//! crate, while `make integration-test` links this program against the crate
+//! the way a C consumer does. The entry points are `ffi_module_init` /
+//! `ffi_module_exit`, and every operation, including `open`, `write`, `read`,
+//! `ioctl` and `close`, goes through `flash->f_op` like the C consumer.
 //!
 //! Deviations from `integration-test.c`:
 //! - The compile time device selection is gone: this is the ramdisk build the

@@ -80,9 +80,11 @@ cargo test --features nbd --bin nbd-ftl         # its unit tests
 
 Rust tests are unit tests beside the code plus `tests/integration.rs` and
 `tests/power_loss.rs`, run by `make test` (`cargo test --all-targets` with the
-derived feature flags). The page FTL unit tests run over the ramdisk and the
-in-memory fault backend in `src/device/test_flash.rs`, which checks every
-journal, write and GC boundary. The feature-gated file backend adds
+derived feature flags). `tests/integration.rs` drives the native `FlashHandle`
+API over the ramdisk. The `integration-test` binary exercises the exported C
+table through `flash->f_op` and is run by `make integration-test`. The page FTL
+unit tests run over the ramdisk and the in-memory fault backend in
+`src/device/test_flash.rs`, which checks every journal, write and GC boundary. The feature-gated file backend adds
 `cargo test --features file` coverage for its own persistence and for Page FTL
 journal and checkpoint recovery over the file. `tests/power_loss.rs` keeps
 flash contents in a formatted file across processes and kills real child

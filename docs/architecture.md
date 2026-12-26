@@ -178,8 +178,9 @@ Inside the crate the remaining crossings are:
 
 The `ffi_*` helpers that used to expose FTL read/write/dispatch and device
 requests directly to Rust tests are gone. Tests call the native `Ftl`,
-`PageFtl` and `DeviceBackend` APIs. Integration tests and binaries drive the
-real C table through `flash->f_op`.
+`PageFtl`, `FlashHandle` and `DeviceBackend` APIs. The `integration-test` and
+`benchmark` binaries still drive the real C table through `flash->f_op`, while
+`tests/integration.rs` uses the native `FlashHandle` interface.
 
 ## 5. Read path
 
