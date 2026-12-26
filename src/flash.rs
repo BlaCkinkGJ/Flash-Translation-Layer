@@ -20,6 +20,7 @@ pub const FLASH_DEFAULT_FLAG: u64 = 0;
 /// Lifecycle methods take `&mut self` because they run while no other call is
 /// active. Dropping the handle tears down an FTL that was not torn down
 /// explicitly.
+#[derive(Default)]
 pub struct FlashHandle {
     lock: Arc<Mutex<()>>,
     ftl: RefCell<Option<Box<dyn Ftl>>>,
@@ -28,19 +29,11 @@ pub struct FlashHandle {
 
 impl FlashHandle {
     /// Build a flash handle carrying `ftl`.
+    #[must_use]
     pub(crate) fn new(ftl: Box<dyn Ftl>) -> Self {
         Self {
             lock: Arc::new(Mutex::new(())),
             ftl: RefCell::new(Some(ftl)),
-            torn_down: false,
-        }
-    }
-
-    /// Build an empty flash handle with no FTL installed.
-    pub(crate) fn empty() -> Self {
-        Self {
-            lock: Arc::new(Mutex::new(())),
-            ftl: RefCell::new(None),
             torn_down: false,
         }
     }
@@ -184,7 +177,7 @@ mod tests {
 
     #[test]
     fn empty_handle_reports_enodev() {
-        let mut handle = FlashHandle::empty();
+        let mut handle = FlashHandle::default();
         assert_eq!(handle.total_size(), None);
         assert_eq!(handle.open(None, 0), -libc::ENODEV);
         assert_eq!(handle.ioctl(0), -libc::ENODEV);

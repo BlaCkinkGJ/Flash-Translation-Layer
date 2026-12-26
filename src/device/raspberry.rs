@@ -33,10 +33,12 @@ extern "C" {
 #[link(name = "wiringPi")]
 extern "C" {}
 
+#[must_use]
 fn raspberry_page(lpn: u32) -> u32 {
     lpn & PAGE_MASK
 }
 
+#[must_use]
 fn raspberry_block(lpn: u32) -> u32 {
     lpn >> VIEW_BITS
 }
@@ -59,6 +61,7 @@ struct NandApi {
 }
 
 impl NandApi {
+    #[must_use]
     fn system() -> Self {
         Self {
             init: nand_init,
@@ -95,7 +98,7 @@ impl Raspberry {
     /// Create the system backend and run `nand_init`.
     ///
     /// # Errors
-    /// Returns the non-zero status from `nand_init`; the backend is dropped and
+    /// Returns the non-zero status from `nand_init`. The backend is dropped and
     /// `nand_free` runs.
     pub(crate) fn new() -> Result<Self, c_int> {
         Self::with_api(NandApi::system())
@@ -274,6 +277,7 @@ mod tests {
         FREE_CALLS.store(0, Ordering::SeqCst);
     }
 
+    #[must_use]
     fn pack(block: u32, page: u32) -> u64 {
         (u64::from(block) << 32) | u64::from(page)
     }

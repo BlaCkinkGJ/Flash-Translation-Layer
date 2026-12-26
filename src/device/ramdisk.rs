@@ -25,6 +25,7 @@ pub struct Ramdisk {
 
 impl Ramdisk {
     /// An unopened ramdisk with no storage allocated.
+    #[must_use]
     pub(crate) fn new() -> Self {
         Self {
             buffer: Vec::new(),
@@ -169,6 +170,7 @@ mod tests {
         dev
     }
 
+    #[must_use]
     fn page_pattern(byte: u8) -> Vec<u8> {
         vec![byte; DEVICE_PAGE_SIZE]
     }

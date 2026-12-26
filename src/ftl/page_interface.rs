@@ -39,6 +39,7 @@ pub(crate) struct PageFtlHandle {
 }
 
 impl PageFtlHandle {
+    #[must_use]
     pub(crate) fn new(pgftl: PageFtl) -> Self {
         Self {
             state: Arc::new(Mutex::new(pgftl)),
@@ -47,6 +48,7 @@ impl PageFtlHandle {
     }
 
     /// Build a handle around `backend`.
+    #[must_use]
     fn from_backend<B: DeviceBackend + 'static>(backend: B) -> Self {
         let pgftl = PageFtl::new();
         pgftl.install_device(Device::new(backend));
@@ -55,6 +57,7 @@ impl PageFtlHandle {
 }
 
 /// Build a page FTL over `backend` and return it as an erased FTL.
+#[must_use]
 fn page_ftl<B: DeviceBackend + 'static>(backend: B) -> Box<dyn Ftl> {
     Box::new(PageFtlHandle::from_backend(backend))
 }

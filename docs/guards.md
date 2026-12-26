@@ -105,10 +105,10 @@ so the default build links no library it does not need.
 
 The features are declared in `Cargo.toml`'s `[features]` section. The `silent`
 feature is the Rust side of `-DENABLE_LOG_SILENT` and swaps `pr_info!`,
-`pr_warn!` and `pr_err!` for no-ops (`src/log.rs:50-87`), which CI builds with
+`pr_warn!` and `pr_err!` for no-ops (`src/log.rs:50-83`), which CI builds with
 `make clean && make test USE_LOG_SILENT=1`
 (`.github/workflows/build.yml:78-79`). `legacy-random` drops the `getentropy`
-seed (`benchmark.rs:555`). The four backend features select a backend module
+seed (`benchmark.rs:509-510`). The four backend features select a backend module
 into the tree through `src/device/mod.rs` and the page FTL factory.
 `no-journal` swaps the journal module for its no-op entry points, and `file`
 adds the persistent file backend. The `nbd` feature only enables the `nbd-ftl`
@@ -117,8 +117,8 @@ binary.
 ## Makefile switches
 
 The switches are the documented interface, and each device switch also names
-the library the backend binds and the geometry its header must be compiled
-with.
+the library the backend binds. Its cargo feature selects the geometry section
+from `ftl.yaml`.
 
 | Switch | Selects | Effect |
 | --- | --- | --- |
@@ -152,7 +152,7 @@ Six jobs run on every pull request, and Codacy runs a seventh check.
 
 `build-and-test-x86_64` (`.github/workflows/build.yml:15-122`) runs `make
 check` (cppcheck, flawfinder and lizard over the headers,
-`Makefile:222-228`), `make flow` (cflow, `Makefile:233-234`), builds the
+`Makefile:220-226`), `make flow` (cflow, `Makefile:234-235`), builds the
 archive and the two programs, runs the integration test and the benchmark
 twice, runs `make consumer-check`, runs the Rust suite with the `silent`
 feature, runs clippy as `-D warnings`, runs `make cargo-fmt` and `make
@@ -221,6 +221,10 @@ pointers filled from the real symbols in `system` and from fakes in
 `fake_api`. `TestBackend` wraps a real ramdisk and injects read, erase, open
 and short-write failures for the page FTL tests.
 
+Test-only accessors beside those seams are `Device::board_mut` and
+`Board::badseg_bitmap_len` in `src/device/mod.rs`, and the `RESERVED_SEGMENTS`
+constants in `src/ftl/journal.rs` and `src/ftl/journal/noop.rs`.
+
 `page_core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then
 spawns the collector. Tests that drive internals directly call it without a
@@ -234,13 +238,13 @@ backend features, the matching job or `cargo test --features <name>`.
 
 Four gates treat warnings as errors. `cargo clippy --all-targets -- -D
 warnings` is the Rust policy now that no C source is compiled
-(`Makefile:303-304`), and the lint set lives in `[lints]` in `Cargo.toml`.
-`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` is `make cargo-doc`; it keeps
+(`Makefile:302-303`), and the lint set lives in `[lints]` in `Cargo.toml`.
+`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` is `make cargo-doc`. It keeps
 intra-doc links and public docs compiling. `make consumer-check` compiles the
-consumer with `-Wall -Wextra -Werror` (`Makefile:283`), which is what keeps a
-header line clean. `make check` runs cppcheck, flawfinder and lizard over the
-headers (`Makefile:222-228`), and `make flow` runs cflow over the inline
-helpers (`Makefile:233-234`). CI runs all of them, and `bluedbm-feature` and
+consumer with `-Wall -Wextra -Werror` (`Makefile:281-284`), which is what keeps
+a header line clean. `make check` runs cppcheck, flawfinder and lizard over the
+headers (`Makefile:220-226`), and `make flow` runs cflow over the inline
+helpers (`Makefile:234-235`). CI runs all of them, and `bluedbm-feature` and
 `nbd` also run clippy with their features.
 
 ## Backend selection

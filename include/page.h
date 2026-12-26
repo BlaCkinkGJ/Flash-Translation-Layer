@@ -10,11 +10,19 @@
 
 #include "flash.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /**
  * @brief the page FTL's extra ioctl commands, issued through `flash->f_op`
  */
 enum {
 	PAGE_FTL_IOCTL_TRIM = 0,
 };
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

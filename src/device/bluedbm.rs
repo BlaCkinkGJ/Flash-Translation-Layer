@@ -120,6 +120,7 @@ struct MemioApi {
 }
 
 impl MemioApi {
+    #[must_use]
     fn system() -> Self {
         Self {
             open: memio_open,
@@ -159,13 +160,15 @@ impl EraseCounters {
 
     /// Allocate the counters in a stable allocation. The allocation is never
     /// freed because libmemio can deliver a trim callback after close.
-    unsafe fn allocate(nr_segments: usize) -> Option<*mut Self> {
+    fn allocate(nr_segments: usize) -> Option<*mut Self> {
         let counters = Self::try_new(nr_segments)?;
-        let raw = std::alloc::alloc(std::alloc::Layout::new::<Self>()).cast::<Self>();
+        // SAFETY: `Layout::new::<Self>()` describes the value written below.
+        let raw = unsafe { std::alloc::alloc(std::alloc::Layout::new::<Self>()) }.cast::<Self>();
         if raw.is_null() {
             return None;
         }
-        raw.write(counters);
+        // SAFETY: `raw` is a fresh non-null allocation for one `Self`.
+        unsafe { raw.write(counters) };
         Some(raw)
     }
 
@@ -205,10 +208,12 @@ unsafe impl Send for Bluedbm {}
 
 impl Bluedbm {
     /// Open-memio backend with no handle yet.
+    #[must_use]
     pub(crate) fn new() -> Self {
         Self::with_api(MemioApi::system())
     }
 
+    #[must_use]
     fn with_api(api: MemioApi) -> Self {
         Self {
             mio: ptr::null_mut(),
@@ -242,8 +247,7 @@ impl Bluedbm {
         }
 
         if self.counters.is_null() {
-            // SAFETY: no pointer preconditions for a fresh allocation.
-            let Some(fresh) = (unsafe { EraseCounters::allocate(nr_segments) }) else {
+            let Some(fresh) = EraseCounters::allocate(nr_segments) else {
                 pr_err!("memory allocation failed");
                 return -libc::ENOMEM;
             };
@@ -255,8 +259,7 @@ impl Bluedbm {
                 // SAFETY: `counters` is live.
                 unsafe { (*self.counters).reset() };
             } else {
-                // SAFETY: no pointer preconditions for a fresh allocation.
-                let Some(fresh) = (unsafe { EraseCounters::allocate(nr_segments) }) else {
+                let Some(fresh) = EraseCounters::allocate(nr_segments) else {
                     pr_err!("memory allocation failed");
                     return -libc::ENOMEM;
                 };
@@ -548,6 +551,9 @@ impl DeviceBackend for Bluedbm {
 
 /// `memio_trim` erase callback. Records one erase and, when `is_bad`, one bad
 /// detection for the segment.
+///
+/// # Safety
+/// `ctx` is `NULL` or a live `EraseCounters` allocation.
 unsafe extern "C" fn erase_end_request(segnum: u64, is_bad: u8, ctx: *mut c_void) {
     // SAFETY: `ctx` is the live `EraseCounters` allocation or null.
     let Some(counters) = (unsafe { ctx.cast::<EraseCounters>().as_ref() }) else {
@@ -568,6 +574,9 @@ unsafe extern "C" fn erase_end_request(segnum: u64, is_bad: u8, ctx: *mut c_void
 /// Libmemio read/write completion callback. Copies a read result into the
 /// waiting caller's buffer, releases the DMA buffer and structures, then
 /// signals completion.
+///
+/// # Safety
+/// `rw_req` is `NULL` or a live `AsyncBdbmReq` allocated by read or write.
 unsafe extern "C" fn end_rw_request(rw_req: *mut AsyncBdbmReq) {
     if rw_req.is_null() {
         pr_warn!("NULL rw_req detected");
@@ -619,6 +628,7 @@ mod tests {
         static LOCAL_TRIMS: Cell<usize> = const { Cell::new(0) };
     }
 
+    #[must_use]
     fn trims() -> usize {
         LOCAL_TRIMS.with(Cell::get)
     }
@@ -791,8 +801,7 @@ mod tests {
 
     #[test]
     fn erase_end_request_records_bad_and_dropped_segments() {
-        // SAFETY: the counters allocation is only read through the callback.
-        let counters = unsafe { EraseCounters::allocate(2) }.expect("counters");
+        let counters = EraseCounters::allocate(2).expect("counters");
         // SAFETY: `counters` is a live allocation.
         unsafe {
             erase_end_request(0, 1, counters.cast::<c_void>());
