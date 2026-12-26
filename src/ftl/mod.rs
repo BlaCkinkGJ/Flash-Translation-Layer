@@ -287,7 +287,7 @@ use crate::pr_warn;
 #[cfg(not(feature = "no-journal"))]
 pub(crate) mod journal;
 #[cfg(feature = "no-journal")]
-#[path = "journal/disabled.rs"]
+#[path = "journal/noop.rs"]
 pub(crate) mod journal;
 pub mod page_core;
 pub mod page_gc;

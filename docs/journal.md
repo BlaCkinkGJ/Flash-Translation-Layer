@@ -241,4 +241,4 @@ previously programmed pages.
 | `src/ftl/journal/write.rs` | append, checkpoint write and compaction |
 | `src/ftl/journal/recovery.rs` | checkpoint selection, replay, state rebuild |
 | `src/ftl/journal/storage.rs` | page read, page write, erase and device flush |
-| `src/ftl/journal/disabled.rs` | no-op entry points for `no-journal` builds |
+| `src/ftl/journal/noop.rs` | no-op entry points for `no-journal` builds |
