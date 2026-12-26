@@ -20,7 +20,7 @@ removed in issue #182. C consumers reach the page FTL only through
 `flash->f_op`, and device backends are selected by the flags passed to
 `ffi_module_init` (`module.h` defines the non-default flags, including
 `FILE_MODULE`). Rust callers use `module::init` and the safe `FlashHandle`
-methods; the C module and flash shims remain for compatibility.
+methods. The C module and flash shims remain for compatibility.
 
 ## Why the headers still say `extern "C"`
 

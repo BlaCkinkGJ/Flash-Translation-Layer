@@ -7,9 +7,9 @@
 //! pointer.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::mem::{size_of, zeroed};
+use core::mem;
 use core::ptr;
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{self, Layout};
 use std::ffi::CStr;
 use std::io;
 
@@ -70,8 +70,8 @@ struct ZbdZone {
     reserved: [u8; 20],
 }
 
-const _: () = assert!(size_of::<ZbdInfo>() == 128);
-const _: () = assert!(size_of::<ZbdZone>() == 64);
+const _: () = assert!(mem::size_of::<ZbdInfo>() == 128);
+const _: () = assert!(mem::size_of::<ZbdZone>() == 64);
 
 #[link(name = "zbd")]
 extern "C" {
@@ -104,6 +104,7 @@ struct ZoneState {
 }
 
 impl ZoneState {
+    #[must_use]
     fn new() -> Self {
         Self {
             total_size: 0,
@@ -130,7 +131,7 @@ impl AlignedBuffer {
         let align = page.max(1) as usize;
         let layout = Layout::from_size_align(size, align).ok()?;
         // SAFETY: `layout` has non-zero size and valid alignment.
-        let ptr = unsafe { alloc(layout) };
+        let ptr = unsafe { alloc::alloc(layout) };
         if ptr.is_null() {
             return None;
         }
@@ -150,7 +151,7 @@ impl AlignedBuffer {
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
         // SAFETY: this is the sole owner of the allocation from `alloc`.
-        unsafe { dealloc(self.ptr, self.layout) };
+        unsafe { alloc::dealloc(self.ptr, self.layout) };
     }
 }
 
@@ -161,6 +162,7 @@ pub struct ZoneBackend {
 
 impl ZoneBackend {
     /// An unopened zoned backend.
+    #[must_use]
     pub(crate) fn new() -> Self {
         Self {
             state: ZoneState::new(),
@@ -201,7 +203,7 @@ impl DeviceBackend for ZoneBackend {
         self.state.o_flags = flags;
         let name_ptr = name.map_or(ptr::null(), CStr::as_ptr);
         // SAFETY: `ZbdInfo` is a C struct whose all-zero pattern is valid.
-        let mut info: ZbdInfo = unsafe { zeroed() };
+        let mut info: ZbdInfo = unsafe { mem::zeroed() };
 
         // SAFETY: `zbd_open` takes a NULL or NUL terminated path.
         let read_fd = unsafe { zbd_open(name_ptr, libc::O_RDONLY, &mut info) };
@@ -274,11 +276,9 @@ impl DeviceBackend for ZoneBackend {
             // SAFETY: libzbd allocated `reported` entries with `calloc`.
             unsafe { Vec::from_raw_parts(zones, reported as usize, reported as usize) }
         };
-        for zone in &zones {
-            if zone.type_ != ZBD_ZONE_TYPE_SWR {
-                pr_err!("zone type is not sequential mode");
-                return self.close_after_failed_open(-libc::EINVAL);
-            }
+        if zones.iter().any(|zone| zone.type_ != ZBD_ZONE_TYPE_SWR) {
+            pr_err!("zone type is not sequential mode");
+            return self.close_after_failed_open(-libc::EINVAL);
         }
         self.state.zones = zones;
         0
@@ -543,6 +543,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ftl-zone-test-{}-{tag}", std::process::id()));
         let path =
             CString::new(path.into_os_string().into_encoded_bytes()).expect("temp path has no NUL");
+        // SAFETY: `path` is NUL terminated, and the flags create or truncate a
+        // private temporary file.
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
@@ -552,6 +554,27 @@ mod tests {
         };
         assert!(fd >= 0, "open the scratch file");
         (path, fd)
+    }
+
+    fn close_scratch(path: &CString, fd: c_int) {
+        // SAFETY: `fd` is the open descriptor from `scratch_file` and `path`
+        // is its NUL terminated path.
+        unsafe {
+            libc::close(fd);
+            libc::unlink(path.as_ptr());
+        }
+    }
+
+    fn unlink_scratch(path: &CString) {
+        // SAFETY: `path` is the NUL terminated path from `scratch_file`.
+        unsafe { libc::unlink(path.as_ptr()) };
+    }
+
+    fn dup_scratch(fd: c_int) -> c_int {
+        // SAFETY: `fd` is the open descriptor from `scratch_file`.
+        let dup = unsafe { libc::dup(fd) };
+        assert!(dup >= 0, "duplicate the scratch file descriptor");
+        dup
     }
 
     #[test]
@@ -595,7 +618,7 @@ mod tests {
         let mut backend = ZoneBackend::new();
         let mut board = offline(&mut backend, 1, ZONE);
         let (path, fd) = scratch_file("rw");
-        backend.state.read_fd = fd;
+        backend.state.read_fd = dup_scratch(fd);
         backend.state.write_fd = fd;
         let mut page = vec![0u8; PAGE];
         for lpn in 0u32..2 {
@@ -625,8 +648,7 @@ mod tests {
         );
         assert!(page.iter().all(|byte| *byte == 0));
         assert_eq!(backend.close(&mut board), 0);
-        unsafe { libc::close(fd) };
-        unsafe { libc::unlink(path.as_ptr()) };
+        unlink_scratch(&path);
     }
 
     #[test]
@@ -642,8 +664,7 @@ mod tests {
         );
         assert_eq!(backend.write(&board, device_address::from(1u32), &page), -1);
         assert_eq!(backend.state.zones[0].wp, 2 * PAGE as u64);
-        unsafe { libc::close(fd) };
-        unsafe { libc::unlink(path.as_ptr()) };
+        close_scratch(&path, fd);
     }
 
     #[test]
@@ -685,15 +706,14 @@ mod tests {
         let mut backend = ZoneBackend::new();
         let mut board = offline(&mut backend, 1, ZONE);
         let (path, fd) = scratch_file("close");
-        backend.state.read_fd = fd;
+        backend.state.read_fd = dup_scratch(fd);
         backend.state.write_fd = fd;
         assert_eq!(backend.close(&mut board), 0);
         assert_eq!(backend.state.read_fd, -1);
         assert_eq!(backend.state.write_fd, -1);
         assert!(backend.state.zones.is_empty());
         assert_eq!(backend.close(&mut board), 0);
-        unsafe { libc::close(fd) };
-        unsafe { libc::unlink(path.as_ptr()) };
+        unlink_scratch(&path);
     }
 
     #[test]

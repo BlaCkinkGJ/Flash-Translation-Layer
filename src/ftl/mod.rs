@@ -452,13 +452,19 @@ impl PageFtl {
         self.dev.get().is_some()
     }
 
-    /// Borrow the backing device. Panics when no device is installed.
+    /// Borrow the backing device.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
     pub(crate) fn dev(&self) -> &Device {
         self.dev.get().expect("page FTL has no backing device")
     }
 
     /// Borrow the backing device mutably.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     pub(crate) fn dev_mut(&mut self) -> &mut Device {
         self.dev.get_mut().expect("page FTL has no backing device")
     }
@@ -474,8 +480,9 @@ impl PageFtl {
     /// One extra `uint32_t` slot, so a full device still has a terminator.
     /// The reserved journal and checkpoint segments are not part of the
     /// logical capacity.
-    /// When `page_size` is 0 the division diverges from C: C raises SIGFPE,
-    /// Rust panics, and a panic crossing an `extern "C"` boundary aborts.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
     pub fn map_size(&self) -> usize {
         let dev = self.dev();
@@ -484,6 +491,9 @@ impl PageFtl {
 
     /// Segments the FTL may map user pages into. The trailing reserved segments
     /// hold the checkpoint slots and journal and are never allocated as data.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
     pub fn user_segments(&self) -> usize {
         let dev = self.dev();
@@ -493,24 +503,36 @@ impl PageFtl {
     /// Number of `uint32_t` slots in the L2P table, the unit [`page_map`]
     /// indexes with. C divides `page_ftl_get_map_size` by `sizeof(uint32_t)`
     /// at each call site.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
     pub fn map_entries(&self) -> usize {
         self.map_size() / core::mem::size_of::<u32>()
     }
 
     /// C's `page_ftl_get_lpn`: logical page number of `sector`.
+    ///
+    /// # Panics
+    /// When no backing device is installed or its page size is zero.
     #[must_use]
     pub fn lpn(&self, sector: usize) -> usize {
         sector / self.dev().page_size()
     }
 
     /// C's `page_ftl_get_page_offset`: byte offset of `sector` within its page.
+    ///
+    /// # Panics
+    /// When no backing device is installed or its page size is zero.
     #[must_use]
     pub fn page_offset(&self, sector: usize) -> usize {
         sector % self.dev().page_size()
     }
 
     /// C's `page_ftl_get_free_pages`: sum of every segment's free-page count.
+    ///
+    /// # Panics
+    /// When no backing device is installed.
     #[must_use]
     pub fn free_pages(&self) -> usize {
         let user = self.user_segments().min(self.segments.len());

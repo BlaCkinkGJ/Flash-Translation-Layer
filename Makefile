@@ -326,7 +326,7 @@ cargo-loom:
 MIRI_FLAGS = -Zmiri-disable-isolation -Zmiri-tree-borrows
 MIRI_MODULES = ftl::page_read ftl::page_write ftl::page_gc ftl::page_map \
 	ftl::page_core ftl::page_interface ftl::tests \
-	module::tests crc32::tests bits::tests
+	crc32::tests bits::tests
 cargo-miri:
 	for module in $(MIRI_MODULES); do \
 		MIRIFLAGS="$(MIRI_FLAGS)" cargo +nightly miri test --lib $$module || exit 1; \

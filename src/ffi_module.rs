@@ -6,9 +6,9 @@
 use core::ffi::c_int;
 use core::ptr;
 
-use crate::ffi_flash::{flash_device, handle_mut, release, wrap};
+use crate::ffi_flash::{self, flash_device};
 use crate::flash::FlashHandle;
-use crate::module::init;
+use crate::module;
 use crate::{pr_err, pr_info};
 
 /// Initialize a module.
@@ -29,9 +29,9 @@ pub unsafe extern "C" fn ffi_module_init(
         return -libc::EINVAL;
     }
 
-    match init(modnum, flags) {
+    match module::init(modnum, flags) {
         Ok(handle) => {
-            *flash = wrap(handle);
+            *flash = ffi_flash::wrap(handle);
             0
         }
         Err(err) => {
@@ -57,7 +57,7 @@ pub unsafe extern "C" fn ffi_module_exit(flash: *mut flash_device) -> c_int {
 
     // SAFETY: the caller passes a live handle from this module and keeps it
     // exclusive during teardown.
-    let ret = unsafe { handle_mut(flash) }
+    let ret = unsafe { ffi_flash::handle_mut(flash) }
         .map(FlashHandle::teardown)
         .unwrap_or(-libc::EINVAL);
     if ret != 0 {
@@ -67,16 +67,16 @@ pub unsafe extern "C" fn ffi_module_exit(flash: *mut flash_device) -> c_int {
     pr_info!("submodule deallocates success");
     pr_info!("flash deallocates success");
     // SAFETY: teardown succeeded, so the wrapper and its handle are released.
-    unsafe { release(flash) };
+    unsafe { ffi_flash::release(flash) };
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi_flash::wrap;
+    use crate::ffi_flash;
     use crate::ftl::Ftl;
-    use crate::module::{module_init_with, MODULE_COUNT, PAGE_FTL_MODULE};
+    use crate::module::{self, MODULE_COUNT, PAGE_FTL_MODULE};
     use core::ffi::c_uint;
     use std::ffi::CStr;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -162,9 +162,9 @@ mod tests {
     #[test]
     fn init_dispatches_and_exit_runs_teardown_once() {
         let table = [entry::<DISPATCH>()];
-        let handle = module_init_with(&table, PAGE_FTL_MODULE, 0).expect("module init");
+        let handle = module::module_init_with(&table, PAGE_FTL_MODULE, 0).expect("module init");
         assert_eq!(CALLS[DISPATCH].load(Ordering::SeqCst), 1);
-        let flash = wrap(handle);
+        let flash = ffi_flash::wrap(handle);
 
         // SAFETY: `flash` is the live handle created above.
         assert_eq!(unsafe { ffi_module_exit(flash) }, 0);
@@ -175,16 +175,19 @@ mod tests {
     fn init_reports_missing_and_out_of_range_modules() {
         let missing = [None];
         assert_eq!(
-            module_init_with(&missing, PAGE_FTL_MODULE, 0).err(),
+            module::module_init_with(&missing, PAGE_FTL_MODULE, 0).err(),
             Some(-libc::ENODEV)
         );
 
         let table = [entry::<RANGE>()];
         assert_eq!(
-            module_init_with(&table, MODULE_COUNT as c_int, 0).err(),
+            module::module_init_with(&table, MODULE_COUNT as c_int, 0).err(),
             Some(-libc::EINVAL)
         );
-        assert_eq!(module_init_with(&table, -1, 0).err(), Some(-libc::EINVAL));
+        assert_eq!(
+            module::module_init_with(&table, -1, 0).err(),
+            Some(-libc::EINVAL)
+        );
         assert_eq!(CALLS[RANGE].load(Ordering::SeqCst), 0);
     }
 
@@ -193,7 +196,7 @@ mod tests {
         let table = [entry::<INIT_FAILURE>()];
         INIT_ERRORS[INIT_FAILURE].store(libc::ENOMEM as usize, Ordering::SeqCst);
         assert_eq!(
-            module_init_with(&table, PAGE_FTL_MODULE, 0).err(),
+            module::module_init_with(&table, PAGE_FTL_MODULE, 0).err(),
             Some(-libc::ENOMEM)
         );
     }
@@ -201,8 +204,8 @@ mod tests {
     #[test]
     fn exit_failure_keeps_the_handle_for_a_retry() {
         let table = [entry::<EXIT_FAILURE>()];
-        let handle = module_init_with(&table, PAGE_FTL_MODULE, 0).expect("module init");
-        let flash = wrap(handle);
+        let handle = module::module_init_with(&table, PAGE_FTL_MODULE, 0).expect("module init");
+        let flash = ffi_flash::wrap(handle);
         EXIT_ERRORS[EXIT_FAILURE].store(libc::EIO as usize, Ordering::SeqCst);
         // SAFETY: `flash` is the live handle created above.
         assert_eq!(unsafe { ffi_module_exit(flash) }, -libc::EIO);
@@ -215,16 +218,19 @@ mod tests {
 
     #[test]
     fn ffi_entry_points_handle_null_and_bad_module_numbers() {
+        // SAFETY: a NULL output pointer is rejected before any write.
         assert_eq!(
             unsafe { ffi_module_init(PAGE_FTL_MODULE, ptr::null_mut(), 0) },
             -libc::EINVAL
         );
         let mut flash: *mut flash_device = ptr::null_mut();
+        // SAFETY: `flash` is writable storage and the module number is out of range.
         assert_eq!(
             unsafe { ffi_module_init(MODULE_COUNT as c_int, &mut flash, 0) },
             -libc::EINVAL
         );
         assert!(flash.is_null());
+        // SAFETY: NULL is the documented no-op input.
         assert_eq!(unsafe { ffi_module_exit(ptr::null_mut()) }, 0);
     }
 }

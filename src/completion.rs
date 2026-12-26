@@ -117,7 +117,7 @@ impl Completion for ThreadCompletion {
 
 #[cfg(all(test, loom))]
 mod loom_tests {
-    use super::{finish, wait, Completion};
+    use super::Completion;
     use loom::sync::atomic::{AtomicBool, Ordering};
     use loom::sync::{Condvar, Mutex};
     use std::sync::Arc;
@@ -171,9 +171,9 @@ mod loom_tests {
         loom::model(|| {
             let completion = Arc::new(ModelCompletion::new());
             let producer = completion.clone();
-            let callback = loom::thread::spawn(move || finish(&*producer));
+            let callback = loom::thread::spawn(move || super::finish(&*producer));
 
-            wait(&*completion);
+            super::wait(&*completion);
             callback.join().unwrap();
             assert!(completion.finished.load(Ordering::SeqCst));
         });
@@ -184,11 +184,11 @@ mod loom_tests {
         loom::model(|| {
             let completion = Arc::new(ModelCompletion::new());
             let first = completion.clone();
-            let one = loom::thread::spawn(move || finish(&*first));
+            let one = loom::thread::spawn(move || super::finish(&*first));
             let second = completion.clone();
-            let two = loom::thread::spawn(move || finish(&*second));
+            let two = loom::thread::spawn(move || super::finish(&*second));
 
-            wait(&*completion);
+            super::wait(&*completion);
             one.join().unwrap();
             two.join().unwrap();
             assert!(completion.finished.load(Ordering::SeqCst));

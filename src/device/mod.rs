@@ -123,6 +123,7 @@ impl From<DeviceDirection> for c_uint {
 /// carry the segment (`block`) number. The layout follows the generated
 /// geometry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// Mirrors C's `device_address` name so every layer uses the same spelling.
 #[allow(non_camel_case_types)]
 pub struct device_address {
     /// Packed address word.

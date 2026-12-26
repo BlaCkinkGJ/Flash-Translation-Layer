@@ -41,6 +41,7 @@ pub struct TestFaults {
 }
 
 impl TestFaults {
+    #[must_use]
     fn enabled(flag: &AtomicBool) -> bool {
         flag.load(Ordering::SeqCst)
     }
@@ -54,6 +55,7 @@ pub struct TestBackend {
 
 impl TestBackend {
     /// Wrap a fresh ramdisk.
+    #[must_use]
     pub fn new(faults: Arc<TestFaults>) -> Self {
         Self {
             inner: Ramdisk::new(),
@@ -121,6 +123,10 @@ pub struct Fixture {
 impl Fixture {
     /// A ramdisk FTL of `nr_segments` segments with `pages_per_segment` pages
     /// each.
+    ///
+    /// # Panics
+    /// When either count is zero.
+    #[must_use]
     pub fn new(nr_segments: usize, pages_per_segment: usize) -> Self {
         assert!(nr_segments > 0 && pages_per_segment > 0);
         let faults = Arc::new(TestFaults::default());
@@ -142,38 +148,51 @@ impl Fixture {
     }
 
     /// The pointer to segment `segnum`.
+    #[must_use]
     pub fn segment_ptr(&self, segnum: usize) -> *const PageFtlSegment {
         &self.pgftl.segments[segnum] as *const PageFtlSegment
     }
 
     /// The pointer to the segment at the head of the GC queue.
+    #[must_use]
     pub fn gc_list_head(&self) -> *const PageFtlSegment {
         self.segment_ptr(self.pgftl.gc_list[0])
     }
 
+    /// Free page count of segment `segnum`.
+    #[must_use]
     pub fn free(&self, segnum: usize) -> i32 {
         self.pgftl.segments[segnum].free_pages()
     }
 
+    /// Valid page count of segment `segnum`.
+    #[must_use]
     pub fn valid(&self, segnum: usize) -> i32 {
         self.pgftl.segments[segnum]
             .nr_valid_pages
             .load(Ordering::SeqCst)
     }
 
+    /// Number of LPNs in segment `segnum`'s list.
+    #[must_use]
     pub fn lpn_list_len(&self, segnum: usize) -> usize {
         self.pgftl.segments[segnum].lpn_list.len()
     }
 
+    /// Number of segments queued for collection.
+    #[must_use]
     pub fn gc_list_len(&self) -> usize {
         self.pgftl.gc_list.len()
     }
 
+    /// Whether segment `segnum` is queued for collection.
+    #[must_use]
     pub fn gc_bit(&self, segnum: usize) -> bool {
         bits::get_bit(&self.pgftl.gc_seg_bits, segnum as u64)
     }
 
     /// The first `u64` of a segment's `use_bits` bitmap.
+    #[must_use]
     pub fn use_bits_word(&self, segnum: usize) -> u64 {
         self.pgftl.segments[segnum].use_bits[0]
     }
@@ -212,6 +231,10 @@ pub struct CoreFixture {
 impl CoreFixture {
     /// A ramdisk of `nr_segments` segments with `pages_per_segment` pages each,
     /// and an unopened page FTL pointing at it.
+    ///
+    /// # Panics
+    /// When either count is zero.
+    #[must_use]
     pub fn new(nr_segments: usize, pages_per_segment: usize) -> Self {
         assert!(nr_segments > 0 && pages_per_segment > 0);
         let faults = Arc::new(TestFaults::default());
@@ -255,18 +278,28 @@ impl Drop for CoreFixture {
 }
 
 /// Write `data.len()` bytes at absolute byte `sector` through [`page_write::write_page`].
+///
+/// # Errors
+/// Returns the write path's error.
 pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<usize> {
     let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
     page_write::write_page(&mut f.pgftl, &mut request)
 }
 
 /// Read `buf.len()` bytes at absolute byte `sector` through the read path.
+///
+/// # Errors
+/// Returns the read path's error.
 pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usize> {
     let mut request = PageRequest::new(DeviceDirection::Read, sector, buf);
     page_read::read_page(&f.pgftl, &mut request)
 }
 
 /// Read physical page `ppn` straight from the device.
+///
+/// # Panics
+/// When `buf.len()` is not [`DEVICE_PAGE_SIZE`], the FTL has no backing
+/// device, or the device read fails.
 pub fn read_physical_page(f: &mut Fixture, ppn: u32, buf: &mut [u8]) {
     assert_eq!(buf.len(), DEVICE_PAGE_SIZE);
     f.pgftl
@@ -276,6 +309,10 @@ pub fn read_physical_page(f: &mut Fixture, ppn: u32, buf: &mut [u8]) {
 }
 
 /// Program physical page `ppn` straight on the device, behind the FTL's back.
+///
+/// # Panics
+/// When `buf.len()` is not [`DEVICE_PAGE_SIZE`], the FTL has no backing
+/// device, or the device write fails.
 pub fn write_physical_page(f: &mut Fixture, ppn: u32, buf: &mut [u8]) {
     assert_eq!(buf.len(), DEVICE_PAGE_SIZE);
     f.pgftl

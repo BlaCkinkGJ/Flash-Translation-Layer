@@ -245,7 +245,7 @@ pub unsafe extern "C" fn ffi_flash_module_init(
         pr_err!("flash output pointer is NULL");
         return -libc::EINVAL;
     }
-    let handle = FlashHandle::empty();
+    let handle = FlashHandle::default();
     *flash = wrap(handle);
     0
 }
@@ -272,7 +272,7 @@ pub unsafe extern "C" fn ffi_flash_module_exit(flash: *mut flash_device) -> c_in
 mod tests {
     use super::*;
     use core::ffi::c_int;
-    use core::mem::{offset_of, size_of};
+    use core::mem;
 
     struct EchoFtl;
 
@@ -304,71 +304,101 @@ mod tests {
     }
 
     #[test]
-    fn flash_layout_matches_c() {
-        let ptr = size_of::<*const c_void>();
-        assert_eq!(offset_of!(flash_device, f_op), 0);
-        assert_eq!(offset_of!(flash_device, f_private), ptr);
-        assert_eq!(offset_of!(flash_device, f_submodule_exit), 2 * ptr);
-        assert_eq!(size_of::<flash_device>(), 3 * ptr);
-        assert_eq!(size_of::<flash_operations>(), 5 * ptr);
+    fn layout_matches_c() {
+        let ptr = mem::size_of::<*const c_void>();
+        assert_eq!(mem::offset_of!(flash_device, f_op), 0);
+        assert_eq!(mem::offset_of!(flash_device, f_private), ptr);
+        assert_eq!(mem::offset_of!(flash_device, f_submodule_exit), 2 * ptr);
+        assert_eq!(mem::size_of::<flash_device>(), 3 * ptr);
+        assert_eq!(mem::offset_of!(flash_operations, open), 0);
+        assert_eq!(mem::offset_of!(flash_operations, write), ptr);
+        assert_eq!(mem::offset_of!(flash_operations, read), 2 * ptr);
+        assert_eq!(mem::offset_of!(flash_operations, ioctl), 3 * ptr);
+        assert_eq!(mem::offset_of!(flash_operations, close), 4 * ptr);
+        assert_eq!(mem::size_of::<flash_operations>(), 5 * ptr);
     }
 
     #[test]
     fn ffi_init_and_exit_handle_null_and_empty_handles() {
         let mut flash: *mut flash_device = ptr::null_mut();
+        // SAFETY: `flash` is a writable out pointer and the flags are the
+        // default build's flags.
         assert_eq!(
             unsafe { ffi_flash_module_init(&mut flash, crate::flash::FLASH_DEFAULT_FLAG) },
             0
         );
         assert!(!flash.is_null());
+        // SAFETY: `flash` is the live handle just initialized.
         assert!(unsafe { (*flash).f_op.is_null() });
+        // SAFETY: `flash` is the live handle just initialized.
         assert!(unsafe { (*flash).f_private.is_null() });
+        // SAFETY: `flash` is the live handle just initialized.
         assert_eq!(unsafe { ffi_flash_module_exit(flash) }, 0);
+        // SAFETY: the output pointer is NULL, which the function rejects.
         assert_eq!(
             unsafe { ffi_flash_module_init(ptr::null_mut(), crate::flash::FLASH_DEFAULT_FLAG) },
             -libc::EINVAL
         );
+        // SAFETY: NULL is the documented no-op input.
         assert_eq!(unsafe { ffi_flash_module_exit(ptr::null_mut()) }, 0);
     }
 
     #[test]
     fn callback_shims_dispatch_to_the_installed_ftl() {
         let flash = wrap(FlashHandle::new(Box::new(EchoFtl)));
+        // SAFETY: `flash` is a live handle from `wrap`.
         assert_eq!(unsafe { flash_total_size(flash) }, Some(4096));
+        // SAFETY: `flash` is live and its `f_op` points to the static
+        // `FLASH_OPS`.
         let ops = unsafe { &*(*flash).f_op };
+        // SAFETY: `flash` is live, `open` is the installed shim, and a NULL
+        // name is allowed.
         assert_eq!(unsafe { (ops.open.unwrap())(flash, ptr::null(), 0) }, 0);
         let mut buf = [1u8; 8];
+        // SAFETY: `flash` is live, `write` is the installed shim, and `buf` is
+        // eight writable bytes.
         assert_eq!(
             unsafe { (ops.write.unwrap())(flash, buf.as_mut_ptr().cast(), buf.len(), 0) },
             8
         );
+        // SAFETY: `flash` is live, `read` is the installed shim, and `buf` is
+        // eight writable bytes.
         assert_eq!(
             unsafe { (ops.read.unwrap())(flash, buf.as_mut_ptr().cast(), buf.len(), 0) },
             8
         );
         assert!(buf.iter().all(|byte| *byte == 0));
+        // SAFETY: `flash` is live and `ioctl` is the installed shim.
         assert_eq!(unsafe { (ops.ioctl.unwrap())(flash, 0) }, 0);
+        // SAFETY: `flash` is live and `close` is the installed shim.
         assert_eq!(unsafe { (ops.close.unwrap())(flash) }, 0);
+        // SAFETY: `flash` is the live handle from `wrap`.
         assert_eq!(unsafe { ffi_flash_module_exit(flash) }, 0);
     }
 
     #[test]
     fn null_and_negative_arguments_are_rejected_at_the_boundary() {
         let flash = wrap(FlashHandle::new(Box::new(EchoFtl)));
+        // SAFETY: `flash` is live and its `f_op` points to the static
+        // `FLASH_OPS`.
         let ops = unsafe { &*(*flash).f_op };
         let mut buf = [0u8; 8];
+        // SAFETY: a NULL handle is rejected before any dereference.
         assert_eq!(
             unsafe { (ops.read.unwrap())(ptr::null_mut(), buf.as_mut_ptr().cast(), 8, 0) },
             -(libc::EINVAL as isize)
         );
+        // SAFETY: `flash` is live and `read` rejects a NULL buffer.
         assert_eq!(
             unsafe { (ops.read.unwrap())(flash, ptr::null_mut(), 8, 0) },
             -(libc::EINVAL as isize)
         );
+        // SAFETY: `flash` is live and `write` rejects a negative offset.
         assert_eq!(
             unsafe { (ops.write.unwrap())(flash, buf.as_mut_ptr().cast(), 8, -1) },
             -(libc::EINVAL as isize)
         );
+        // SAFETY: `flash` is the live handle from `wrap`.
         assert_eq!(unsafe { ffi_flash_module_exit(flash) }, 0);
     }
 }

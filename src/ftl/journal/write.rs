@@ -3,9 +3,9 @@ use std::io;
 use crate::device::device_address;
 use crate::ftl::PageFtl;
 
-use super::codec::{encode_record, invalid_format, CheckpointBody, CheckpointHeader};
-use super::layout::slot_location;
-use super::storage::{erase_segment, flush_device, write_page};
+use super::codec::{self, CheckpointBody, CheckpointHeader};
+use super::layout;
+use super::storage;
 use super::{CHECKPOINT_HEADER_BYTES, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN, KIND_ERASE_DONE};
 
 fn write_checkpoint(
@@ -33,13 +33,13 @@ fn write_checkpoint(
     let header = CheckpointHeader::new(pgftl, generation, end_seq, body.len()).encode(&body);
 
     (slot_start..slot_start + slot_segments)
-        .try_for_each(|segment| erase_segment(pgftl, segment))?;
-    flush_device(pgftl)?;
+        .try_for_each(|segment| storage::erase_segment(pgftl, segment))?;
+    storage::flush_device(pgftl)?;
     body.chunks(page_size)
         .enumerate()
         .try_for_each(|(index, chunk)| {
             let Some((segment, page_index)) =
-                slot_location(slot_start, slot_segments, pages, index + 1)
+                layout::slot_location(slot_start, slot_segments, pages, index + 1)
             else {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             };
@@ -48,18 +48,19 @@ fn write_checkpoint(
                 .copied()
                 .chain(std::iter::repeat_n(0, page_size - chunk.len()))
                 .collect();
-            write_page(pgftl, segment, page_index, &page_buffer)
+            storage::write_page(pgftl, segment, page_index, &page_buffer)
         })?;
-    flush_device(pgftl)?;
+    storage::flush_device(pgftl)?;
     let header_page: Vec<u8> = header
         .into_iter()
         .chain(std::iter::repeat_n(0, page_size - CHECKPOINT_HEADER_BYTES))
         .collect();
-    let Some((segment, page_index)) = slot_location(slot_start, slot_segments, pages, 0) else {
+    let Some((segment, page_index)) = layout::slot_location(slot_start, slot_segments, pages, 0)
+    else {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     };
-    write_page(pgftl, segment, page_index, &header_page)?;
-    flush_device(pgftl)?;
+    storage::write_page(pgftl, segment, page_index, &header_page)?;
+    storage::flush_device(pgftl)?;
     Ok(())
 }
 
@@ -95,7 +96,8 @@ pub(super) fn compact_inner(pgftl: &mut PageFtl) -> io::Result<()> {
     journal.active_slot = Some(slot);
     journal.generation = next_generation;
 
-    let result = erase_segment(pgftl, journal_segment).and_then(|()| flush_device(pgftl));
+    let result =
+        storage::erase_segment(pgftl, journal_segment).and_then(|()| storage::flush_device(pgftl));
     let journal = pgftl
         .journal
         .as_mut()
@@ -132,7 +134,7 @@ pub(super) fn append_inner(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io
             journal.last_seq + 1,
         )
     };
-    let record = encode_record(seq, kind, payload)?;
+    let record = codec::encode_record(seq, kind, payload)?;
     if record.len() > page_size {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
@@ -141,8 +143,8 @@ pub(super) fn append_inner(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io
         .into_iter()
         .chain(std::iter::repeat_n(0, page_size - record_len))
         .collect();
-    write_page(pgftl, journal_segment, page, &page_buffer)?;
-    flush_device(pgftl)?;
+    storage::write_page(pgftl, journal_segment, page, &page_buffer)?;
+    storage::flush_device(pgftl)?;
     let journal = pgftl
         .journal
         .as_mut()
@@ -162,7 +164,7 @@ pub(super) fn append_commit(
     lpn: usize,
     paddr: device_address,
 ) -> io::Result<()> {
-    let lpn = u32::try_from(lpn).map_err(|_| invalid_format())?;
+    let lpn = u32::try_from(lpn).map_err(|_| codec::invalid_format())?;
     let payload: Vec<u8> = lpn
         .to_le_bytes()
         .into_iter()
@@ -172,11 +174,11 @@ pub(super) fn append_commit(
 }
 
 pub(super) fn append_erase_begin(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
-    let segnum = u32::try_from(segnum).map_err(|_| invalid_format())?;
+    let segnum = u32::try_from(segnum).map_err(|_| codec::invalid_format())?;
     super::append(pgftl, KIND_ERASE_BEGIN, &segnum.to_le_bytes())
 }
 
 pub(super) fn append_erase_done(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
-    let segnum = u32::try_from(segnum).map_err(|_| invalid_format())?;
+    let segnum = u32::try_from(segnum).map_err(|_| codec::invalid_format())?;
     super::append(pgftl, KIND_ERASE_DONE, &segnum.to_le_bytes())
 }
