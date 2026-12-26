@@ -1,8 +1,8 @@
 //! Page FTL garbage collection, ported from `ftl/page/page-gc.c`.
 //!
 //! [`do_gc`] is C's `page_ftl_do_gc`, [`gc_from_list`] its
-//! `page_ftl_gc_from_list`, and the statics are `erase_end_rq`,
-//! `pick_gc_target`, `segment_erase`, `read_valid_page`, `write_valid_page` and
+//! `page_ftl_gc_from_list`, and the statics are `pick_gc_target`,
+//! `segment_erase`, `read_valid_page`, `write_valid_page` and
 //! `valid_page_copy`. The entry points are [`ffi_page_ftl_do_gc`] and
 //! [`ffi_page_ftl_gc_from_list`]. C's `page_ftl_gc_list_cmp` is the sort key
 //! `pick_gc_target` uses, the request dispatch is
@@ -12,33 +12,21 @@
 //! Flow matches C: sort the GC list by valid page count, take its head, pin
 //! the victim's free page count to 0 so the copy cannot allocate back into it,
 //! rewrite every LPN (the write invalidates the old mapping, draining the
-//! list), erase through `d_op->erase`, then reset segment metadata and the
-//! `gc_seg_bits` bit.
+//! list), erase through `DeviceHandle::erase_segment`, then reset segment
+//! metadata and the `gc_seg_bits` bit.
 //!
 //! Deviations from C are in the [`crate::ftl`] module docs.
 
-use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use std::io;
 
 use crate::bits;
-use crate::device::{
-    self, device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST,
-};
+use crate::device::{device_address, device_request, page_request_from_raw, DeviceDirection};
 use crate::ftl::page_core;
 use crate::ftl::page_read;
 use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlLock};
+use crate::ftl::{PageFtl, PageFtlLock, PageRequest};
 use crate::{pr_debug, pr_err};
-
-/// C's `page_ftl_erase_end_rq`: free the erase request. Runs on the device's
-/// completion path, so it touches only the request pointer it is handed.
-///
-/// # Safety
-/// `request` came from [`device::ffi_device_alloc_request`] and is not used afterwards.
-unsafe extern "C" fn erase_end_rq(request: *mut device_request) {
-    device::ffi_device_free_request(request);
-}
 
 /// C's `page_ftl_pick_gc_target`: sort the GC list, unlink its head and pin the
 /// victim's free page count to 0 so the copy cannot allocate back into it.
@@ -70,46 +58,15 @@ fn pick_gc_target(pgftl: &mut PageFtl) -> Option<usize> {
     Some(segnum)
 }
 
-/// C's `page_ftl_segment_erase`: hand an erase request for `paddr` to the
-/// device.
-///
-/// On accept, the completion callback `erase_end_rq` owns it. A backend that
-/// fails without running the callback leaves it here, so the failure path
-/// releases it. C leaks it there.
+/// C's `page_ftl_segment_erase`: hand an erase for `paddr` to the device
+/// through the safe adapter.
 fn segment_erase(pgftl: &PageFtl, paddr: device_address) -> io::Result<()> {
-    let dev = pgftl.dev;
-
-    // SAFETY: `ffi_device_alloc_request` has no pointer preconditions and
-    // returns an owned request or null.
-    let request = unsafe { device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
-    if request.is_null() {
-        pr_err!("request allocation failed");
-        return Err(io::Error::from_raw_os_error(libc::ENOMEM));
-    }
-
-    // SAFETY: `request` is a non-null request owned by this function.
-    unsafe {
-        (*request).flag = DeviceDirection::Erase.into();
-        (*request).paddr = paddr;
-        (*request).end_rq = Some(erase_end_rq);
-    }
-
-    // SAFETY: `dev` came from the live FTL and `request` is the owned erase
-    // request built above.
-    let ret = unsafe {
-        let ops = (*dev).d_op;
-        let erase = (*ops).erase.expect("device backend has no erase operation");
-        erase(dev, request)
-    };
-    if ret != 0 {
-        pr_err!("erase error detected(errno: {})", ret);
-        // SAFETY: the backend did not run the completion callback on failure,
-        // so `request` is still owned here.
-        unsafe { device::ffi_device_free_request(request) };
-        let errno = if ret < 0 { -ret } else { libc::EIO };
-        return Err(io::Error::from_raw_os_error(errno));
-    }
-    Ok(())
+    pgftl.dev().erase_segment(paddr).inspect_err(|err| {
+        pr_err!(
+            "erase error detected(errno: {})",
+            -(err.raw_os_error().unwrap_or(libc::EIO))
+        );
+    })
 }
 
 /// Read the whole page `lpn` is mapped to, C's `page_ftl_read_valid_page`.
@@ -124,16 +81,7 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     let page_size = pgftl.dev().page_size();
     let mut buffer = vec![0u8; page_size];
 
-    let mut request = Request::new().map_err(|_| {
-        pr_err!("request allocation failed");
-        io::Error::from_raw_os_error(libc::ENOMEM)
-    })?;
-    request.flag = DeviceDirection::Read.into();
-    request.data_len = page_size;
-    request.sector = lpn * page_size;
-    request.data = buffer.as_mut_ptr() as *mut c_void;
-    request.end_rq = None;
-
+    let mut request = PageRequest::new(DeviceDirection::Read, lpn * page_size, &mut buffer);
     let ret = match page_read::read_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
@@ -163,16 +111,7 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
     let page_size = pgftl.dev().page_size();
     let data = &mut buffer[..page_size];
 
-    let mut request = Request::new().map_err(|_| {
-        pr_err!("request allocation failed");
-        io::Error::from_raw_os_error(libc::ENOMEM)
-    })?;
-    request.flag = DeviceDirection::Write.into();
-    request.data_len = page_size;
-    request.sector = lpn * page_size;
-    request.data = data.as_mut_ptr() as *mut c_void;
-    request.end_rq = None;
-
+    let mut request = PageRequest::new(DeviceDirection::Write, lpn * page_size, data);
     let ret = match page_write::write_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
@@ -273,7 +212,7 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
 /// The failing dispatch's error, unchanged.
 pub fn gc_from_list(
     pgftl: &mut PageFtl,
-    request: &mut device_request,
+    request: &mut PageRequest,
     gc_ratio: f64,
 ) -> io::Result<isize> {
     let nr_segments = pgftl.dev().nr_segments();
@@ -333,9 +272,10 @@ pub unsafe extern "C" fn ffi_page_ftl_gc_from_list(
         return -(libc::EINVAL as isize);
     }
 
+    let mut page_request = page_request_from_raw(request);
     // SAFETY: `pgftl` passed the null check and the FFI contract keeps it live.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-    match gc_from_list(lock.get(), &mut *request, gc_ratio) {
+    match gc_from_list(lock.get(), &mut page_request, gc_ratio) {
         Ok(count) => count,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     }
@@ -345,7 +285,7 @@ pub unsafe extern "C" fn ffi_page_ftl_gc_from_list(
 mod tests {
     use super::*;
     use crate::bits;
-    use crate::device::DEVICE_PAGE_SIZE;
+    use crate::device::{Request, DEVICE_PAGE_SIZE};
     use crate::ftl::test_support::{self, Fixture};
     use core::ptr;
 
@@ -443,13 +383,10 @@ mod tests {
         bits::set_bit(&mut f.pgftl.gc_seg_bits, segnum as u64);
     }
 
-    /// An erase request, the flag C's callers set before
+    /// An erase request, the direction C's callers set before
     /// `page_ftl_gc_from_list`.
-    fn erase_request() -> Request {
-        let mut request = Request::new().expect("allocate a request");
-        request.flag = DeviceDirection::Erase.into();
-        request.end_rq = None;
-        request
+    fn erase_request() -> PageRequest<'static> {
+        PageRequest::erase()
     }
 
     /// Call the [`do_gc`] C ABI entry point on the fixture, so a test that
@@ -606,39 +543,34 @@ mod tests {
     #[test]
     fn gc_from_list_reports_the_dispatch_result() {
         let mut f = Fixture::new(2, PAGES_PER_SEGMENT);
-        let mut request = erase_request();
 
         // C's dispatch returns the read or write byte count, and the loop hands
         // it straight back instead of the segment count (`page-gc.c:312-316`).
         let mut payload = untouched_page(0);
-        request.flag = DeviceDirection::Write.into();
-        request.sector = 0;
-        request.data_len = LEN;
-        request.data = payload.as_mut_ptr() as *mut c_void;
+        let mut request = PageRequest::new(DeviceDirection::Write, 0, &mut payload);
         assert_eq!(gc_from_list(&mut f.pgftl, &mut request, 1.0).unwrap(), 16);
         assert_eq!(f.pgftl.trans_map[0], 0);
         assert_eq!(f.valid(0), 1);
 
         let mut buf = vec![0u8; LEN];
-        request.flag = DeviceDirection::Read.into();
-        request.sector = 0;
-        request.data_len = LEN;
-        request.data = buf.as_mut_ptr() as *mut c_void;
+        let mut request = PageRequest::new(DeviceDirection::Read, 0, &mut buf);
         assert_eq!(gc_from_list(&mut f.pgftl, &mut request, 1.0).unwrap(), 16);
         assert_eq!(buf, untouched_page(0));
 
         // An undefined flag is C's `-EINVAL` (`page-core.c:372-374`), and it
         // crosses the ABI the same way.
-        request.flag = 3;
+        let mut invalid = PageRequest::from_parts(None, 0, None, 0);
         assert_eq!(
-            gc_from_list(&mut f.pgftl, &mut request, 1.0)
+            gc_from_list(&mut f.pgftl, &mut invalid, 1.0)
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::EINVAL)
         );
+        let mut raw_request = Request::new().expect("allocate a request");
+        raw_request.flag = 3;
         unsafe {
             assert_eq!(
-                ffi_page_ftl_gc_from_list(f.pgftl.as_mut(), request.as_ptr(), 1.0),
+                ffi_page_ftl_gc_from_list(f.pgftl.as_mut(), raw_request.as_ptr(), 1.0),
                 -(libc::EINVAL as isize)
             );
         }
@@ -777,7 +709,7 @@ mod tests {
     #[test]
     fn null_ftl_or_request_is_rejected_on_the_abi() {
         let mut f = Fixture::new(2, PAGES_PER_SEGMENT);
-        let request = erase_request();
+        let raw_request = Request::new().expect("allocate a request");
 
         unsafe {
             assert_eq!(
@@ -785,7 +717,7 @@ mod tests {
                 -(libc::EINVAL as isize)
             );
             assert_eq!(
-                ffi_page_ftl_gc_from_list(ptr::null_mut(), request.as_ptr(), 0.1),
+                ffi_page_ftl_gc_from_list(ptr::null_mut(), raw_request.as_ptr(), 0.1),
                 -(libc::EINVAL as isize)
             );
             assert_eq!(

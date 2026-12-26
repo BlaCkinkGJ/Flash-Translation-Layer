@@ -39,10 +39,8 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
         return None;
     }
 
-    let dev = pgftl.dev();
-    let nr_segments = dev.nr_segments();
-    let pages_per_segment = dev.pages_per_segment();
-    let badseg_bitmap = dev.badseg_bitmap;
+    let nr_segments = pgftl.dev().nr_segments();
+    let pages_per_segment = pgftl.dev().pages_per_segment();
 
     let mut idx = 0usize;
     loop {
@@ -53,14 +51,8 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
         let segnum = (pgftl.alloc_segnum as usize + idx) % nr_segments;
         idx += 1;
 
-        if !badseg_bitmap.is_null() {
-            let bucket = segnum / 64;
-            // SAFETY: the null check above and the segment index bound keep
-            // `bucket + 1` inside the backend's bad segment bitmap.
-            let bits = unsafe { core::slice::from_raw_parts(badseg_bitmap, bucket + 1) };
-            if bits::get_bit(bits, segnum as u64) {
-                continue;
-            }
+        if pgftl.dev().is_bad_segment(segnum) {
+            continue;
         }
 
         let nr_free_pages = pgftl.segments[segnum].free_pages();
@@ -168,7 +160,8 @@ mod tests {
     use super::*;
     use crate::bits;
     use crate::device::{
-        device, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE,
+        device, DeviceHandle, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS,
+        DEVICE_PAGE_SIZE,
     };
     use crate::ftl::PageFtlSegment;
     use core::mem::MaybeUninit;
@@ -181,17 +174,6 @@ mod tests {
         dev: *mut device,
         badseg: Vec<u64>,
         pgftl: PageFtl,
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            // Safety: `dev` came from `Box::into_raw` in `new`, and no other
-            // owner exists. The device goes before `pgftl`, whose `dev` is
-            // then dangling, which is safe while `PageFtl` has no drop glue.
-            unsafe {
-                drop(Box::from_raw(self.dev));
-            }
-        }
     }
 
     impl Fixture {
@@ -216,7 +198,9 @@ mod tests {
             }
 
             let mut pgftl = PageFtl::new();
-            pgftl.dev = dev;
+            // SAFETY: `dev` came from `Box::into_raw` above and this reclaims
+            // that allocation as the adapter owner.
+            pgftl.install_device(unsafe { DeviceHandle::adopt_unmanaged(Box::from_raw(dev)) });
             pgftl.trans_map = vec![u32::MAX; total / DEVICE_PAGE_SIZE + 1];
             // One `u64` per segment: `pages_per_segment` is 16 here.
             pgftl.segments = (0..3)

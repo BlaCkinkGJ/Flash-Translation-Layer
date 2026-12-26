@@ -25,11 +25,15 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::bits;
 use crate::crc32;
-use crate::device::{device_address, device_request, DeviceDirection, PADDR_EMPTY};
+use crate::device::{
+    device_address, device_request, page_request_from_raw, DeviceDirection, PADDR_EMPTY,
+};
 use crate::ftl::page_gc;
 use crate::ftl::page_read;
 use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlLock, PageFtlSegment, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+use crate::ftl::{
+    PageFtl, PageFtlLock, PageFtlSegment, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// C's `CRC32_INIT` (`include/crc32.h:9`), the seed of the checkpoint's
@@ -204,7 +208,7 @@ fn init_map(pgftl: &mut PageFtl) -> c_int {
 ///
 /// # Errors
 /// `EINVAL` for a flag C does not define, otherwise the dispatched path's error.
-pub fn submit_request(pgftl: &mut PageFtl, request: &mut device_request) -> io::Result<isize> {
+pub fn submit_request(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<isize> {
     match request.direction() {
         Some(DeviceDirection::Write) => {
             page_write::write_page(pgftl, request).map(|len| len as isize)
@@ -212,7 +216,7 @@ pub fn submit_request(pgftl: &mut PageFtl, request: &mut device_request) -> io::
         Some(DeviceDirection::Read) => page_read::read_page(pgftl, request).map(|len| len as isize),
         Some(DeviceDirection::Erase) => page_gc::do_gc(pgftl).map(|()| 0),
         None => {
-            pr_err!("invalid flag detected: {}", request.flag);
+            pr_err!("invalid flag detected");
             Err(io::Error::from_raw_os_error(libc::EINVAL))
         }
     }
@@ -229,10 +233,7 @@ fn gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
         return Ok(0);
     }
 
-    // SAFETY: every field of `device_request` accepts an all-zero bit pattern,
-    // and this request only carries the erase flag into `gc_from_list`.
-    let mut request = unsafe { core::mem::MaybeUninit::<device_request>::zeroed().assume_init() };
-    request.flag = DeviceDirection::Erase.into();
+    let mut request = PageRequest::erase();
     page_gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
 }
 
@@ -700,7 +701,7 @@ unsafe fn open_impl(
 /// `pgftl` is a live, unmoved FTL and `name` is `NULL` or a NUL terminated
 /// string.
 unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> c_int {
-    if pgftl.dev.is_null() {
+    if !pgftl.has_device() {
         pr_err!("page FTL has no device");
         return -libc::EINVAL;
     }
@@ -709,16 +710,14 @@ unsafe fn open_setup(pgftl: &mut PageFtl, name: *const c_char, flags: c_int) -> 
         pr_warn!("current version needs to O_CREAT flag");
     }
 
-    let dev = pgftl.dev;
-    // SAFETY: `dev` is non-null from the check above, and `d_op` is NULL or a
-    // live table installed by the backend.
-    let Some(device_open) = (unsafe { (*dev).d_op.as_ref() }).and_then(|ops| ops.open) else {
-        pr_err!("device open failed");
-        return -libc::EINVAL;
+    // SAFETY: the open contract passes NULL or a NUL terminated name.
+    let name_c = if name.is_null() {
+        None
+    } else {
+        // SAFETY: the open contract passes a NUL terminated name.
+        Some(unsafe { CStr::from_ptr(name) })
     };
-    // SAFETY: `dev` is live and `name` follows the open contract documented
-    // above.
-    if unsafe { device_open(dev, name, flags) } != 0 {
+    if pgftl.dev_mut().open(name_c, flags).is_err() {
         pr_err!("device open failed");
         return -libc::EINVAL;
     }
@@ -808,16 +807,8 @@ pub unsafe fn close(pgftl: *mut PageFtl) -> c_int {
     pgftl.gc_list = Vec::new();
     pgftl.gc_seg_bits = Vec::new();
 
-    // SAFETY: `dev` is non-null on the left of the condition, and a non-null
-    // `d_op` points at the backend's vtable.
-    if !pgftl.dev.is_null() && !unsafe { (*pgftl.dev).d_op }.is_null() {
-        let dev = pgftl.dev;
-        // SAFETY: the vtable pointer was just checked non-null.
-        return match unsafe { (*(*dev).d_op).close } {
-            // SAFETY: `dev` is the live device the vtable was installed into.
-            Some(device_close) => unsafe { device_close(dev) },
-            None => -libc::ENODEV,
-        };
+    if pgftl.has_device() {
+        return pgftl.dev_mut().close();
     }
     0
 }
@@ -837,10 +828,11 @@ pub unsafe extern "C" fn ffi_page_ftl_submit_request(
         pr_err!("null detected");
         return -(libc::EINVAL as isize);
     }
+    let mut page_request = page_request_from_raw(request);
     // SAFETY: the null checks above keep `pgftl` live and `PageFtlLock` holds
     // its mutex for this entry point.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-    match submit_request(lock.get(), &mut *request) {
+    match submit_request(lock.get(), &mut page_request) {
         Ok(ret) => ret,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     }
@@ -889,6 +881,7 @@ mod tests {
     use super::*;
     use crate::device::{Request, DEVICE_PAGE_SIZE};
     use crate::ftl::test_support::{self, CoreFixture};
+    use core::ffi::c_void;
     use core::sync::atomic::AtomicUsize;
 
     /// Two segments of four pages: small enough that a write and an overwrite
@@ -913,8 +906,13 @@ mod tests {
         )
     }
 
-    /// A request the dispatch can drive. `data` must outlive the call.
-    fn request(flag: DeviceDirection, sector: usize, data: &mut [u8]) -> Request {
+    /// A native request the dispatch can drive. `data` must outlive the call.
+    fn request(flag: DeviceDirection, sector: usize, data: &mut [u8]) -> PageRequest<'_> {
+        PageRequest::new(flag, sector, data)
+    }
+
+    /// A C-layout request for the FFI boundary tests.
+    fn raw_request(flag: DeviceDirection, sector: usize, data: &mut [u8]) -> Request {
         let mut request = Request::new().expect("allocate a request");
         request.flag = flag.into();
         request.sector = sector;
@@ -1234,23 +1232,24 @@ mod tests {
         assert_eq!(buf, payload);
 
         // An erase with nothing queued collects nothing and reports 0.
-        let mut erase_rq = request(DeviceDirection::Erase, 0, &mut []);
+        let mut erase_rq = PageRequest::erase();
         assert_eq!(submit_request(pgftl, &mut erase_rq).unwrap(), 0);
         assert_eq!(pgftl.segments[0].free_pages(), PAGES_PER_SEGMENT as i32 - 1);
         assert_eq!(pgftl.segments[0].nr_valid_pages.load(Ordering::SeqCst), 1);
 
         // An undefined flag is C's `-EINVAL` (`page-core.c:372-374`).
-        let mut bad_rq = request(DeviceDirection::Write, 0, &mut payload);
-        bad_rq.flag = 3;
+        let mut bad_rq = PageRequest::from_parts(None, 0, None, 0);
         assert_eq!(
             submit_request(pgftl, &mut bad_rq)
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::EINVAL)
         );
+        let mut raw_bad = raw_request(DeviceDirection::Write, 0, &mut payload);
+        raw_bad.flag = 3;
         unsafe {
             assert_eq!(
-                ffi_page_ftl_submit_request(pgftl, bad_rq.as_ptr()),
+                ffi_page_ftl_submit_request(pgftl, raw_bad.as_ptr()),
                 -(libc::EINVAL as isize)
             );
         }
@@ -1258,13 +1257,13 @@ mod tests {
         // A write and a read cross the C ABI with the byte counts C's callers
         // compare against (`ftl/page/page-interface.c:113-124`).
         let mut abi_payload = vec![0x5bu8; LEN];
-        let abi_rq = request(DeviceDirection::Write, DEVICE_PAGE_SIZE, &mut abi_payload);
+        let abi_rq = raw_request(DeviceDirection::Write, DEVICE_PAGE_SIZE, &mut abi_payload);
         assert_eq!(
             unsafe { ffi_page_ftl_submit_request(pgftl, abi_rq.as_ptr()) },
             LEN as isize
         );
         let mut abi_buf = vec![0u8; LEN];
-        let abi_rq = request(DeviceDirection::Read, DEVICE_PAGE_SIZE, &mut abi_buf);
+        let abi_rq = raw_request(DeviceDirection::Read, DEVICE_PAGE_SIZE, &mut abi_buf);
         assert_eq!(
             unsafe { ffi_page_ftl_submit_request(pgftl, abi_rq.as_ptr()) },
             LEN as isize
@@ -1296,7 +1295,7 @@ mod tests {
 
         // The erase dispatch routes to `page_ftl_do_gc`: the victim's three
         // remaining pages move, then the segment is erased and reset.
-        let mut erase_rq = request(DeviceDirection::Erase, 0, &mut []);
+        let mut erase_rq = PageRequest::erase();
         assert_eq!(submit_request(pgftl, &mut erase_rq).unwrap(), 0);
 
         let victim = &pgftl.segments[0];
@@ -1426,7 +1425,7 @@ mod tests {
     #[test]
     fn null_pointers_are_rejected_on_every_abi_entry() {
         let mut f = CoreFixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT);
-        let request = request(DeviceDirection::Write, 0, &mut []);
+        let request = raw_request(DeviceDirection::Write, 0, &mut []);
         let mut bare = PageFtl::new();
 
         unsafe {

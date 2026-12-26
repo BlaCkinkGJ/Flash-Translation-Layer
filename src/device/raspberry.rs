@@ -15,7 +15,8 @@
 //! and read only by a `pr_info`. `o_flags` is written and never read, so both
 //! are dropped. The `pthread_spinlock_t lock` becomes a [`Mutex`]`<()>`: C
 //! never calls `pthread_spin_init`, so C locks an uninitialized object, and
-//! Rust has no uninitialized-mutex form. [`DeviceOperations`] is the vtable.
+//! Rust has no uninitialized-mutex form. The adapter's C shims drive the safe
+//! `DeviceBackend` trait.
 //!
 //! libnand and wiringPi are bound by hand (`nand.h` is not in this tree). The
 //! two [`link`] attributes are the Makefile's `-lnand -lwiringPi`. No wiringPi
@@ -61,18 +62,14 @@
 //! is reached by the tests. Forcing that failure needs `LD_PRELOAD` or a
 //! failing `calloc` in the test build.
 
-use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
-use core::mem::size_of;
-use core::ptr;
-use core::slice;
+use core::ffi::{c_char, c_int, c_uint, CStr};
 use std::borrow::Cow;
 use std::sync::Mutex;
 
-use crate::bits;
 // The shared, generated `ftl.yaml` raspberry section, not a private copy, so
 // the whole crate packs the same address.
 use crate::device::{
-    device, device_request, DeviceDirection, DeviceOperations,
+    device, DeviceBackend, DeviceDirection, DeviceMut, DeviceRef, Geometry, RequestToken,
     DEVICE_NR_BLOCKS_BITS as NR_BLOCKS_BITS, DEVICE_NR_BUS_BITS as NR_BUS_BITS,
     DEVICE_NR_CHIPS_BITS as NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS as NR_PAGES_BITS,
     DEVICE_PAGE_SIZE as PAGE_SIZE, PADDR_EMPTY,
@@ -120,8 +117,7 @@ fn raspberry_page(lpn: u32) -> u32 {
 
 /// C's `addr.raspberry.block`, the block number libnand gets, from an address
 /// already masked with [`FORMAT_MASK`]. C's `format.block` is 24 bits here and
-/// the erase path truncates it to 16, which [`DeviceOperations::erase`]
-/// reproduces.
+/// the erase path truncates it to 16, which the backend's `erase` reproduces.
 fn raspberry_block(lpn: u32) -> u32 {
     lpn >> VIEW_BITS
 }
@@ -187,21 +183,6 @@ impl NandApi {
     }
 }
 
-/// C's `set_bit(dev->badseg_bitmap, segnum)`. A bit past the bitmap panics on
-/// the slice bounds check instead of writing past it as C's macro does. A
-/// `NULL` bitmap (no `open` yet) is skipped where C dereferences it.
-///
-/// # Safety
-/// `dev` is the device this backend was installed into.
-unsafe fn mark_bad_segment(dev: *mut device, segnum: u32) {
-    let bitmap = (*dev).badseg_bitmap;
-    if bitmap.is_null() {
-        return;
-    }
-    let words = (*dev).nr_segments().div_ceil(bits::BITS_PER_UINT64);
-    bits::set_bit(slice::from_raw_parts_mut(bitmap, words), segnum as u64);
-}
-
 /// The raspberry backend, the Rust form of C's `struct raspberry`.
 pub struct Raspberry {
     /// The libnand entry points, which C calls directly.
@@ -232,75 +213,54 @@ impl Drop for Raspberry {
     }
 }
 
-impl DeviceOperations for Raspberry {
-    /// Allocate the geometry and the bad segment bitmap, then erase every block
-    /// once and mark the ones that fail. Mirrors C's `raspberry_open`, including
-    /// its recovery-TODO pass over all 1024 blocks.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn open(&self, dev: *mut device, _name: *const c_char, _flags: c_int) -> c_int {
-        (*dev).info.nr_bus = 1usize << NR_BUS_BITS;
-        (*dev).info.nr_chips = 1usize << NR_CHIPS_BITS;
-        (*dev).info.package.block.nr_pages = 1usize << NR_PAGES_BITS;
-        (*dev).info.package.nr_blocks = NR_BLOCKS;
-        (*dev).info.package.block.page.size = PAGE_SIZE;
+impl DeviceBackend for Raspberry {
+    fn open(&self, dev: &mut DeviceMut<'_>, _name: Option<&CStr>, _flags: c_int) -> c_int {
+        dev.set_geometry(Geometry {
+            nr_bus: 1usize << NR_BUS_BITS,
+            nr_chips: 1usize << NR_CHIPS_BITS,
+            nr_blocks: NR_BLOCKS,
+            pages_per_block: 1usize << NR_PAGES_BITS,
+            page_size: PAGE_SIZE,
+        });
 
-        pr_info!("raspberry generated (size: {} bytes)", (*dev).total_size());
+        pr_info!("raspberry generated (size: {} bytes)", dev.total_size());
 
-        // C leaks the previous bitmap on a second `open`. Release it the way
-        // `close` does, so the two paths cannot disagree.
-        if !(*dev).badseg_bitmap.is_null() {
-            libc::free((*dev).badseg_bitmap as *mut c_void);
-            (*dev).badseg_bitmap = ptr::null_mut();
-        }
-
-        let nr_segments = (*dev).nr_segments();
-        let words = nr_segments.div_ceil(bits::BITS_PER_UINT64);
-        // C's `malloc(BITS_TO_UINT64_ALIGN(nr_segments))` plus `memset`.
-        let bitmap = libc::calloc(words, size_of::<u64>()) as *mut u64;
-        if bitmap.is_null() {
+        if !dev.allocate_badseg_bitmap() {
             pr_err!("memory allocation failed");
             return -libc::ENOMEM;
         }
-        (*dev).badseg_bitmap = bitmap;
 
-        // C's loop bound is `package->nr_blocks`, which `nr_segments` is.
-        let bits = slice::from_raw_parts_mut(bitmap, words);
+        let nr_segments = dev.nr_segments();
         for block in 0..nr_segments {
             let status = {
                 let _guard = self.lock.lock().unwrap();
-                (self.nand.erase)(block as c_uint)
+                // SAFETY: `self.nand.erase` is the libnand entry point.
+                unsafe { (self.nand.erase)(block as c_uint) }
             };
             if status != 0 {
-                bits::set_bit(bits, block as u64);
+                dev.mark_bad_segment(block);
             }
         }
 
         0
     }
 
-    /// Write one page through libnand. Mirrors C's `raspberry_write`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request whose `data` points at `data_len` readable bytes.
-    unsafe fn write(&self, dev: *mut device, request: *mut device_request) -> isize {
+    fn write(&self, dev: &DeviceRef<'_>, request: RequestToken) -> isize {
         // C checks the raw `request->paddr.lpn` and builds `addr` through the
         // `raspberry_converter` view: four field copies into a zeroed word.
         // Both views use these bit counts, so the copies are one masked copy.
-        let paddr = (*request).paddr.lpn;
-        let page_size = (*dev).page_size();
+        let paddr = request.paddr().lpn;
+        let page_size = dev.page_size();
 
-        if (*request).data.is_null() {
+        if request.data_is_null() {
             pr_err!("you do not pass the data pointer to NULL");
             return -(libc::ENODATA as isize);
         }
-        if (*request).direction() != Some(DeviceDirection::Write) {
+        if request.direction() != Some(DeviceDirection::Write) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
                 DeviceDirection::Write as c_uint,
-                (*request).flag
+                request.flag()
             );
             return -(libc::EINVAL as isize);
         }
@@ -308,23 +268,29 @@ impl DeviceOperations for Raspberry {
             pr_err!("physical address is not specified...");
             return -(libc::EINVAL as isize);
         }
-        if (*request).data_len != page_size {
+        let data_len = request.data_len();
+        if data_len != page_size {
             pr_err!(
                 "data write size is must be {} (current: {})",
                 page_size,
-                (*request).data_len
+                data_len
             );
             return -(libc::EINVAL as isize);
         }
 
         let lpn = paddr & FORMAT_MASK;
+        let src = request.data().expect("data pointer checked above");
         let ret = {
             let _guard = self.lock.lock().unwrap();
-            (self.nand.write)(
-                (*request).data as *mut c_char,
-                raspberry_block(lpn),
-                raspberry_page(lpn),
-            )
+            // SAFETY: `src` is the live request buffer and `lpn` was masked to
+            // the libnand address shape.
+            unsafe {
+                (self.nand.write)(
+                    src.as_ptr().cast_mut().cast::<c_char>(),
+                    raspberry_block(lpn),
+                    raspberry_page(lpn),
+                )
+            }
         };
         if ret != 0 {
             // C returns the library's error unchanged, after printing it.
@@ -332,40 +298,34 @@ impl DeviceOperations for Raspberry {
             return ret as isize;
         }
 
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
-        (*request).data_len as isize
+        request.complete();
+        data_len as isize
     }
 
-    /// Read one page through libnand. Mirrors C's `raspberry_read`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request whose `data` points at `data_len` writable bytes.
-    unsafe fn read(&self, dev: *mut device, request: *mut device_request) -> isize {
+    fn read(&self, dev: &DeviceRef<'_>, mut request: RequestToken) -> isize {
         // Same `addr` construction as `write`: the raw word for checks, the
         // masked copy for libnand.
-        let paddr = (*request).paddr.lpn;
+        let paddr = request.paddr().lpn;
 
-        if (*request).data.is_null() {
+        if request.data_is_null() {
             pr_err!("you do not pass the data pointer to NULL");
             return -(libc::ENODATA as isize);
         }
-        if (*request).direction() != Some(DeviceDirection::Read) {
+        if request.direction() != Some(DeviceDirection::Read) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
                 DeviceDirection::Read as c_uint,
-                (*request).flag
+                request.flag()
             );
             return -(libc::EINVAL as isize);
         }
-        let page_size = (*dev).page_size();
-        if (*request).data_len != page_size {
+        let page_size = dev.page_size();
+        let data_len = request.data_len();
+        if data_len != page_size {
             pr_err!(
                 "data read size is must be {} (current: {})",
                 page_size,
-                (*request).data_len
+                data_len
             );
             return -(libc::EINVAL as isize);
         }
@@ -375,72 +335,61 @@ impl DeviceOperations for Raspberry {
         }
 
         let lpn = paddr & FORMAT_MASK;
+        let dst = request.data_mut().expect("data pointer checked above");
         let ret = {
             let _guard = self.lock.lock().unwrap();
-            (self.nand.read)(
-                (*request).data as *mut c_char,
-                raspberry_block(lpn),
-                raspberry_page(lpn),
-            )
+            // SAFETY: `dst` is the live request buffer and `lpn` was masked to
+            // the libnand address shape.
+            unsafe {
+                (self.nand.read)(
+                    dst.as_mut_ptr().cast::<c_char>(),
+                    raspberry_block(lpn),
+                    raspberry_page(lpn),
+                )
+            }
         };
         if ret != 0 {
-            pr_warn!("read error detected {}", self.nand.error_message(ret));
+            // SAFETY: the error code came from libnand.
+            let message = unsafe { self.nand.error_message(ret) };
+            pr_warn!("read error detected {}", message);
             return ret as isize;
         }
 
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
-        (*request).data_len as isize
+        request.complete();
+        data_len as isize
     }
 
-    /// Erase one segment through libnand and mark it bad on failure. Mirrors
-    /// C's `raspberry_erase`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn erase(&self, dev: *mut device, request: *mut device_request) -> c_int {
-        if (*request).direction() != Some(DeviceDirection::Erase) {
+    fn erase(&self, dev: &DeviceRef<'_>, request: RequestToken) -> c_int {
+        if request.direction() != Some(DeviceDirection::Erase) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
                 DeviceDirection::Erase as c_uint,
-                (*request).flag
+                request.flag()
             );
             return -libc::EINVAL;
         }
 
         // C stores the block in a `uint16_t`, so one above 0xffff is truncated.
         // The 24 bit field and 16 bit truncation collapse into one mask.
-        let segnum = raspberry_block((*request).paddr.lpn) & 0xffff;
+        let segnum = raspberry_block(request.paddr().lpn) & 0xffff;
 
         let ret = {
             let _guard = self.lock.lock().unwrap();
-            (self.nand.erase)(segnum)
+            // SAFETY: `segnum` is the truncated block libnand expects.
+            unsafe { (self.nand.erase)(segnum) }
         };
         if ret != 0 {
             pr_warn!("erase fail detected {}", ret);
-            mark_bad_segment(dev, segnum);
+            dev.mark_bad_segment(segnum as usize);
             return ret;
         }
 
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
+        request.complete();
         0
     }
 
-    /// Release the bad segment bitmap. Mirrors C's `raspberry_close`, minus its
-    /// `size = 0` (nothing reads it) and `d_private == NULL` early return
-    /// (unreachable via the vtable).
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn close(&self, dev: *mut device) -> c_int {
-        if !(*dev).badseg_bitmap.is_null() {
-            libc::free((*dev).badseg_bitmap as *mut c_void);
-            (*dev).badseg_bitmap = ptr::null_mut();
-        }
+    fn close(&self, dev: &mut DeviceMut<'_>) -> c_int {
+        dev.release_badseg_bitmap();
         0
     }
 }
@@ -460,6 +409,27 @@ pub unsafe extern "C" fn ffi_raspberry_close(dev: *mut device) -> c_int {
     }
 }
 
+/// Native init routine used by the device module table.
+pub(crate) fn init_backend(dev: &mut DeviceMut<'_>, flags: u64) -> c_int {
+    let _ = flags;
+    install_backend_with(dev, NandApi::system())
+}
+
+/// Install `nand` and run `nand_init`. On failure the backend is dropped, which
+/// runs its [`Drop`] and calls `nand_free`, C's `exception:` path.
+fn install_backend_with(dev: &mut DeviceMut<'_>, nand: NandApi) -> c_int {
+    let backend = Raspberry::new(nand);
+    // SAFETY: `nand.init` is the libnand entry point.
+    let ret = unsafe { (backend.nand.init)() };
+    if ret != 0 {
+        drop(backend);
+        return ret;
+    }
+    dev.install_backend(backend);
+    dev.set_submodule_exit(Some(ffi_raspberry_device_exit));
+    0
+}
+
 /// Initialize the raspberry module, mirroring C's `raspberry_device_init`: it
 /// installs the backend and calls `nand_init`.
 ///
@@ -470,26 +440,9 @@ pub unsafe extern "C" fn ffi_raspberry_device_init(dev: *mut device, _flags: u64
     if dev.is_null() {
         return -libc::EINVAL;
     }
-    init_with(dev, NandApi::system())
-}
-
-/// Install `nand` on `dev` and run `nand_init`, the body of
-/// [`ffi_raspberry_device_init`]: fill the device, then init the library. On
-/// failure C's `exception:` label runs the exit routine, releasing the backend
-/// and still calling `nand_free`.
-///
-/// # Safety
-/// `dev` is a live device with no backend installed yet.
-unsafe fn init_with(dev: *mut device, nand: NandApi) -> c_int {
-    (*dev).install_backend(Raspberry::new(nand));
-    (*dev).d_submodule_exit = Some(ffi_raspberry_device_exit);
-
-    let ret = (nand.init)();
-    if ret != 0 {
-        ffi_raspberry_device_exit(dev);
-        return ret;
-    }
-    0
+    // SAFETY: `dev` is a live device with no backend installed yet.
+    let mut board = DeviceMut::from_raw(dev);
+    init_backend(&mut board, 0)
 }
 
 /// Deallocate the raspberry module, mirroring C's `raspberry_device_exit`: run
@@ -500,11 +453,16 @@ unsafe fn init_with(dev: *mut device, nand: NandApi) -> c_int {
 /// [`ffi_raspberry_device_init`].
 #[no_mangle]
 pub unsafe extern "C" fn ffi_raspberry_device_exit(dev: *mut device) -> c_int {
-    if dev.is_null() || (*dev).d_private.is_null() {
+    if dev.is_null() {
+        return 0;
+    }
+    // SAFETY: `dev` is a live device from the device module.
+    let mut board = DeviceMut::from_raw(dev);
+    if !board.has_backend() {
         return 0;
     }
     let _ = ffi_raspberry_close(dev);
-    (*dev).uninstall_backend::<Raspberry>();
+    board.uninstall_backend::<Raspberry>();
     0
 }
 
@@ -515,7 +473,42 @@ mod tests {
     use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     use crate::bits;
-    use crate::device::{device_address, Request};
+    use crate::device::{device_address, device_request, Request};
+    use core::ffi::c_void;
+    use core::ptr;
+    use core::slice;
+
+    unsafe fn init_with(dev: &mut device, nand: NandApi) -> c_int {
+        let mut board = DeviceMut::from_raw(dev as *mut device);
+        install_backend_with(&mut board, nand)
+    }
+
+    impl Raspberry {
+        unsafe fn open(&self, dev: &mut device, _name: *const c_char, _flags: c_int) -> c_int {
+            let mut board = DeviceMut::from_raw(dev as *mut device);
+            DeviceBackend::open(self, &mut board, None, 0)
+        }
+
+        unsafe fn write(&self, dev: &mut device, request: *mut device_request) -> isize {
+            let board = DeviceRef::from_raw(dev as *mut device);
+            DeviceBackend::write(self, &board, RequestToken::from_raw(request))
+        }
+
+        unsafe fn read(&self, dev: &mut device, request: *mut device_request) -> isize {
+            let board = DeviceRef::from_raw(dev as *mut device);
+            DeviceBackend::read(self, &board, RequestToken::from_raw(request))
+        }
+
+        unsafe fn erase(&self, dev: &mut device, request: *mut device_request) -> c_int {
+            let board = DeviceRef::from_raw(dev as *mut device);
+            DeviceBackend::erase(self, &board, RequestToken::from_raw(request))
+        }
+
+        unsafe fn close(&self, dev: &mut device) -> c_int {
+            let mut board = DeviceMut::from_raw(dev as *mut device);
+            DeviceBackend::close(self, &mut board)
+        }
+    }
 
     /// Number of `u64` words `open` gives the bitmap, `1024 / 64`.
     const WORDS: usize = 16;

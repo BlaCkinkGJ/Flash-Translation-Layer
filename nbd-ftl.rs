@@ -151,8 +151,8 @@ impl Ftl {
         // no lock yet.
         let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
         let pgftl = lock.get();
-        let dev = pgftl.dev.as_ref().ok_or(libc::EIO)?;
-        let total = u64::try_from(dev.total_size()).map_err(|_| libc::EFBIG)?;
+        let size = pgftl.device_total_size().ok_or(libc::EIO)?;
+        let total = u64::try_from(size).map_err(|_| libc::EFBIG)?;
         usable_capacity(total).ok_or(libc::EIO)
     }
 

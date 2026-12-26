@@ -27,11 +27,11 @@ use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
 use libc::{off_t, size_t, ssize_t};
 
-use crate::device::{device, DeviceDirection, Request};
-use crate::flash::{flash_device, flash_operations};
+use crate::device::{DeviceDirection, DeviceHandle};
+use crate::flash::{flash_device, flash_operations, FlashHandle};
 use crate::ftl::page_core;
 use crate::ftl::page_gc;
-use crate::ftl::{PageFtl, PageFtlLock, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
+use crate::ftl::{PageFtl, PageFtlLock, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
 use crate::{pr_debug, pr_err, pr_info};
 
 /// The page FTL a flash handle carries, C's
@@ -79,8 +79,9 @@ unsafe extern "C" fn page_ftl_open_interface(
 ///
 /// The buffer is split into one request per page, so a transfer not starting or
 /// ending on a page boundary submits a partial first and last request. Each
-/// request allocates its own [`Request`] and completes before the next is
-/// built.
+/// chunk builds a native [`PageRequest`] over the caller's slice, and the
+/// adapter's `DeviceHandle` owns the internal C-layout request for the device
+/// call before the next chunk is built.
 ///
 /// The return value is C's, quirk included: a request that fails after an
 /// earlier one succeeded returns the byte count written so far, not an error
@@ -131,29 +132,21 @@ unsafe extern "C" fn page_ftl_write_interface(
             page_size - pos
         };
 
-        let mut request = match Request::new() {
-            Ok(request) => request,
-            Err(_) => {
-                pr_err!("fail to allocate request structure");
-                return -(libc::ENOMEM as ssize_t);
-            }
-        };
-        request.flag = DeviceDirection::Write.into();
-        request.data_len = submit_size;
-        request.sector = sector;
-        request.data = ptr as *mut c_void;
+        // SAFETY: the caller buffer has `remain` readable bytes from `ptr`.
+        let data = unsafe { core::slice::from_raw_parts_mut(ptr, submit_size) };
+        let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
 
         pr_debug!(
             "{} (length: {}, buffer: {}, remain:{})",
-            request.sector,
-            request.data_len,
+            request.sector(),
+            request.data_len(),
             ptr as usize - buffer_start,
             remain
         );
 
         let write_size = match page_core::submit_request(pgftl, &mut request) {
             Ok(write_size) => write_size,
-            Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as ssize_t),
+            Err(_) => return size as ssize_t,
         };
         if write_size as usize != submit_size {
             pr_err!(
@@ -182,10 +175,8 @@ unsafe extern "C" fn page_ftl_write_interface(
 /// (`ftl/page/page-interface.c:200-205`, `:241`). The port hands the caller's
 /// buffer to the read path directly, because
 /// [`crate::ftl::page_read::read_page`] already stages the device read in its
-/// own scratch page and copies the subrange into the request's buffer.
-///
-/// Reports `-ENOMEM` when the per chunk request cannot be allocated
-/// (`ftl/page/page-interface.c:222-227`). Every other failure reports
+/// own scratch page and copies the subrange into the request's buffer. The
+/// adapter's internal request can still report `-ENOMEM`. Every failure reports
 /// `-EINVAL`, whatever the read path returned (`:236-239`), as C does.
 ///
 /// # Safety
@@ -236,17 +227,9 @@ unsafe extern "C" fn page_ftl_read_interface(
             page_size - pos
         };
 
-        let mut request = match Request::new() {
-            Ok(request) => request,
-            Err(_) => {
-                pr_err!("fail to allocate request structure");
-                return -(libc::ENOMEM as ssize_t);
-            }
-        };
-        request.flag = DeviceDirection::Read.into();
-        request.data_len = submit_size;
-        request.sector = sector;
-        request.data = ptr as *mut c_void;
+        // SAFETY: the caller buffer has `remain` writable bytes from `ptr`.
+        let data = unsafe { core::slice::from_raw_parts_mut(ptr, submit_size) };
+        let mut request = PageRequest::new(DeviceDirection::Read, sector, data);
 
         let read_size = match page_core::submit_request(pgftl, &mut request) {
             Ok(read_size) => read_size,
@@ -300,20 +283,12 @@ unsafe extern "C" fn page_ftl_ioctl_interface(flash: *mut flash_device, request:
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
     let pgftl = lock.get();
 
-    let mut device_rq = match Request::new() {
-        Ok(request) => request,
-        Err(_) => {
-            pr_err!("request allocation failed");
-            return -libc::ENOMEM;
-        }
-    };
-
     if request != PAGE_FTL_IOCTL_TRIM as c_uint {
         pr_err!("invalid command requested(commands: {})", request);
         return -libc::EINVAL;
     }
 
-    device_rq.flag = DeviceDirection::Erase.into();
+    let mut device_rq = PageRequest::erase();
     match page_gc::gc_from_list(pgftl, &mut device_rq, PAGE_FTL_GC_ALL) {
         Ok(ret) => ret as c_int,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO)),
@@ -329,6 +304,48 @@ pub static PAGE_FOPS: flash_operations = flash_operations {
     ioctl: Some(page_ftl_ioctl_interface),
     close: Some(page_ftl_close_interface),
 };
+
+/// Build a page FTL together with the owned device handle `flags` names.
+fn new_page_ftl(flags: u64) -> Result<Box<PageFtl>, c_int> {
+    let dev = DeviceHandle::init_module(flags, 0).inspect_err(|_| {
+        pr_err!("initialize the device module failed");
+    })?;
+    let mut pgftl = Box::new(PageFtl::new());
+    pgftl.install_device(dev);
+    Ok(pgftl)
+}
+
+/// Close and release the page FTL installed in `flash`, if any.
+fn close_installed_ftl(pgftl: Box<PageFtl>) {
+    let mut pgftl = pgftl;
+    let ptr = (&mut *pgftl) as *mut PageFtl;
+    // SAFETY: `ptr` is the live Box allocation and no other owner exists.
+    unsafe { page_core::close(ptr) };
+    drop(pgftl);
+}
+
+/// Native module init used by `crate::module`'s submodule table.
+pub(crate) fn init_module(flash: &mut FlashHandle, flags: u64) -> c_int {
+    flash.install_operations(&PAGE_FOPS);
+    let pgftl = match new_page_ftl(flags) {
+        Ok(pgftl) => pgftl,
+        Err(err) => return err,
+    };
+    flash.install_state(pgftl);
+    flash.set_submodule_exit(Some(ffi_page_ftl_module_exit));
+    0
+}
+
+/// Native module exit used by `crate::module`'s submodule table.
+pub(crate) fn exit_module(flash: &mut FlashHandle) -> c_int {
+    // SAFETY: `init_module` installed a `Box<PageFtl>` through this handle.
+    let Some(pgftl) = (unsafe { flash.take_state::<PageFtl>() }) else {
+        pr_info!("page ftl doesn't exist");
+        return 0;
+    };
+    close_installed_ftl(pgftl);
+    0
+}
 
 /// C's `page_ftl_module_init`: bring up the page FTL over the device module
 /// `flags` names.
@@ -349,21 +366,11 @@ pub unsafe extern "C" fn ffi_page_ftl_module_init(flash: *mut flash_device, flag
     }
 
     (*flash).f_op = &PAGE_FOPS;
-
-    // C's `malloc(sizeof(struct page_ftl))` plus the `memset(0)`.
-    let mut pgftl = Box::new(PageFtl::new());
-
-    let mut dev: *mut device = ptr::null_mut();
-    let err = crate::device::ffi_device_module_init(flags, &mut dev, 0);
-    if err != 0 {
-        pr_err!("initialize the device module failed");
-        // C runs `page_ftl_module_exit`, a logged no-op while `f_private` is
-        // still NULL, and leaks the page FTL. The Box releases it here.
-        return err;
-    }
-
-    pgftl.dev = dev;
-    (*flash).f_private = Box::into_raw(pgftl) as *mut c_void;
+    let pgftl = match new_page_ftl(flags) {
+        Ok(pgftl) => pgftl,
+        Err(err) => return err,
+    };
+    (*flash).f_private = Box::into_raw(pgftl).cast::<c_void>();
     (*flash).f_submodule_exit = Some(ffi_page_ftl_module_exit);
 
     0
@@ -389,24 +396,9 @@ pub unsafe extern "C" fn ffi_page_ftl_module_exit(flash: *mut flash_device) -> c
         pr_info!("page ftl doesn't exist");
         return 0;
     }
-
-    let dev = (*pgftl).dev;
-    page_core::close(pgftl);
-    drop(Box::from_raw(pgftl));
-    // C leaves the freed pointer in `f_private`, so a second `module_exit`
-    // frees it again. Clearing it makes the repeat a logged no-op.
+    // Clear the slot before dropping the state so a repeated exit is a no-op.
     (*flash).f_private = ptr::null_mut();
-
-    if dev.is_null() {
-        pr_info!("device module doesn't exist");
-        return 0;
-    }
-
-    let ret = crate::device::ffi_device_module_exit(dev);
-    if ret != 0 {
-        pr_err!("device module exit failed");
-        return ret;
-    }
+    close_installed_ftl(Box::from_raw(pgftl));
 
     0
 }

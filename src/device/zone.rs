@@ -6,9 +6,9 @@
 //! whole pages with `pread`/`pwrite` through a page-aligned bounce buffer.
 //! `erase` resets one zone and rewinds its cached write pointer.
 //!
-//! `device/zone/zone.c` is deleted, so [`DeviceOperations`] holds the logic and
-//! [`ffi_zone_device_init`] installs it through [`crate::device`]. C line
-//! numbers below are from that file before the port (456 lines).
+//! `device/zone/zone.c` is deleted, so the crate-private `DeviceBackend` trait
+//! holds the logic and the adapter installs it through [`crate::device`]. C
+//! line numbers below are from that file before the port (456 lines).
 //!
 //! # libzbd binding
 //!
@@ -77,13 +77,13 @@
 //! - A zone index past the cached array returns `-EINVAL`. C indexes
 //!   `meta->zones` unchecked (`zone.c:214`, `zone.c:358`) and `zone_close`
 //!   clears that pointer (`zone.c:387`), so a stale index dereferences `NULL`.
-//! - `ffi_zone_device_exit` clears `d_op` as well as `d_private` (through
-//!   [`device::uninstall_backend`]). C leaves `d_op` pointing at the vtable of
+//! - `ffi_zone_device_exit` clears `d_op` as well as `d_private` (through the
+//!   adapter's uninstall path). C leaves `d_op` pointing at the vtable of
 //!   the metadata it just freed (`zone.c:450-452`).
 //! - `ffi_zone_device_init` cannot report `-ENOMEM`: C returns it when its
-//!   `malloc` fails and leaves `d_op` untouched (`zone.c:419-424`), while
-//!   `install_backend` uses `Box`, which aborts on OOM. That is the behaviour
-//!   [`crate::device`] documents for `ffi_device_module_init`.
+//!   `malloc` fails and leaves `d_op` untouched (`zone.c:419-424`), while the
+//!   adapter's backend slot uses `Box`, which aborts on OOM. That is the
+//!   behaviour [`crate::device`] documents for `ffi_device_module_init`.
 //! - No lock, matching C: concurrent requests to one device are the caller's
 //!   responsibility. The `unsafe impl Sync` below records that.
 //!
@@ -101,11 +101,12 @@ use core::ptr;
 use core::slice;
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::UnsafeCell;
+use std::ffi::CStr;
 use std::io;
 
 use crate::device::{
-    device, device_request, DeviceDirection, DeviceOperations, DEVICE_NR_BUS_BITS,
-    DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE, PADDR_EMPTY,
+    device, DeviceBackend, DeviceDirection, DeviceMut, DeviceRef, Geometry, RequestToken,
+    DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
 use crate::pr_err;
 
@@ -289,11 +290,11 @@ pub struct ZoneBackend {
     state: UnsafeCell<ZoneState>,
 }
 
-// Every method touching the cell is `unsafe`, so safe code cannot race through
-// a shared `&ZoneBackend`. `UnsafeCell` would otherwise make this `!Sync`. The
-// marker states the `DeviceOperations` contract: callable from any thread, the
-// caller must not issue overlapping requests, as C's zoned backend does.
-// SAFETY: every mutating method is unsafe and the caller serializes requests.
+// Every backend method touching the cell runs through the device layer, which
+// serializes requests and leaves the caller's thread as the only owner of the
+// state. `UnsafeCell` would otherwise make this `!Sync`.
+// SAFETY: the device layer serializes requests and the caller must not issue
+// overlapping requests, as C's zoned backend does.
 unsafe impl Sync for ZoneBackend {}
 
 impl ZoneBackend {
@@ -306,17 +307,20 @@ impl ZoneBackend {
     /// C's `zone_close`: close both descriptors, then release the zone array,
     /// in that order (`zone.c:378-389`). Unopened (-1) descriptors make this
     /// idempotent.
-    ///
-    /// # Safety
-    /// No other borrow of the state cell is live.
-    unsafe fn close_state(&self) {
-        let state = &mut *self.state.get();
+    fn close_state(&self) {
+        // SAFETY: the device layer serializes calls and this is the only
+        // borrow of the state cell.
+        let state = unsafe { &mut *self.state.get() };
         if state.read_fd >= 0 {
-            zbd_close(state.read_fd);
+            // SAFETY: `read_fd` was opened by `zbd_open` and this closes it
+            // once.
+            unsafe { zbd_close(state.read_fd) };
             state.read_fd = -1;
         }
         if state.write_fd >= 0 {
-            zbd_close(state.write_fd);
+            // SAFETY: `write_fd` was opened by `zbd_open` and this closes it
+            // once.
+            unsafe { zbd_close(state.write_fd) };
             state.write_fd = -1;
         }
         state.zones = Vec::new();
@@ -324,36 +328,38 @@ impl ZoneBackend {
 
     /// C's `exception:` label of `zone_open`: close what the attempt opened,
     /// then return its error (`zone.c:109-112`).
-    ///
-    /// # Safety
-    /// No other borrow of the state cell is live.
-    unsafe fn close_after_failed_open(&self, ret: c_int) -> c_int {
+    fn close_after_failed_open(&self, ret: c_int) -> c_int {
         self.close_state();
         ret
     }
 }
 
-impl DeviceOperations for ZoneBackend {
-    /// Open the zoned block device and cache its zones. Mirrors C's
-    /// `zone_open`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn open(&self, dev: *mut device, name: *const c_char, flags: c_int) -> c_int {
-        (*dev).info.nr_bus = 1usize << DEVICE_NR_BUS_BITS;
-        (*dev).info.nr_chips = 1usize << DEVICE_NR_CHIPS_BITS;
-        (*dev).info.package.block.nr_pages = 1usize << DEVICE_NR_PAGES_BITS;
-        (*dev).info.package.block.page.size = DEVICE_PAGE_SIZE;
+impl DeviceBackend for ZoneBackend {
+    fn open(&self, dev: &mut DeviceMut<'_>, name: Option<&CStr>, flags: c_int) -> c_int {
+        dev.set_geometry(Geometry {
+            nr_bus: 1usize << DEVICE_NR_BUS_BITS,
+            nr_chips: 1usize << DEVICE_NR_CHIPS_BITS,
+            nr_blocks: 0,
+            pages_per_block: 1usize << DEVICE_NR_PAGES_BITS,
+            page_size: DEVICE_PAGE_SIZE,
+        });
 
         // C overwrites the descriptors and zone array it is about to replace
         // (`zone.c:55`, `zone.c:61`, `zone.c:93`) and leaks all three.
         self.close_state();
-        (*self.state.get()).o_flags = flags;
+        // SAFETY: the device layer serializes calls and this is the only
+        // borrow of the state cell.
+        unsafe { (*self.state.get()).o_flags = flags };
+        let name = name.map_or(ptr::null(), CStr::as_ptr);
 
-        let mut info: ZbdInfo = zeroed();
+        // SAFETY: `ZbdInfo` is a C struct whose all-zero bit pattern is valid.
+        let mut info: ZbdInfo = unsafe { zeroed() };
         {
-            let state = &mut *self.state.get();
-            state.read_fd = zbd_open(name, libc::O_RDONLY, &mut info);
+            // SAFETY: the device layer serializes calls.
+            let state = unsafe { &mut *self.state.get() };
+            // SAFETY: `zbd_open` takes a NULL or NUL terminated path and
+            // writable `ZbdInfo` storage.
+            state.read_fd = unsafe { zbd_open(name, libc::O_RDONLY, &mut info) };
             if state.read_fd < 0 {
                 // C reads `errno` before it logs (`zone.c:57`).
                 let ret = -last_errno();
@@ -362,8 +368,11 @@ impl DeviceOperations for ZoneBackend {
             }
         }
         {
-            let state = &mut *self.state.get();
-            state.write_fd = zbd_open(name, libc::O_WRONLY | libc::O_DIRECT, &mut info);
+            // SAFETY: the device layer serializes calls.
+            let state = unsafe { &mut *self.state.get() };
+            // SAFETY: `zbd_open` takes a NULL or NUL terminated path and
+            // writable `ZbdInfo` storage.
+            state.write_fd = unsafe { zbd_open(name, libc::O_WRONLY | libc::O_DIRECT, &mut info) };
             if state.write_fd < 0 {
                 let ret = -last_errno();
                 pr_err!("zone write file descriptor open failed");
@@ -372,25 +381,27 @@ impl DeviceOperations for ZoneBackend {
         }
 
         let total_size = info.nr_zones as usize * info.zone_size as usize;
-        {
-            let state = &mut *self.state.get();
-            state.total_size = total_size;
-        }
+        // SAFETY: the device layer serializes calls.
+        unsafe { (*self.state.get()).total_size = total_size };
         if flags & libc::O_CREAT != 0 {
-            let fd = (*self.state.get()).write_fd;
-            let ret = zbd_zones_operation(fd, ZBD_OP_RESET, 0, total_size as libc::off_t);
+            // SAFETY: the device layer serializes calls.
+            let fd = unsafe { (*self.state.get()).write_fd };
+            // SAFETY: `fd` was opened by `zbd_open` above.
+            let ret =
+                unsafe { zbd_zones_operation(fd, ZBD_OP_RESET, 0, total_size as libc::off_t) };
             if ret != 0 {
                 pr_err!("zone reset failed");
                 return self.close_after_failed_open(ret);
             }
         }
 
-        let page_size = (*dev).page_size();
+        let page_size = dev.page_size();
         {
-            let state = &mut *self.state.get();
+            // SAFETY: the device layer serializes calls.
+            let state = unsafe { &mut *self.state.get() };
             state.zone_size = info.zone_size;
             state.nr_zones = info.nr_zones as u64;
-            (*dev).info.package.nr_blocks = state.nr_zones as usize;
+            dev.set_nr_blocks(state.nr_zones as usize);
             if !state.zone_size.is_multiple_of(page_size as u64) {
                 pr_err!("zone size is not aligned {} bytes", page_size);
                 return self.close_after_failed_open(-libc::EINVAL);
@@ -401,34 +412,36 @@ impl DeviceOperations for ZoneBackend {
             return self.close_after_failed_open(-libc::EINVAL);
         }
 
-        let nr_zones = (*self.state.get()).nr_zones;
+        // SAFETY: the device layer serializes calls.
+        let (nr_zones, read_fd) =
+            unsafe { ((*self.state.get()).nr_zones, (*self.state.get()).read_fd) };
         let mut zones: *mut ZbdZone = ptr::null_mut();
         let mut reported: c_uint = 0;
-        let ret = zbd_list_zones(
-            (*self.state.get()).read_fd,
-            0,
-            total_size as libc::off_t,
-            ZBD_RO_ALL,
-            &mut zones,
-            &mut reported,
-        );
+        // SAFETY: `read_fd` was opened by `zbd_open` and libzbd fills the
+        // out-parameters.
+        let ret = unsafe {
+            zbd_list_zones(
+                read_fd,
+                0,
+                total_size as libc::off_t,
+                ZBD_RO_ALL,
+                &mut zones,
+                &mut reported,
+            )
+        };
+        if !zones.is_null() && (ret != 0 || u64::from(reported) != nr_zones) {
+            // SAFETY: libzbd allocated `reported` entries with `calloc`.
+            drop(unsafe { Vec::from_raw_parts(zones, reported as usize, reported as usize) });
+        }
         if ret != 0 || u64::from(reported) != nr_zones {
             pr_err!("failed to list zones, err {}", ret);
-            if !zones.is_null() {
-                // libzbd allocated `reported` entries with `calloc`: adopt them
-                // to release them, which is C's `free(meta->zones)`.
-                drop(Vec::from_raw_parts(
-                    zones,
-                    reported as usize,
-                    reported as usize,
-                ));
-            }
             return self.close_after_failed_open(-libc::EINVAL);
         }
         let zones = if zones.is_null() {
             Vec::new()
         } else {
-            Vec::from_raw_parts(zones, reported as usize, reported as usize)
+            // SAFETY: libzbd allocated `reported` entries with `calloc`.
+            unsafe { Vec::from_raw_parts(zones, reported as usize, reported as usize) }
         };
         for zone in &zones {
             if zone.type_ != ZBD_ZONE_TYPE_SWR {
@@ -436,54 +449,51 @@ impl DeviceOperations for ZoneBackend {
                 return self.close_after_failed_open(-libc::EINVAL);
             }
         }
-        (*self.state.get()).zones = zones;
+        // SAFETY: the device layer serializes calls.
+        unsafe { (*self.state.get()).zones = zones };
         0
     }
 
-    /// Write one page at the zone's write pointer. Mirrors C's `zone_write`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn write(&self, dev: *mut device, request: *mut device_request) -> isize {
-        let page_size = (*dev).page_size();
+    fn write(&self, dev: &DeviceRef<'_>, request: RequestToken) -> isize {
+        let page_size = dev.page_size();
 
-        if (*request).data.is_null() {
+        if request.data_is_null() {
             pr_err!("you do not pass the data pointer to NULL");
             return -(libc::ENODATA as isize);
         }
-        if (*request).direction() != Some(DeviceDirection::Write) {
+        if request.direction() != Some(DeviceDirection::Write) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
                 DeviceDirection::Write as c_uint,
-                (*request).flag
+                request.flag()
             );
             return -(libc::EINVAL as isize);
         }
-        if (*request).paddr.lpn == PADDR_EMPTY {
+        if request.paddr().lpn == PADDR_EMPTY {
             pr_err!("physical address is not specified...");
             return -(libc::EINVAL as isize);
         }
-        if (*request).data_len != page_size {
+        let data_len = request.data_len();
+        if data_len != page_size {
             pr_err!(
                 "data write size is must be {} (current: {})",
                 page_size,
-                (*request).data_len
+                data_len
             );
             return -(libc::EINVAL as isize);
         }
 
-        let data_len = (*request).data_len;
         let Some(mut buffer) = AlignedBuffer::new(page_size) else {
             pr_err!("buffer allocation failed");
             return -(libc::ENOMEM as isize);
         };
-        let payload = slice::from_raw_parts((*request).data as *const u8, data_len);
+        let payload = request.data().expect("data pointer checked above");
         buffer.as_mut_slice().copy_from_slice(payload);
 
-        let lpn = (*request).paddr.lpn;
-        let zone_num = (*request).paddr.block() as u64;
-        let state = &mut *self.state.get();
+        let lpn = request.paddr().lpn;
+        let zone_num = request.paddr().block() as u64;
+        // SAFETY: the device layer serializes calls.
+        let state = unsafe { &mut *self.state.get() };
         if zone_num >= state.nr_zones {
             pr_err!("invalid address value detected (lpn: {})", lpn);
             return -(libc::EINVAL as isize);
@@ -504,13 +514,17 @@ impl DeviceOperations for ZoneBackend {
             return -(libc::EINVAL as isize);
         }
 
-        let ret = zone_do_rw(
-            state.write_fd,
-            (*request).flag,
-            buffer.as_mut_ptr(),
-            data_len,
-            lpn as libc::off_t * page_size as libc::off_t,
-        );
+        // SAFETY: `state.write_fd` is open and the buffer holds `page_size`
+        // writable bytes.
+        let ret = unsafe {
+            zone_do_rw(
+                state.write_fd,
+                request.flag(),
+                buffer.as_mut_ptr(),
+                data_len,
+                lpn as libc::off_t * page_size as libc::off_t,
+            )
+        };
         if ret != page_size as isize {
             pr_err!(
                 "do io sequence failed(expected: {}, actual: {})",
@@ -521,12 +535,15 @@ impl DeviceOperations for ZoneBackend {
         }
         zone.wp += ret as u64;
         if zone.wp == zone.start + zone.len {
-            let status = zbd_zones_operation(
-                state.write_fd,
-                ZBD_OP_FINISH,
-                zone.start as libc::off_t,
-                zone.len as libc::off_t,
-            );
+            // SAFETY: `state.write_fd` is open.
+            let status = unsafe {
+                zbd_zones_operation(
+                    state.write_fd,
+                    ZBD_OP_FINISH,
+                    zone.start as libc::off_t,
+                    zone.len as libc::off_t,
+                )
+            };
             if status != 0 {
                 pr_err!(
                     "zone close failed (start:{}, len: {})",
@@ -536,50 +553,42 @@ impl DeviceOperations for ZoneBackend {
                 return status as isize;
             }
         }
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
+        request.complete();
         ret
     }
 
-    /// Read one page. Mirrors C's `zone_read`, including its fallthrough on a
-    /// non-`DEVICE_READ` flag (`zone.c:277-280`): the wrong flag reaches
-    /// `zone_do_rw`, which fails against the descriptor, and the zeroed bounce
-    /// buffer is copied out anyway (`zone.c:313`).
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn read(&self, dev: *mut device, request: *mut device_request) -> isize {
-        let page_size = (*dev).page_size();
+    fn read(&self, dev: &DeviceRef<'_>, mut request: RequestToken) -> isize {
+        let page_size = dev.page_size();
 
-        if (*request).data.is_null() {
+        if request.data_is_null() {
             pr_err!("NULL data pointer detected");
             return -(libc::ENODATA as isize);
         }
-        if (*request).direction() != Some(DeviceDirection::Read) {
+        if request.direction() != Some(DeviceDirection::Read) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
                 DeviceDirection::Read as c_uint,
-                (*request).flag
+                request.flag()
             );
         }
-        if (*request).data_len != page_size {
+        let data_len = request.data_len();
+        if data_len != page_size {
             pr_err!(
                 "data read size is must be {} (current: {})",
                 page_size,
-                (*request).data_len
+                data_len
             );
             return -(libc::EINVAL as isize);
         }
-        if (*request).paddr.lpn == PADDR_EMPTY {
+        if request.paddr().lpn == PADDR_EMPTY {
             pr_err!("physical address is not specified...");
             return -(libc::EINVAL as isize);
         }
 
-        let lpn = (*request).paddr.lpn;
-        let zone_num = (*request).paddr.block() as u64;
-        let state = &mut *self.state.get();
+        let lpn = request.paddr().lpn;
+        let zone_num = request.paddr().block() as u64;
+        // SAFETY: the device layer serializes calls.
+        let state = unsafe { &mut *self.state.get() };
         if zone_num >= state.nr_zones {
             pr_err!("invalid address value detected (lpn: {})", lpn);
             return -(libc::EINVAL as isize);
@@ -589,30 +598,29 @@ impl DeviceOperations for ZoneBackend {
             return -(libc::ENOMEM as isize);
         };
         buffer.as_mut_slice().fill(0);
-        let ret = zone_do_rw(
-            state.read_fd,
-            (*request).flag,
-            buffer.as_mut_ptr(),
-            (*request).data_len,
-            lpn as libc::off_t * page_size as libc::off_t,
-        );
-        slice::from_raw_parts_mut((*request).data as *mut u8, page_size)
+        // SAFETY: `state.read_fd` is open and the buffer holds `page_size`
+        // writable bytes.
+        let ret = unsafe {
+            zone_do_rw(
+                state.read_fd,
+                request.flag(),
+                buffer.as_mut_ptr(),
+                data_len,
+                lpn as libc::off_t * page_size as libc::off_t,
+            )
+        };
+        request
+            .data_mut()
+            .expect("data pointer checked above")
             .copy_from_slice(buffer.as_mut_slice());
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
+        request.complete();
         ret
     }
 
-    /// Erase one zone: reset it, then rewind its cached write pointer. Mirrors
-    /// C's `zone_erase`, which does not look at the request's flag.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn erase(&self, _dev: *mut device, request: *mut device_request) -> c_int {
-        let zone_num = (*request).paddr.block() as u64;
-        let state = &mut *self.state.get();
+    fn erase(&self, _dev: &DeviceRef<'_>, request: RequestToken) -> c_int {
+        let zone_num = request.paddr().block() as u64;
+        // SAFETY: the device layer serializes calls.
+        let state = unsafe { &mut *self.state.get() };
         if zone_num >= state.nr_zones {
             pr_err!("invalid address detected");
             return -libc::EINVAL;
@@ -624,30 +632,26 @@ impl DeviceOperations for ZoneBackend {
 
         let offset = state.zone_size * zone_num;
         let length = state.zone_size;
-        let ret = zbd_zones_operation(
-            state.write_fd,
-            ZBD_OP_RESET,
-            offset as libc::off_t,
-            length as libc::off_t,
-        );
+        // SAFETY: `state.write_fd` is open.
+        let ret = unsafe {
+            zbd_zones_operation(
+                state.write_fd,
+                ZBD_OP_RESET,
+                offset as libc::off_t,
+                length as libc::off_t,
+            )
+        };
         if ret != 0 {
             pr_err!("zone reset failed ({} ~ {})", offset, offset + length);
             return ret;
         }
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
+        request.complete();
         let zone = &mut state.zones[zone_num as usize];
         zone.wp = zone.start;
         0
     }
 
-    /// Close both descriptors and release the zone array. Mirrors C's
-    /// `zone_close`, which always returns 0.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn close(&self, _dev: *mut device) -> c_int {
+    fn close(&self, _dev: &mut DeviceMut<'_>) -> c_int {
         self.close_state();
         0
     }
@@ -703,19 +707,26 @@ unsafe fn zone_do_rw(
     (count - remaining) as isize
 }
 
+/// Native init routine used by the device module table.
+pub(crate) fn init_backend(dev: &mut DeviceMut<'_>, flags: u64) -> c_int {
+    let _ = flags;
+    dev.install_backend(ZoneBackend::new());
+    dev.set_submodule_exit(Some(ffi_zone_device_exit));
+    0
+}
+
 /// Init routine of the zone module, C's `zone_device_init`.
 ///
 /// # Safety
 /// `dev` is `NULL` or a live device with no backend installed yet.
 #[no_mangle]
 pub unsafe extern "C" fn ffi_zone_device_init(dev: *mut device, flags: u64) -> c_int {
-    let _ = flags;
     if dev.is_null() {
         return -libc::EINVAL;
     }
-    (*dev).install_backend(ZoneBackend::new());
-    (*dev).d_submodule_exit = Some(ffi_zone_device_exit);
-    0
+    // SAFETY: `dev` is a live device with no backend installed yet.
+    let mut board = DeviceMut::from_raw(dev);
+    init_backend(&mut board, flags)
 }
 
 /// Exit routine of the zone module, C's `zone_device_exit`.
@@ -725,7 +736,12 @@ pub unsafe extern "C" fn ffi_zone_device_init(dev: *mut device, flags: u64) -> c
 /// [`ffi_zone_device_init`].
 #[no_mangle]
 pub unsafe extern "C" fn ffi_zone_device_exit(dev: *mut device) -> c_int {
-    if dev.is_null() || (*dev).d_private.is_null() {
+    if dev.is_null() {
+        return 0;
+    }
+    // SAFETY: `dev` is `NULL` or a live device from the device module.
+    let mut board = DeviceMut::from_raw(dev);
+    if !board.has_backend() {
         return 0;
     }
     // C calls `zone_close` before freeing the metadata (`zone.c:450`), so the
@@ -734,15 +750,42 @@ pub unsafe extern "C" fn ffi_zone_device_exit(dev: *mut device) -> c_int {
     if let Some(close) = (*dev).d_op.as_ref().and_then(|ops| ops.close) {
         let _ = close(dev);
     }
-    (*dev).uninstall_backend::<ZoneBackend>();
+    board.uninstall_backend::<ZoneBackend>();
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{device_address, DeviceModule, Request};
+    use crate::device::{device_address, device_request, DeviceModule, Request};
     use core::sync::atomic::{AtomicUsize, Ordering};
+
+    fn call_write(backend: &ZoneBackend, dev: &mut device, request: &mut Request) -> isize {
+        // SAFETY: the device is live for the call and the request stays alive.
+        let board = unsafe { DeviceRef::from_raw(dev as *mut device) };
+        let token = unsafe { RequestToken::from_raw(request.as_ptr()) };
+        backend.write(&board, token)
+    }
+
+    fn call_read(backend: &ZoneBackend, dev: &mut device, request: &mut Request) -> isize {
+        // SAFETY: the device is live for the call and the request stays alive.
+        let board = unsafe { DeviceRef::from_raw(dev as *mut device) };
+        let token = unsafe { RequestToken::from_raw(request.as_ptr()) };
+        backend.read(&board, token)
+    }
+
+    fn call_erase(backend: &ZoneBackend, dev: &mut device, request: &mut Request) -> c_int {
+        // SAFETY: the device is live for the call and the request stays alive.
+        let board = unsafe { DeviceRef::from_raw(dev as *mut device) };
+        let token = unsafe { RequestToken::from_raw(request.as_ptr()) };
+        backend.erase(&board, token)
+    }
+
+    fn call_close(backend: &ZoneBackend, dev: &mut device) -> c_int {
+        // SAFETY: the device is live for the call.
+        let mut board = unsafe { DeviceMut::from_raw(dev as *mut device) };
+        backend.close(&mut board)
+    }
     use std::ffi::CString;
     use std::path::Path;
 
@@ -874,7 +917,7 @@ mod tests {
             // NULL data pointer.
             request.data = ptr::null_mut();
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::ENODATA as isize)
             );
 
@@ -882,7 +925,7 @@ mod tests {
             request.data = page.as_mut_ptr() as *mut c_void;
             request.flag = DeviceDirection::Read.into();
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
@@ -890,7 +933,7 @@ mod tests {
             request.flag = DeviceDirection::Write.into();
             request.paddr = device_address::from(PADDR_EMPTY);
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
@@ -898,7 +941,7 @@ mod tests {
             request.paddr = device_address::from(0u32);
             request.data_len = PAGE - 1;
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
@@ -906,14 +949,14 @@ mod tests {
             request.data_len = PAGE;
             request.paddr = device_address::new(0, 0, 1, 0);
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
             // A write pointer that does not match the address.
             request.paddr = device_address::from(1u32);
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
@@ -923,14 +966,14 @@ mod tests {
             state.zones.clear();
             request.paddr = device_address::from(0u32);
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
             // An unopened device fails the transfer itself.
             offline_backend(&mut dev, &backend, 1, ZONE);
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::EFAULT as isize)
             );
         }
@@ -960,12 +1003,12 @@ mod tests {
             for lpn in 0u32..2 {
                 page[..4].copy_from_slice(&lpn.to_ne_bytes());
                 request.paddr = device_address::from(lpn);
-                assert_eq!(backend.write(&mut dev, request.as_ptr()), PAGE as isize);
+                assert_eq!(call_write(&backend, &mut dev, &mut request), PAGE as isize);
             }
             // The write pointer moved, so the first page is no longer writable.
             request.paddr = device_address::from(0u32);
             assert_eq!(
-                backend.write(&mut dev, request.as_ptr()),
+                call_write(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
@@ -973,7 +1016,7 @@ mod tests {
             for lpn in 0u32..2 {
                 page.fill(0xff);
                 request.paddr = device_address::from(lpn);
-                assert_eq!(backend.read(&mut dev, request.as_ptr()), PAGE as isize);
+                assert_eq!(call_read(&backend, &mut dev, &mut request), PAGE as isize);
                 let stamp = u32::from_ne_bytes(page[..4].try_into().unwrap());
                 assert_eq!(stamp, lpn);
             }
@@ -983,10 +1026,10 @@ mod tests {
             // the loop turns into a zero byte transfer.
             page.fill(0xff);
             request.paddr = device_address::from(100u32);
-            assert_eq!(backend.read(&mut dev, request.as_ptr()), 0);
+            assert_eq!(call_read(&backend, &mut dev, &mut request), 0);
             assert!(page.iter().all(|byte| *byte == 0));
 
-            assert_eq!(backend.close(&mut dev), 0);
+            assert_eq!(call_close(&backend, &mut dev), 0);
             libc::close(fd);
             libc::unlink(path.as_ptr());
         }
@@ -1011,12 +1054,12 @@ mod tests {
             request.end_rq = None;
 
             request.paddr = device_address::from(0u32);
-            assert_eq!(backend.write(&mut dev, request.as_ptr()), PAGE as isize);
+            assert_eq!(call_write(&backend, &mut dev, &mut request), PAGE as isize);
             // The scratch file is not a zoned device, so libzbd refuses the
             // finish and the port returns that status. C returns the byte
             // count here (`zone.c:232-240`).
             request.paddr = device_address::from(1u32);
-            assert_eq!(backend.write(&mut dev, request.as_ptr()), -1);
+            assert_eq!(call_write(&backend, &mut dev, &mut request), -1);
             let state = &*backend.state.get();
             assert_eq!(state.zones[0].wp, 2 * PAGE as u64);
 
@@ -1042,7 +1085,7 @@ mod tests {
             request.data = ptr::null_mut();
             request.flag = DeviceDirection::Read.into();
             assert_eq!(
-                backend.read(&mut dev, request.as_ptr()),
+                call_read(&backend, &mut dev, &mut request),
                 -(libc::ENODATA as isize)
             );
 
@@ -1050,7 +1093,7 @@ mod tests {
             request.data = page.as_mut_ptr() as *mut c_void;
             request.data_len = PAGE - 1;
             assert_eq!(
-                backend.read(&mut dev, request.as_ptr()),
+                call_read(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
@@ -1058,14 +1101,14 @@ mod tests {
             request.data_len = PAGE;
             request.paddr = device_address::from(PADDR_EMPTY);
             assert_eq!(
-                backend.read(&mut dev, request.as_ptr()),
+                call_read(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
             // A zone number past the device.
             request.paddr = device_address::new(0, 0, 1, 0);
             assert_eq!(
-                backend.read(&mut dev, request.as_ptr()),
+                call_read(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
@@ -1076,7 +1119,7 @@ mod tests {
             request.paddr = device_address::from(0u32);
             request.flag = DeviceDirection::Write.into();
             assert_eq!(
-                backend.read(&mut dev, request.as_ptr()),
+                call_read(&backend, &mut dev, &mut request),
                 -(libc::EBADF as isize)
             );
             assert!(page.iter().all(|byte| *byte == 0));
@@ -1085,14 +1128,14 @@ mod tests {
             // before it reaches the descriptor.
             request.flag = DeviceDirection::Erase.into();
             assert_eq!(
-                backend.read(&mut dev, request.as_ptr()),
+                call_read(&backend, &mut dev, &mut request),
                 -(libc::EINVAL as isize)
             );
 
             // A correct request against an unopened device fails the same way.
             request.flag = DeviceDirection::Read.into();
             assert_eq!(
-                backend.read(&mut dev, request.as_ptr()),
+                call_read(&backend, &mut dev, &mut request),
                 -(libc::EBADF as isize)
             );
         }
@@ -1107,7 +1150,7 @@ mod tests {
             let mut request = Request::new().expect("allocate a request");
             request.flag = DeviceDirection::Erase.into();
             request.paddr = device_address::new(0, 0, 1, 0);
-            assert_eq!(backend.erase(&mut dev, request.as_ptr()), -libc::EINVAL);
+            assert_eq!(call_erase(&backend, &mut dev, &mut request), -libc::EINVAL);
 
             // A stale index with no cached zone array.
             {
@@ -1115,11 +1158,11 @@ mod tests {
                 state.zones.clear();
             }
             request.paddr = device_address::new(0, 0, 0, 0);
-            assert_eq!(backend.erase(&mut dev, request.as_ptr()), -libc::EINVAL);
+            assert_eq!(call_erase(&backend, &mut dev, &mut request), -libc::EINVAL);
 
             // libzbd refuses the reset on an unopened device and returns -1.
             offline_backend(&mut dev, &backend, 1, ZONE);
-            assert_eq!(backend.erase(&mut dev, request.as_ptr()), -1);
+            assert_eq!(call_erase(&backend, &mut dev, &mut request), -1);
         }
     }
 
@@ -1136,7 +1179,7 @@ mod tests {
                 state.write_fd = fd;
             }
 
-            assert_eq!(backend.close(&mut dev), 0);
+            assert_eq!(call_close(&backend, &mut dev), 0);
             let state = &*backend.state.get();
             assert_eq!(state.read_fd, -1);
             assert_eq!(state.write_fd, -1);
@@ -1144,7 +1187,7 @@ mod tests {
             // `zbd_close` only closes a descriptor libzbd opened (`zbd.c`), so
             // this one is still open and the second close is a no-op.
             assert_eq!(libc::fcntl(fd, libc::F_GETFD), 0);
-            assert_eq!(backend.close(&mut dev), 0);
+            assert_eq!(call_close(&backend, &mut dev), 0);
 
             libc::close(fd);
             libc::unlink(path.as_ptr());

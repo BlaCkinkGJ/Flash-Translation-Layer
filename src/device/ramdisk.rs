@@ -3,8 +3,8 @@
 //! [`Ramdisk`] is an in-memory flash store: a page is written at most once
 //! between erases, and an erase zeroes a whole segment. This is the default
 //! backend and the one the C tests exercise. `ramdisk.c` is gone (Task 16a),
-//! so [`DeviceOperations`] holds the logic and `ffi_ramdisk_device_init`
-//! installs it through the shared machinery in [`crate::device`].
+//! so `DeviceBackend` holds the logic and the adapter's native init installs
+//! it through the shared machinery in [`crate::device`].
 //!
 //! Deliberate deviations from the deleted C original:
 //!
@@ -31,16 +31,15 @@
 //! - C's ramdisk has no locking and neither does this port: the caller must not
 //!   issue overlapping requests. The `unsafe impl Sync` records that contract.
 
-use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::mem::size_of;
-use core::ptr;
-use core::slice;
+use core::ffi::{c_int, c_uint};
 use std::cell::UnsafeCell;
+use std::ffi::CStr;
 
 use crate::bits;
 use crate::device::{
-    device, device_address, device_request, DeviceDirection, DeviceOperations, DEVICE_NR_BUS_BITS,
-    DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE, PADDR_EMPTY,
+    device, device_address, DeviceBackend, DeviceDirection, DeviceMut, DeviceRef, Geometry,
+    RequestToken, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE,
+    PADDR_EMPTY,
 };
 use crate::{pr_err, pr_info};
 
@@ -50,18 +49,17 @@ const RAMDISK_NR_BLOCKS: usize = 64;
 
 /// In-memory flash store, the Rust form of C's `struct ramdisk`.
 ///
-/// The buffers are `UnsafeCell` because [`DeviceOperations`] hands out `&self`
+/// The buffers are `UnsafeCell` because the backend trait hands out `&self`
 /// and the state mutates in place. No lock, matching C.
 pub struct Ramdisk {
     buffer: UnsafeCell<Vec<u8>>,
     is_used: UnsafeCell<Vec<u64>>,
 }
 
-// Every method touching the cells is `unsafe`, so safe code cannot race through
-// a shared `&Ramdisk`. The marker records the `DeviceOperations` contract:
-// callable from any thread, caller serializes requests, as in C. `UnsafeCell`
-// is what would otherwise make this `!Sync`.
-// SAFETY: every mutating method is unsafe and the caller serializes requests.
+// The backend trait methods take `&self` and use `UnsafeCell` for the two
+// buffers. The device layer serializes requests on the backend, as C's
+// contract does, so the marker records that caller contract.
+// SAFETY: the device layer serializes requests and no lock is inside Ramdisk.
 unsafe impl Sync for Ramdisk {}
 
 impl Ramdisk {
@@ -74,82 +72,73 @@ impl Ramdisk {
     }
 }
 
-impl DeviceOperations for Ramdisk {
-    /// Allocate the flash geometry, the page store, the used bitmap and the bad
-    /// segment bitmap. Mirrors C's `ramdisk_open`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn open(&self, dev: *mut device, _name: *const c_char, _flags: c_int) -> c_int {
-        (*dev).info.nr_bus = 1usize << DEVICE_NR_BUS_BITS;
-        (*dev).info.nr_chips = 1usize << DEVICE_NR_CHIPS_BITS;
-        (*dev).info.package.nr_blocks = RAMDISK_NR_BLOCKS;
-        (*dev).info.package.block.nr_pages = 1usize << DEVICE_NR_PAGES_BITS;
-        (*dev).info.package.block.page.size = DEVICE_PAGE_SIZE;
+impl DeviceBackend for Ramdisk {
+    fn open(&self, dev: &mut DeviceMut<'_>, _name: Option<&CStr>, _flags: c_int) -> c_int {
+        dev.set_geometry(Geometry {
+            nr_bus: 1usize << DEVICE_NR_BUS_BITS,
+            nr_chips: 1usize << DEVICE_NR_CHIPS_BITS,
+            nr_blocks: RAMDISK_NR_BLOCKS,
+            pages_per_block: 1usize << DEVICE_NR_PAGES_BITS,
+            page_size: DEVICE_PAGE_SIZE,
+        });
 
-        let size = (*dev).total_size();
+        let size = dev.total_size();
         let total_pages = size / DEVICE_PAGE_SIZE;
         let buffer = vec![0u8; size];
         let is_used = vec![0u64; total_pages.div_ceil(bits::BITS_PER_UINT64)];
 
-        let nr_segments = (*dev).nr_segments();
-        // C leaks the previous bitmap on a re-open. Release it like close does.
-        if !(*dev).badseg_bitmap.is_null() {
-            libc::free((*dev).badseg_bitmap as *mut c_void);
-            (*dev).badseg_bitmap = ptr::null_mut();
-        }
-        let badseg = libc::calloc(
-            nr_segments.div_ceil(bits::BITS_PER_UINT64),
-            size_of::<u64>(),
-        ) as *mut u64;
-        if badseg.is_null() {
+        if !dev.allocate_badseg_bitmap() {
             pr_err!("memory allocation failed");
             return -libc::ENOMEM;
         }
 
-        *self.buffer.get() = buffer;
-        *self.is_used.get() = is_used;
-        (*dev).badseg_bitmap = badseg;
+        // SAFETY: the backend call owns `&self` exclusively through the device
+        // layer's request serialization contract.
+        unsafe {
+            *self.buffer.get() = buffer;
+            *self.is_used.get() = is_used;
+        }
 
         pr_info!("ramdisk generated (size: {} bytes)", size);
         0
     }
 
-    /// Write one page. Rejects an overwrite of a page written since the last
-    /// erase. Mirrors C's `ramdisk_write`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn write(&self, dev: *mut device, request: *mut device_request) -> isize {
-        if (*request).data.is_null() {
+    fn write(&self, dev: &DeviceRef<'_>, request: RequestToken) -> isize {
+        if request.data_is_null() {
             pr_err!("you do not pass the data pointer to NULL");
             return -(libc::ENODATA as isize);
         }
-        if (*request).direction() != Some(DeviceDirection::Write) {
+        if request.direction() != Some(DeviceDirection::Write) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
                 DeviceDirection::Write as c_uint,
-                (*request).flag
+                request.flag()
             );
             return -(libc::EINVAL as isize);
         }
-        if (*request).paddr.lpn == PADDR_EMPTY {
+        if request.paddr().lpn == PADDR_EMPTY {
             pr_err!("physical address is not specified...");
             return -(libc::EINVAL as isize);
         }
-        let page_size = (*dev).page_size();
-        if (*request).data_len != page_size {
+        let page_size = dev.page_size();
+        let data_len = request.data_len();
+        if data_len != page_size {
             pr_err!(
                 "data write size is must be {} (current: {})",
                 page_size,
-                (*request).data_len
+                data_len
             );
             return -(libc::EINVAL as isize);
         }
 
-        let lpn = (*request).paddr.lpn as usize;
-        let is_used = &mut *self.is_used.get();
+        let lpn = request.paddr().lpn as usize;
+        // SAFETY: the device layer serializes calls and the two cells are
+        // distinct fields.
+        let (is_used, buffer) = unsafe {
+            let is_used = &mut *self.is_used.get();
+            let buffer = &mut *self.buffer.get();
+            (is_used, buffer)
+        };
         if bits::get_bit(is_used, lpn as u64) {
             pr_err!("you overwrite the already written page");
             return -(libc::EINVAL as isize);
@@ -157,114 +146,102 @@ impl DeviceOperations for Ramdisk {
         bits::set_bit(is_used, lpn as u64);
 
         let start = lpn * page_size;
-        let data_len = (*request).data_len;
-        let src = slice::from_raw_parts((*request).data as *const u8, data_len);
-        let buffer = &mut *self.buffer.get();
+        let src = request.data().expect("data pointer checked above");
         buffer[start..start + data_len].copy_from_slice(src);
 
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
+        request.complete();
         data_len as isize
     }
 
-    /// Read one page, zeroed for a page never written since the last erase.
-    /// Mirrors C's `ramdisk_read`, which does not consult the used bitmap.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn read(&self, dev: *mut device, request: *mut device_request) -> isize {
-        if (*request).data.is_null() {
+    fn read(&self, dev: &DeviceRef<'_>, mut request: RequestToken) -> isize {
+        if request.data_is_null() {
             pr_err!("you do not pass the data pointer to NULL");
             return -(libc::ENODATA as isize);
         }
-        if (*request).direction() != Some(DeviceDirection::Read) {
+        if request.direction() != Some(DeviceDirection::Read) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
                 DeviceDirection::Read as c_uint,
-                (*request).flag
+                request.flag()
             );
             return -(libc::EINVAL as isize);
         }
-        let page_size = (*dev).page_size();
-        if (*request).data_len != page_size {
+        let page_size = dev.page_size();
+        let data_len = request.data_len();
+        if data_len != page_size {
             pr_err!(
                 "data read size is must be {} (current: {})",
                 page_size,
-                (*request).data_len
+                data_len
             );
             return -(libc::EINVAL as isize);
         }
-        if (*request).paddr.lpn == PADDR_EMPTY {
+        if request.paddr().lpn == PADDR_EMPTY {
             pr_err!("physical address is not specified...");
             return -(libc::EINVAL as isize);
         }
 
-        let lpn = (*request).paddr.lpn as usize;
-        let data_len = (*request).data_len;
+        let lpn = request.paddr().lpn as usize;
         let start = lpn * page_size;
-        let buffer = &*self.buffer.get();
-        let dst = slice::from_raw_parts_mut((*request).data as *mut u8, data_len);
+        // SAFETY: the device layer serializes calls on the backend.
+        let buffer = unsafe { &*self.buffer.get() };
+        let dst = request.data_mut().expect("data pointer checked above");
         dst.copy_from_slice(&buffer[start..start + data_len]);
 
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
+        request.complete();
         data_len as isize
     }
 
-    /// Erase one segment. Zero its pages and clear their used bits. Mirrors C's
-    /// `ramdisk_erase`, including its `uint16_t` truncation of the block
-    /// number.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn erase(&self, dev: *mut device, request: *mut device_request) -> c_int {
-        if (*request).direction() != Some(DeviceDirection::Erase) {
+    fn erase(&self, dev: &DeviceRef<'_>, request: RequestToken) -> c_int {
+        if request.direction() != Some(DeviceDirection::Erase) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
                 DeviceDirection::Erase as c_uint,
-                (*request).flag
+                request.flag()
             );
             return -libc::EINVAL;
         }
 
         // C reads `request->paddr.format.block` through a uint16_t.
-        let segnum = (*request).paddr.block() & 0xffff;
-        let page_size = (*dev).page_size();
-        let nr_pages = (*dev).pages_per_segment();
+        let segnum = request.paddr().block() & 0xffff;
+        let page_size = dev.page_size();
+        let nr_pages = dev.pages_per_segment();
         let start_lpn = device_address::new(0, 0, segnum, 0).lpn;
 
-        let is_used = &mut *self.is_used.get();
-        let buffer = &mut *self.buffer.get();
+        // SAFETY: the device layer serializes calls and the two cells are
+        // distinct fields.
+        let (is_used, buffer) = unsafe {
+            let is_used = &mut *self.is_used.get();
+            let buffer = &mut *self.buffer.get();
+            (is_used, buffer)
+        };
         for lpn in start_lpn..start_lpn + nr_pages as u32 {
             let start = lpn as usize * page_size;
             buffer[start..start + page_size].fill(0);
             bits::reset_bit(is_used, lpn as u64);
         }
 
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
+        request.complete();
         0
     }
 
-    /// Release the flash store and the bad segment bitmap. Mirrors C's
-    /// `ramdisk_close`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn close(&self, dev: *mut device) -> c_int {
-        if !(*dev).badseg_bitmap.is_null() {
-            libc::free((*dev).badseg_bitmap as *mut c_void);
-            (*dev).badseg_bitmap = ptr::null_mut();
+    fn close(&self, dev: &mut DeviceMut<'_>) -> c_int {
+        dev.release_badseg_bitmap();
+        // SAFETY: the device layer serializes calls on the backend.
+        unsafe {
+            *self.buffer.get() = Vec::new();
+            *self.is_used.get() = Vec::new();
         }
-        *self.buffer.get() = Vec::new();
-        *self.is_used.get() = Vec::new();
         0
     }
+}
+
+/// Native backend init, used by the device module table.
+pub(crate) fn init_backend(dev: &mut DeviceMut<'_>, flags: u64) -> c_int {
+    let _ = flags;
+    dev.install_backend(Ramdisk::new());
+    dev.set_submodule_exit(Some(ffi_ramdisk_device_exit));
+    0
 }
 
 /// Close the ramdisk, mirroring C's `ramdisk_close`.
@@ -290,13 +267,12 @@ pub unsafe extern "C" fn ffi_ramdisk_close(dev: *mut device) -> c_int {
 /// `dev` is `NULL` or a live device with no backend installed yet.
 #[no_mangle]
 pub unsafe extern "C" fn ffi_ramdisk_device_init(dev: *mut device, flags: u64) -> c_int {
-    let _ = flags;
     if dev.is_null() {
         return -libc::EINVAL;
     }
-    (*dev).install_backend(Ramdisk::new());
-    (*dev).d_submodule_exit = Some(ffi_ramdisk_device_exit);
-    0
+    // SAFETY: `dev` is a live device with no backend installed yet.
+    let mut board = DeviceMut::from_raw(dev);
+    init_backend(&mut board, flags)
 }
 
 /// Deallocate the ramdisk backend, mirroring C's `ramdisk_device_exit`.
@@ -306,18 +282,25 @@ pub unsafe extern "C" fn ffi_ramdisk_device_init(dev: *mut device, flags: u64) -
 /// [`ffi_ramdisk_device_init`].
 #[no_mangle]
 pub unsafe extern "C" fn ffi_ramdisk_device_exit(dev: *mut device) -> c_int {
-    if dev.is_null() || (*dev).d_private.is_null() {
+    if dev.is_null() {
+        return 0;
+    }
+    // SAFETY: `dev` is a live device from the device module.
+    let mut board = DeviceMut::from_raw(dev);
+    if !board.has_backend() {
         return 0;
     }
     let _ = ffi_ramdisk_close(dev);
-    (*dev).uninstall_backend::<Ramdisk>();
+    board.uninstall_backend::<Ramdisk>();
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{DeviceModule, Request};
+    use crate::device::{device_request, DeviceModule, Request};
+    use core::ffi::c_void;
+    use core::ptr;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     fn init_device() -> *mut device {
@@ -619,7 +602,8 @@ mod tests {
         unsafe {
             let mut dev = zeroed_device();
             let ramdisk = Ramdisk::new();
-            assert_eq!(ramdisk.open(&mut dev, ptr::null(), 0), 0);
+            let mut board = DeviceMut::from_raw(&mut dev as *mut device);
+            assert_eq!(ramdisk.open(&mut board, None, 0), 0);
 
             let mut request = Request::new().expect("allocate a request");
             let mut page = vec![0u8; dev.page_size()];
@@ -628,7 +612,8 @@ mod tests {
             request.flag = DeviceDirection::Write.into();
             request.data = page.as_mut_ptr() as *mut c_void;
             request.end_rq = None;
-            ramdisk.write(&mut dev, request.as_ptr());
+            let token = RequestToken::from_raw(request.as_ptr());
+            ramdisk.write(&board.as_ref(), token);
         }
     }
 }

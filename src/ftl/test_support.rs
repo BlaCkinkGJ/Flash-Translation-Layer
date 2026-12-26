@@ -18,14 +18,13 @@ use core::sync::atomic::Ordering;
 use std::io;
 
 use crate::bits;
-use crate::device::ramdisk;
 use crate::device::{
-    device, device_address, device_operations, device_request, DeviceDirection, DeviceModule,
-    Request, DEVICE_PAGE_SIZE, PADDR_EMPTY,
+    device, device_address, device_operations, device_request, DeviceDirection, DeviceHandle,
+    DeviceModule, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
 use crate::ftl::page_read;
 use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlSegment};
+use crate::ftl::{PageFtl, PageFtlSegment, PageRequest};
 
 /// `u64` words reserved for one segment's `use_bits` bitmap. C sizes it with
 /// `BITS_TO_UINT64_ALIGN(pages_per_segment)`, and this is comfortably past it
@@ -48,28 +47,33 @@ impl Fixture {
     pub fn new(nr_segments: usize, pages_per_segment: usize) -> Self {
         assert!(nr_segments > 0 && pages_per_segment > 0);
 
-        let mut dev: *mut device = ptr::null_mut();
+        let mut dev =
+            DeviceHandle::init_module(DeviceModule::Ramdisk as u64, 0).expect("module init");
+        assert_eq!(
+            dev.open(None, libc::O_CREAT | libc::O_RDWR),
+            Ok(()),
+            "ramdisk open"
+        );
+        let dev_ptr = dev.raw_ptr();
         unsafe {
-            assert_eq!(
-                crate::device::ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0),
-                0
-            );
-            assert_eq!(open_device(dev), 0);
-            (*dev).info.nr_bus = 1;
-            (*dev).info.nr_chips = 1;
-            (*dev).info.package.nr_blocks = nr_segments;
-            (*dev).info.package.block.nr_pages = pages_per_segment;
+            (*dev_ptr).info.nr_bus = 1;
+            (*dev_ptr).info.nr_chips = 1;
+            (*dev_ptr).info.package.nr_blocks = nr_segments;
+            (*dev_ptr).info.package.block.nr_pages = pages_per_segment;
         }
 
         let mut pgftl = Box::new(PageFtl::new());
-        pgftl.dev = dev;
+        pgftl.install_device(dev);
         pgftl.trans_map = vec![PADDR_EMPTY; nr_segments * pages_per_segment + 1];
         pgftl.segments = (0..nr_segments)
             .map(|_| PageFtlSegment::new(vec![0u64; WORDS_PER_SEGMENT], pages_per_segment as i32))
             .collect();
         pgftl.gc_seg_bits = vec![0u64; nr_segments.div_ceil(64)];
 
-        Fixture { dev, pgftl }
+        Fixture {
+            dev: dev_ptr,
+            pgftl,
+        }
     }
 
     /// The raw pointer to segment `segnum`, for identity assertions against
@@ -204,35 +208,6 @@ pub unsafe extern "C" fn failing_open(
     -libc::EIO
 }
 
-/// Open the ramdisk through its `dev->d_op` entry, the way C's test does.
-///
-/// # Safety
-/// `dev` is a live device with the ramdisk backend installed.
-unsafe fn open_device(dev: *mut device) -> c_int {
-    let open = (*(*dev).d_op).open.expect("ramdisk vtable has open");
-    open(dev, ptr::null(), libc::O_CREAT | libc::O_RDWR)
-}
-
-/// Read through the device's `dev->d_op` entry. Returns the operation's value.
-///
-/// # Safety
-/// `dev` is a live device with the ramdisk backend installed, and `request` is
-/// a live request whose buffer stays valid for the call.
-unsafe fn dev_read(dev: *mut device, request: *mut device_request) -> isize {
-    let read = (*(*dev).d_op).read.expect("ramdisk vtable has read");
-    read(dev, request)
-}
-
-/// Write through the device's `dev->d_op` entry. Returns the operation's value.
-///
-/// # Safety
-/// `dev` is a live device with the ramdisk backend installed, and `request` is
-/// a live request whose buffer stays valid for the call.
-unsafe fn dev_write(dev: *mut device, request: *mut device_request) -> isize {
-    let write = (*(*dev).d_op).write.expect("ramdisk vtable has write");
-    write(dev, request)
-}
-
 /// A ramdisk device plus an unopened [`PageFtl`], for the `page_core`
 /// lifecycle tests.
 ///
@@ -264,23 +239,25 @@ impl CoreFixture {
     pub fn new(nr_segments: usize, pages_per_segment: usize) -> Self {
         assert!(nr_segments > 0 && pages_per_segment > 0);
 
-        let mut dev: *mut device = ptr::null_mut();
+        let mut dev =
+            DeviceHandle::init_module(DeviceModule::Ramdisk as u64, 0).expect("module init");
+        assert_eq!(
+            dev.open(None, libc::O_CREAT | libc::O_RDWR),
+            Ok(()),
+            "ramdisk open"
+        );
+        let dev_ptr = dev.raw_ptr();
         unsafe {
-            assert_eq!(
-                crate::device::ffi_device_module_init(DeviceModule::Ramdisk as u64, &mut dev, 0),
-                0
-            );
-            assert_eq!(open_device(dev), 0);
-            (*dev).info.nr_bus = 1;
-            (*dev).info.nr_chips = 1;
-            (*dev).info.package.nr_blocks = nr_segments;
-            (*dev).info.package.block.nr_pages = pages_per_segment;
+            (*dev_ptr).info.nr_bus = 1;
+            (*dev_ptr).info.nr_chips = 1;
+            (*dev_ptr).info.package.nr_blocks = nr_segments;
+            (*dev_ptr).info.package.block.nr_pages = pages_per_segment;
         }
 
         let mut pgftl = Box::new(PageFtl::new());
-        pgftl.dev = dev;
+        pgftl.install_device(dev);
 
-        let saved_ops = unsafe { (*dev).d_op };
+        let saved_ops = unsafe { (*dev_ptr).d_op };
         let real = unsafe { &*saved_ops };
         let ops = Box::into_raw(Box::new(device_operations {
             open: Some(keep_geometry_open),
@@ -289,10 +266,10 @@ impl CoreFixture {
             erase: real.erase,
             close: real.close,
         }));
-        unsafe { (*dev).d_op = ops };
+        unsafe { (*dev_ptr).d_op = ops };
 
         CoreFixture {
-            dev,
+            dev: dev_ptr,
             pgftl,
             ops,
             saved_ops,
@@ -343,72 +320,42 @@ impl Drop for CoreFixture {
                 let _ = crate::ftl::page_core::close(ptr::addr_of_mut!(*self.pgftl));
             }
             (*self.dev).d_op = self.saved_ops;
-            assert_eq!(ramdisk::ffi_ramdisk_close(self.dev), 0);
-            assert_eq!(crate::device::ffi_device_module_exit(self.dev), 0);
             drop(Box::from_raw(self.ops));
         }
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        unsafe {
-            assert_eq!(ramdisk::ffi_ramdisk_close(self.dev), 0);
-            assert_eq!(crate::device::ffi_device_module_exit(self.dev), 0);
-        }
+        // Dropping `pgftl` drops its owned `DeviceHandle`, which runs the
+        // ramdisk exit and releases the device allocation.
     }
 }
 
 /// Write `data.len()` bytes at absolute byte `sector` through
 /// [`page_write::write_page`].
 pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<usize> {
-    let mut request = Request::new().expect("allocate a request");
-    request.flag = DeviceDirection::Write.into();
-    request.sector = sector;
-    request.data_len = data.len();
-    request.data = data.as_mut_ptr() as *mut core::ffi::c_void;
-    request.end_rq = None;
+    let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
     page_write::write_page(&mut f.pgftl, &mut request)
 }
 
 /// Read `buf.len()` bytes at absolute byte `sector` through the read path.
 pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usize> {
-    let mut request = Request::new().expect("allocate a request");
-    request.flag = DeviceDirection::Read.into();
-    request.sector = sector;
-    request.data_len = buf.len();
-    request.data = buf.as_mut_ptr() as *mut core::ffi::c_void;
+    let mut request = PageRequest::new(DeviceDirection::Read, sector, buf);
     page_read::read_page(&mut f.pgftl, &mut request)
 }
 
 /// Read physical page `ppn` straight from the device.
 pub fn read_physical_page(f: &mut Fixture, ppn: u32, buf: &mut [u8]) {
-    let request = physical_request(DeviceDirection::Read, ppn, buf);
-    unsafe {
-        assert_eq!(dev_read(f.dev, request.as_ptr()), DEVICE_PAGE_SIZE as isize);
-    }
+    assert_eq!(buf.len(), DEVICE_PAGE_SIZE);
+    f.pgftl
+        .dev()
+        .read_page(device_address::from(ppn), buf)
+        .expect("physical page read");
 }
 
 /// Program physical page `ppn` straight on the device, behind the FTL's back.
 /// The ramdisk refuses to write a page twice, so this is how a test makes a
 /// later FTL write to that page fail.
 pub fn write_physical_page(f: &mut Fixture, ppn: u32, buf: &mut [u8]) {
-    let request = physical_request(DeviceDirection::Write, ppn, buf);
-    unsafe {
-        assert_eq!(
-            dev_write(f.dev, request.as_ptr()),
-            DEVICE_PAGE_SIZE as isize
-        );
-    }
-}
-
-fn physical_request(direction: DeviceDirection, ppn: u32, buf: &mut [u8]) -> Request {
     assert_eq!(buf.len(), DEVICE_PAGE_SIZE);
-    let mut request = Request::new().expect("allocate a request");
-    request.flag = direction.into();
-    request.paddr = device_address::from(ppn);
-    request.data_len = DEVICE_PAGE_SIZE;
-    request.data = buf.as_mut_ptr() as *mut core::ffi::c_void;
-    request.end_rq = None;
-    request
+    f.pgftl
+        .dev()
+        .write_page(device_address::from(ppn), buf)
+        .expect("physical page write");
 }

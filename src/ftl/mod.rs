@@ -55,10 +55,12 @@
 //!   [`crate::bits::find_first_zero_bit`], which clamps to `size` and returns
 //!   `BITS_NOT_FOUND`, so it warns and retries the next segment and never
 //!   allocates at or past `pages_per_segment`.
-//! - Rust owns the caller's request through [`crate::device::Request`], so
-//!   `read_page` borrows and never frees it. C's `page_ftl_read` frees it on
-//!   the zero-fill (`page-read.c:85`) and success (`:135`) paths, which
-//!   `ffi_page_ftl_read` reproduces.
+//! - The C ABI decodes the caller's `device_request` into a native
+//!   [`PageRequest`], and `ffi_page_ftl_read` frees the raw request on the
+//!   same zero-fill (`page-read.c:85`) and success (`:135`) paths C does.
+//!   `read_page` borrows the [`PageRequest`] and never frees a C allocation.
+//!   Each device I/O goes through the adapter's `DeviceHandle`, which owns one
+//!   internal C-layout request until completion and then drops it.
 //! - `read_page` takes `&mut PageFtl`, replacing C's
 //!   `pthread_mutex_lock(&pgftl->mutex)` around the `trans_map` read
 //!   (`page-read.c:76-78`).
@@ -71,31 +73,34 @@
 //!   flag on error, so it can never observe a stale one.
 //! - A negative `d_op->read` made C leak the scratch page buffer and internal
 //!   read request, because it nulls both locals before the cleanup label
-//!   (`page-read.c:121-127`). The port reclaims both.
+//!   (`page-read.c:121-127`). The port's `Vec` and `DeviceHandle` drop both.
 //! - The read path's scratch buffer is a `vec!`, which aborts on out of memory
 //!   like the rest of the port, so C's `-ENOMEM` from the page `malloc`
-//!   (`page-read.c:98-102`) has no equivalent. The internal request allocation
-//!   keeps `-ENOMEM`.
+//!   (`page-read.c:98-102`) has no equivalent. The adapter's internal request
+//!   allocation reports `-ENOMEM` when `ffi_device_alloc_request` fails.
 //! - `ffi_page_ftl_read` returns `-EINVAL` for a `NULL` FTL or request, where
 //!   C dereferences them (`page-read.c:71-74`).
-//! - The write path's device write uses an internal request, not the caller's.
-//!   C hands the caller's request to `d_op->write`, and `page_ftl_write_end_rq`
-//!   frees it and the scratch page (`page-write.c:59-63`, `:213-218`, `:220`).
-//!   `write_page` borrows the caller's request, `write_end_rq` returns the
-//!   buffer to the worker and frees the internal request, and
-//!   `ffi_page_ftl_write` frees the caller's on success.
+//! - The write path's device write uses an internal request owned by
+//!   `DeviceHandle`, not the caller's. C hands the caller's request to
+//!   `d_op->write`, and `page_ftl_write_end_rq` frees it and the scratch page
+//!   (`page-write.c:59-63`, `:213-218`, `:220`). `write_page` borrows a native
+//!   [`PageRequest`], the synchronous adapter write waits for completion and
+//!   drops its internal request, and `ffi_page_ftl_write` frees the caller's
+//!   request on success.
 //! - The write path replaces C's three `pthread_mutex_lock` regions with the
 //!   `&mut PageFtl` borrow: free page allocation, `is_exist` probe and metadata
 //!   update (`page-write.c:187-189`, `:201-203`, `:226-228`).
 //! - The write path drops C's per-call `malloc`/`free` of the page buffer
 //!   (`page-write.c:195-199`, `:61`). A per-worker thread-local holds one page
-//!   buffer that `write_end_rq` returns, so a partial write allocates no buffer
-//!   after the first call. The first `vec!` allocation aborts on out of memory.
-//!   the internal request keeps `-ENOMEM`.
+//!   buffer that `write_page` returns after the synchronous device write, so a
+//!   partial write allocates no buffer after the first call. The first `vec!`
+//!   allocation aborts on out of memory. The adapter's internal request keeps
+//!   `-ENOMEM` when its allocation fails.
 //! - C leaks the page buffer when the device write fails and the read request
 //!   when the read-for-overwrite fails (`page-write.c:100-103`, `:220-225`),
 //!   since the caller only frees its own request (`page-interface.c:140-144`).
-//!   `page_write` returns the buffer and reclaims the read request.
+//!   `write_page` returns the buffer and `DeviceHandle` drops its internal
+//!   request on every path.
 //! - `write_page` keeps C's collapse of every read-for-overwrite failure to
 //!   `-EFAULT` (`page-write.c:99-103`) and its `-ENOMEM` for the request
 //!   allocation that fails first (`:91-94`).
@@ -134,8 +139,9 @@
 //!   `:198-202`).
 //! - C returns the erase's value verbatim and leaks the request when the
 //!   backend fails without running the completion callback (`page-gc.c:97-101`).
-//!   `segment_erase` reclaims the request and reports `EIO` for a non-negative
-//!   failure, keeping the negated errno for a negative one.
+//!   `segment_erase` calls `DeviceHandle::erase_segment`, which owns and drops
+//!   the request, and reports `EIO` for a non-negative failure, keeping the
+//!   negated errno for a negative one.
 //! - `segment_data_init` is C's `page_ftl_segment_data_init` (`page-core.c:110`).
 //!   It returns `()` because C returns 0 unconditionally, so the error branch C
 //!   checks at `page-gc.c:285-288` cannot be taken.
@@ -257,8 +263,8 @@
 //!   `-EINVAL` before the splice, and the write interface reports its
 //!   accumulated count, which is 0 for the first chunk.
 //! - C leaks the ioctl request on its unknown command branch
-//!   (`page-interface.c:320-322`). `page_ftl_ioctl_interface` owns the request
-//!   through [`crate::device::Request`], which reclaims it there.
+//!   (`page-interface.c:320-322`). `page_ftl_ioctl_interface` decodes it into a
+//!   [`PageRequest`] and drops the C allocation on every branch.
 //! - `ffi_flash_write` and `ffi_flash_read` have no C counterpart: they drive
 //!   `flash->f_op` for Rust callers, which C callers reach themselves
 //!   (`integration-test.c:95`, `benchmark.c:646`). A `NULL` handle, a handle
@@ -275,12 +281,11 @@
 //!   C's reader spins forever (`:60-65`), so a lost block fails instead of
 //!   hanging the CI job.
 
-use core::ptr;
 use core::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
-use crate::device::device;
+use crate::device::DeviceHandle;
 use crate::pr_warn;
 
 pub mod page_core;
@@ -289,6 +294,9 @@ pub mod page_interface;
 pub mod page_map;
 pub mod page_read;
 pub mod page_write;
+pub mod request;
+
+pub use request::PageRequest;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -375,8 +383,9 @@ pub struct PageFtl {
     pub alloc_segnum: u64,
     /// One segment (block) per entry.
     pub segments: Vec<PageFtlSegment>,
-    /// Backing device, owned by the device module.
-    pub dev: *mut device,
+    /// Backing device, owned by the device module. The owned handle keeps the
+    /// device allocation alive for as long as the FTL that borrows it.
+    pub(crate) dev: Option<DeviceHandle>,
     /// C's `pgftl->mutex`, the lock every entry point takes through
     /// [`PageFtlLock`]. It lives in its own allocation so locking never writes
     /// inside the FTL allocation another thread borrows.
@@ -408,7 +417,7 @@ impl PageFtl {
             trans_map: Vec::new(),
             alloc_segnum: 0,
             segments: Vec::new(),
-            dev: ptr::null_mut(),
+            dev: None,
             mutex: Box::new(Mutex::new(())),
             gc_thread: None,
             o_flags: 0,
@@ -418,13 +427,33 @@ impl PageFtl {
         }
     }
 
-    /// Borrow the backing device. Panics when `dev` is null, which C would
-    /// dereference anyway.
+    /// Install the owned backing device handle.
+    pub(crate) fn install_device(&mut self, dev: DeviceHandle) {
+        self.dev = Some(dev);
+    }
+
+    /// Whether a backing device handle is installed.
     #[must_use]
-    fn dev(&self) -> &device {
-        // SAFETY: open and the fixtures install a live device before any method
-        // that reads it runs. `new` leaves it null and nothing calls this yet.
-        unsafe { self.dev.as_ref().expect("page FTL has no backing device") }
+    pub(crate) fn has_device(&self) -> bool {
+        self.dev.is_some()
+    }
+
+    /// Borrow the backing device. Panics when no device is installed, which C
+    /// would dereference anyway.
+    #[must_use]
+    pub(crate) fn dev(&self) -> &DeviceHandle {
+        self.dev.as_ref().expect("page FTL has no backing device")
+    }
+
+    /// Borrow the backing device mutably for open and close.
+    pub(crate) fn dev_mut(&mut self) -> &mut DeviceHandle {
+        self.dev.as_mut().expect("page FTL has no backing device")
+    }
+
+    /// Total device size in bytes, or `None` when no device is installed.
+    #[must_use]
+    pub fn device_total_size(&self) -> Option<usize> {
+        self.dev.as_ref().map(DeviceHandle::total_size)
     }
 
     /// C's `page_ftl_get_map_size`: bytes in the L2P table.
@@ -552,7 +581,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DEVICE_PAGE_SIZE;
+    use crate::device::{device, DeviceHandle, DEVICE_PAGE_SIZE};
     use core::mem::MaybeUninit;
 
     #[test]
@@ -564,12 +593,12 @@ mod tests {
         dev.info.package.block.nr_pages = 128;
         dev.info.package.block.page.size = DEVICE_PAGE_SIZE;
 
-        let mut pgftl = PageFtl::new();
-        pgftl.dev = &mut dev;
-
         // 4 segments * (2*2*128) pages * 8192 bytes.
         let total = 4 * 512 * DEVICE_PAGE_SIZE;
         assert_eq!(dev.total_size(), total);
+
+        let mut pgftl = PageFtl::new();
+        pgftl.install_device(DeviceHandle::adopt_unmanaged(Box::new(dev)));
         assert_eq!(pgftl.map_size(), (total / DEVICE_PAGE_SIZE + 1) * 4);
         assert_eq!(pgftl.map_entries(), total / DEVICE_PAGE_SIZE + 1);
         assert_eq!(pgftl.lpn(DEVICE_PAGE_SIZE + 7), 1);
@@ -608,7 +637,7 @@ mod tests {
         dev.info.package.nr_blocks = 1;
 
         let mut pgftl = PageFtl::new();
-        pgftl.dev = &mut dev;
+        pgftl.install_device(DeviceHandle::adopt_unmanaged(Box::new(dev)));
         pgftl.segments = vec![PageFtlSegment::new(vec![0u64; 1], 3)];
 
         assert_eq!(pgftl.free_pages(), 3);

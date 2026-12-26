@@ -35,7 +35,7 @@ The Rust side answers with both halves of the C convention. `src/module.rs`
 defines the same symbol:
 
 ```rust
-// src/module.rs:119
+// src/module.rs:94
 #[no_mangle]
 pub unsafe extern "C" fn ffi_module_init(
     modnum: c_int,
@@ -109,18 +109,18 @@ at runtime (`include/AGENTS.md:21-24`). The mirrors are:
 
 | Type | Header | Rust |
 | --- | --- | --- |
-| `device` | `include/device.h:186` | `src/device/mod.rs:396` |
-| `device_request` | `include/device.h:132` | `src/device/mod.rs:304` |
-| `device_address` | `include/device.h:103` | `src/device/mod.rs:206` |
-| `device_page` | `include/device.h:154` | `src/device/mod.rs:362` |
-| `device_block` | `include/device.h:161` | `src/device/mod.rs:369` |
-| `device_package` | `include/device.h:169` | `src/device/mod.rs:377` |
-| `device_info` | `include/device.h:177` | `src/device/mod.rs:385` |
-| `device_operations` | `include/device.h:198` | `src/device/mod.rs:442` |
-| `DeviceModule` | `include/device.h:48` | `src/device/mod.rs:136` |
-| `DeviceDirection` | `include/device.h:39` | `src/device/mod.rs:164` |
-| `flash_device` | `include/flash.h:38` | `src/flash.rs:44` |
-| `flash_operations` | `include/flash.h:52` | `src/flash.rs:64` |
+| `device` | `include/device.h:186` | `src/device/mod.rs:398` |
+| `device_request` | `include/device.h:132` | `src/device/mod.rs:280` |
+| `device_address` | `include/device.h:103` | `src/device/mod.rs:174` |
+| `device_page` | `include/device.h:154` | `src/device/mod.rs:356` |
+| `device_block` | `include/device.h:161` | `src/device/mod.rs:364` |
+| `device_package` | `include/device.h:169` | `src/device/mod.rs:374` |
+| `device_info` | `include/device.h:177` | `src/device/mod.rs:384` |
+| `device_operations` | `include/device.h:198` | `src/device/mod.rs:457` |
+| `DeviceModule` | `include/device.h:48` | `src/device/mod.rs:100` |
+| `DeviceDirection` | `include/device.h:39` | `src/device/mod.rs:133` |
+| `flash_device` | `include/flash.h:38` | `src/flash.rs:35` |
+| `flash_operations` | `include/flash.h:52` | `src/flash.rs:52` |
 | `list_node_t` | `include/list.h:18` | `src/list.rs:30` |
 | `lru_node` | `include/lru.h:33` | `src/lru.rs:56` |
 | `lru_cache` | `include/lru.h:43` | `src/lru.rs:73` |
@@ -159,21 +159,26 @@ The rule is that the pair which allocates is the pair which frees, and both
 halves are declared next to each other.
 
 - The module handle comes from `ffi_module_init` and goes back to
-  `ffi_module_exit` (`include/module.h:28-29`). Exit runs the submodule
-  teardown, then releases the flash handle, so a consumer calls exactly one
-  free for the one init.
+  `ffi_module_exit` (`include/module.h:28-29`, `src/module.rs:94,127`). Exit
+  runs the native submodule teardown stored in `FlashHandle`, then drops the
+  flash allocation, so a consumer calls exactly one free for the one init.
 - A flash handle is created by `ffi_flash_module_init` and released by
-  `ffi_flash_module_exit` (`include/flash.h:114-115`, `src/flash.rs:118,145`).
-  The page FTL installs its own teardown into `f_submodule_exit`, so a
-  consumer never calls the pair directly while a submodule is live.
+  `ffi_flash_module_exit` (`include/flash.h:114-115`, `src/flash.rs:196,219`).
+  Inside the crate `FlashHandle` owns the allocation and converts to and from
+  a raw pointer only at the `ffi_*` edge (`src/flash.rs:77,105,114`). The page
+  FTL installs its own teardown into `f_submodule_exit`, so a consumer never
+  calls the pair directly while a submodule is live.
 - A device request is allocated by `ffi_device_alloc_request` and released by
   `ffi_device_free_request` (`include/device.h:335-336`,
-  `src/device/mod.rs:663,697`). The read and write paths free the caller's
-  request on the success path, exactly as C did
-  (`src/ftl/page_read.rs:214-217`, `src/ftl/page_write.rs:266-271`), so a
-  consumer frees it again only after an error return. Rust callers use the
-  `Request` wrapper instead (`src/device/mod.rs:713`), whose `Drop` calls the
-  free.
+  `src/device/mod.rs:536,570`). `ffi_page_ftl_read` and
+  `ffi_page_ftl_write` decode the caller's request into a native `PageRequest`
+  and free it on the success path, exactly as C did
+  (`src/ftl/page_read.rs:110`, `src/ftl/page_write.rs:253`), so a consumer
+  frees it again only after an error return. Native device operations go
+  through `DeviceHandle`, which allocates and drops its own internal request
+  around one backend call (`src/device/adapter.rs:512`). The public `Request`
+  wrapper in `src/device/mod.rs` keeps the same `Drop` contract for Rust
+  callers of the device layer.
 - A list is released by `ffi_list_free` (`include/list.h:60`). The node's
   `data` pointer is the caller's, and the module never reads or frees it
   (`src/list.rs:31-32,43`).
@@ -181,11 +186,12 @@ halves are declared next to each other.
   (`include/lru.h:100,104`).
 
 The device module pair `ffi_device_module_init` / `ffi_device_module_exit`
-(`include/device.h:338-340`, `src/device/mod.rs:835,848`) is internal to that
-contract. The page FTL calls it inside `ffi_page_ftl_module_init`, and
-`ffi_page_ftl_module_exit` tears it down through the flash handle
-(`src/ftl/page_interface.rs:352,401`), so a consumer that uses the module pair
-never touches it.
+(`include/device.h:338-340`, `src/device/mod.rs:727,750`) is internal to that
+contract. The page FTL calls the native `create_device` inside
+`ffi_page_ftl_module_init`, and its `PageFtl` owns the resulting `DeviceHandle`
+until `ffi_page_ftl_module_exit` closes the FTL and drops the handle
+(`src/device/mod.rs:715`, `src/ftl/page_interface.rs:309,362,388`), so a
+consumer that uses the module pair never touches it.
 
 ## The call boundary
 
@@ -193,14 +199,17 @@ never touches it.
 flowchart LR
     A["C or C++ consumer"] --> B["include/*.h<br/>extern C declarations"]
     B --> C["libftl_rust.a<br/>cargo staticlib"]
-    C --> D["no_mangle extern C<br/>ffi_ entry point"]
-    D --> E["Rust module<br/>src/*.rs"]
-    E --> F["device backend<br/>ramdisk or feature gated"]
+    C --> D["no_mangle extern C<br/>ffi_ entry points"]
+    D --> E["Native handles<br/>FlashHandle, PageRequest, DeviceHandle"]
+    E --> F["device adapter<br/>DeviceBackend and C vtable shims"]
+    F --> G["device backend<br/>ramdisk or feature gated"]
 ```
 
 Read left to right: the consumer compiles the installed headers, links the one
-archive, and calls the unmangled entry point, which is a Rust function that
-dispatches to the module behind it.
+archive, and calls the unmangled entry point, which converts to native handles
+at the edge and dispatches through the module and adapter. Section 3 of
+`docs/architecture.md` lists every C ABI crossing in the flash, FTL and device
+paths.
 
 ## How the ABI is proven
 

@@ -6,14 +6,18 @@
 //! `DEVICE_STATIC_ASSERT`s in `include/device.h`.
 //!
 //! `device_operations` is the C-visible vtable a backend installs into
-//! `dev->d_op`. Rust backends implement [`DeviceOperations`].
-//! [`device::install_backend`] stores the backend and its vtable in one slot,
-//! so the vtable can never disagree with the type behind it. The C ABI layer
-//! (the `#[repr(C)]` mirrors, `ffi_*` entry points, vtable) is what C calls,
-//! the native layer ([`device_address`], [`DeviceDirection`], [`Request`] and
-//! the accessors) is what Rust callers use. Symbols carry the `ffi_` prefix
-//! because they are this module's C ABI: the C source is deleted, so this is
-//! the only implementation.
+//! `dev->d_op`. Rust backends implement the crate-private `DeviceBackend` trait
+//! in `src/device/adapter.rs`; the adapter's C shims are the only bridge from
+//! the vtable into a backend, and store the backend and its vtable in one slot
+//! so they cannot disagree. The page FTL uses the adapter's `DeviceHandle`
+//! for device I/O and never dereferences `d_op`, `device_request` or the
+//! request layout itself.
+//!
+//! The C ABI layer (the `#[repr(C)]` mirrors, `ffi_*` entry points, vtable) is
+//! what C calls. The native layer ([`device_address`], [`DeviceDirection`],
+//! [`Request`], the accessors and `src/device/adapter.rs`) is what Rust callers
+//! use. Symbols carry the `ffi_` prefix because they are this module's C ABI:
+//! the C source is deleted, so this is the only implementation.
 //!
 //! Deliberate deviations from the deleted C original:
 //!
@@ -40,6 +44,13 @@
 //!   the table unchecked.
 
 pub mod ramdisk;
+
+pub(crate) mod adapter;
+
+pub(crate) use adapter::{
+    page_request_from_raw, DeviceBackend, DeviceHandle, DeviceMut, DeviceRef, Geometry,
+    RequestToken,
+};
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_uint, c_void};
@@ -387,7 +398,7 @@ pub struct device_info {
 pub struct device {
     /// Guards device-level state shared with the C caller.
     pub mutex: pthread_mutex_t,
-    /// Backend operations vtable installed by [`device::install_backend`].
+    /// Backend operations vtable installed by the device adapter.
     pub d_op: *const device_operations,
     /// Geometry filled by the backend's `open`.
     pub info: device_info,
@@ -456,147 +467,8 @@ pub struct device_operations {
     pub close: Option<unsafe extern "C" fn(*mut device) -> c_int>,
 }
 
-/// Rust-side device backend interface, the trait form of the
-/// `device_operations` vtable.
-///
-/// [`device::install_backend`] stores the backend and its vtable in one slot
-/// and points [`device::d_op`] at that vtable, so the type the shims recover
-/// can never disagree with the vtable.
-///
-/// # Safety
-///
-/// Every method is called by C with the device the backend was installed into.
-/// Implementations must tolerate any thread and must not move themselves.
-pub trait DeviceOperations {
-    /// Open the backend (C's `device_operations.open`).
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was initialized into.
-    unsafe fn open(&self, dev: *mut device, name: *const c_char, flags: c_int) -> c_int;
-
-    /// Write a request (C's `device_operations.write`).
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was initialized into and `request` is
-    /// a live request.
-    unsafe fn write(&self, dev: *mut device, request: *mut device_request) -> isize;
-
-    /// Read a request (C's `device_operations.read`).
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was initialized into and `request` is
-    /// a live request.
-    unsafe fn read(&self, dev: *mut device, request: *mut device_request) -> isize;
-
-    /// Erase a request (C's `device_operations.erase`).
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was initialized into and `request` is
-    /// a live request.
-    unsafe fn erase(&self, dev: *mut device, request: *mut device_request) -> c_int;
-
-    /// Close the backend (C's `device_operations.close`).
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was initialized into.
-    unsafe fn close(&self, dev: *mut device) -> c_int;
-}
-
-/// A Rust backend together with the C-visible vtable built from it, so the
-/// vtable [`device::d_op`] points at and the type the shims recover are built
-/// from the same `B`.
-struct BackendSlot<B: DeviceOperations> {
-    ops: device_operations,
-    backend: B,
-}
-
-unsafe extern "C" fn shim_open<B: DeviceOperations>(
-    dev: *mut device,
-    name: *const c_char,
-    flags: c_int,
-) -> c_int {
-    let slot = &*((*dev).d_private as *const BackendSlot<B>);
-    slot.backend.open(dev, name, flags)
-}
-
-unsafe extern "C" fn shim_write<B: DeviceOperations>(
-    dev: *mut device,
-    request: *mut device_request,
-) -> isize {
-    let slot = &*((*dev).d_private as *const BackendSlot<B>);
-    slot.backend.write(dev, request)
-}
-
-unsafe extern "C" fn shim_read<B: DeviceOperations>(
-    dev: *mut device,
-    request: *mut device_request,
-) -> isize {
-    let slot = &*((*dev).d_private as *const BackendSlot<B>);
-    slot.backend.read(dev, request)
-}
-
-unsafe extern "C" fn shim_erase<B: DeviceOperations>(
-    dev: *mut device,
-    request: *mut device_request,
-) -> c_int {
-    let slot = &*((*dev).d_private as *const BackendSlot<B>);
-    slot.backend.erase(dev, request)
-}
-
-unsafe extern "C" fn shim_close<B: DeviceOperations>(dev: *mut device) -> c_int {
-    let slot = &*((*dev).d_private as *const BackendSlot<B>);
-    slot.backend.close(dev)
-}
-
-impl device_operations {
-    /// Build the C-visible vtable from a Rust backend.
-    fn from_backend<B: DeviceOperations>() -> Self {
-        Self {
-            open: Some(shim_open::<B>),
-            write: Some(shim_write::<B>),
-            read: Some(shim_read::<B>),
-            erase: Some(shim_erase::<B>),
-            close: Some(shim_close::<B>),
-        }
-    }
-}
-
-impl device {
-    /// Install a Rust backend on this device: store it and point
-    /// [`device::d_op`] at the vtable built from it.
-    ///
-    /// This replaces C's per-backend `static` vtable plus the `d_private`
-    /// bookkeeping that had to agree with it.
-    ///
-    /// # Safety
-    /// `self` is a live device with no backend installed yet.
-    pub unsafe fn install_backend<B: DeviceOperations>(&mut self, backend: B) {
-        let slot = Box::into_raw(Box::new(BackendSlot {
-            ops: device_operations::from_backend::<B>(),
-            backend,
-        }));
-        self.d_op = ptr::addr_of!((*slot).ops);
-        self.d_private = slot as *mut c_void;
-    }
-
-    /// Release the backend installed by [`device::install_backend`] and clear
-    /// `d_private` / `d_op`. A `NULL` `d_private` is a no-op.
-    ///
-    /// # Safety
-    /// `self` had `install_backend::<B>` called on it with the same `B`, and no
-    /// operation is in flight.
-    pub unsafe fn uninstall_backend<B: DeviceOperations>(&mut self) {
-        if self.d_private.is_null() {
-            return;
-        }
-        drop(Box::from_raw(self.d_private as *mut BackendSlot<B>));
-        self.d_private = ptr::null_mut();
-        self.d_op = ptr::null();
-    }
-}
-
-/// Init routine of a device backend, C's `submodule_init[]` element type.
-pub type SubmoduleInitFn = unsafe extern "C" fn(*mut device, u64) -> c_int;
+/// Native init routine of a device backend.
+pub(crate) type BackendInitFn = fn(&mut DeviceMut<'_>, u64) -> c_int;
 
 #[cfg(feature = "bluedbm")]
 mod bluedbm;
@@ -606,25 +478,26 @@ mod raspberry;
 mod zone;
 
 #[cfg(feature = "bluedbm")]
-const BLUEDBM_INIT: Option<SubmoduleInitFn> = Some(bluedbm::ffi_bluedbm_device_init);
+const BLUEDBM_INIT: Option<BackendInitFn> = Some(bluedbm::init_backend);
 #[cfg(not(feature = "bluedbm"))]
-const BLUEDBM_INIT: Option<SubmoduleInitFn> = None;
+const BLUEDBM_INIT: Option<BackendInitFn> = None;
 
 #[cfg(feature = "zone")]
-const ZONE_INIT: Option<SubmoduleInitFn> = Some(zone::ffi_zone_device_init);
+const ZONE_INIT: Option<BackendInitFn> = Some(zone::init_backend);
 #[cfg(not(feature = "zone"))]
-const ZONE_INIT: Option<SubmoduleInitFn> = None;
+const ZONE_INIT: Option<BackendInitFn> = None;
 
 #[cfg(feature = "raspberry")]
-const RASPBERRY_INIT: Option<SubmoduleInitFn> = Some(raspberry::ffi_raspberry_device_init);
+const RASPBERRY_INIT: Option<BackendInitFn> = Some(raspberry::init_backend);
 #[cfg(not(feature = "raspberry"))]
-const RASPBERRY_INIT: Option<SubmoduleInitFn> = None;
+const RASPBERRY_INIT: Option<BackendInitFn> = None;
 
-/// C's `submodule_init[]`, indexed by [`DeviceModule`]. Each non-default entry
-/// is enabled by its Cargo feature. With the C table deleted this is the only
-/// backend table.
-static SUBMODULE_INIT: [Option<SubmoduleInitFn>; DEVICE_MODULE_COUNT] = [
-    Some(ramdisk::ffi_ramdisk_device_init),
+/// Native backend table, indexed by [`DeviceModule`]. Each non-default entry
+/// is enabled by its Cargo feature. C's `submodule_init[]` function-pointer
+/// table is replaced by this native table, while the `ffi_*_device_init`
+/// symbols stay the outer C ABI.
+static SUBMODULE_INIT: [Option<BackendInitFn>; DEVICE_MODULE_COUNT] = [
+    Some(ramdisk::init_backend),
     BLUEDBM_INIT,
     ZONE_INIT,
     RASPBERRY_INIT,
@@ -762,75 +635,84 @@ impl Drop for Request {
     }
 }
 
-/// Tear a device down: run the backend's exit routine, destroy the mutex and
-/// release the structure. Mirrors the body of C's `device_module_exit`.
-///
-/// # Safety
-/// `dev` is `NULL` or a live device.
-unsafe fn destroy_device(dev: *mut device) -> c_int {
-    if dev.is_null() {
-        return 0;
+/// Tear a device down in place: run the backend's exit routine and destroy the
+/// mutex. The caller drops the allocation.
+fn destroy_device(dev: &mut device) {
+    if let Some(submodule_exit) = dev.d_submodule_exit {
+        // SAFETY: the hook was installed by the backend for this live device.
+        let _ = unsafe { submodule_exit(dev as *mut device) };
+        dev.d_submodule_exit = None;
     }
-
-    if let Some(submodule_exit) = (*dev).d_submodule_exit {
-        submodule_exit(dev);
-        (*dev).d_submodule_exit = None;
-    }
-    let _ = libc::pthread_mutex_destroy(&mut (*dev).mutex);
-    drop(Box::from_raw(dev));
-    0
+    // SAFETY: the mutex was initialized when the device module was created.
+    let _ = unsafe { libc::pthread_mutex_destroy(&mut dev.mutex) };
 }
 
-/// Dispatch through `table`, the body of [`ffi_device_module_init`]. The table
-/// is a parameter so a mock backend can drive the dispatch (see the tests).
+/// Destroy and free a raw device allocation owned by this crate.
 ///
 /// # Safety
-/// `out` is `NULL` or a writable pointer, table entries follow the backend init
-/// contract of C's `submodule_init[]`.
-unsafe fn module_init_with(
-    table: &[Option<SubmoduleInitFn>],
-    modnum: u64,
-    out: *mut *mut device,
-    flags: u64,
-) -> c_int {
-    if out.is_null() {
-        pr_err!("device output pointer is NULL");
-        return -libc::EINVAL;
-    }
+/// `dev` came from [`create_device`] or [`ffi_device_module_init`] and is not
+/// used afterwards.
+pub(crate) unsafe fn destroy_raw(dev: *mut device) {
+    let mut dev = Box::from_raw(dev);
+    destroy_device(&mut dev);
+}
 
+/// Dispatch through `table`, the native body of [`ffi_device_module_init`].
+/// The table is a parameter so a mock backend can drive the dispatch.
+fn module_init_with(
+    table: &[Option<BackendInitFn>],
+    modnum: u64,
+    flags: u64,
+) -> Result<Box<device>, c_int> {
     let Some(module) = DeviceModule::from_modnum(modnum) else {
         // C indexes submodule_init[modnum] unchecked.
         pr_err!("unknown device module (modnum: {})", modnum);
-        return -libc::EINVAL;
+        return Err(-libc::EINVAL);
     };
 
     let Some(submodule_init) = table.get(module as usize).copied().flatten() else {
-        // Also covers a backend list shorter than the module list, the shape
-        // Tasks 6/7 build up entry by entry.
+        // Also covers a backend list shorter than the module list.
         pr_err!("no backend for this device module (modnum: {})", modnum);
-        return -libc::ENODEV;
+        return Err(-libc::ENODEV);
     };
 
-    let mut dev: Box<device> = Box::new(MaybeUninit::<device>::zeroed().assume_init());
+    // SAFETY: every field of `device` accepts an all-zero bit pattern, the
+    // shape C's `calloc` starts from.
+    let mut dev: Box<device> = Box::new(unsafe { MaybeUninit::<device>::zeroed().assume_init() });
 
-    let ret = libc::pthread_mutex_init(&mut dev.mutex, ptr::null());
+    // SAFETY: `dev` is a live zeroed device and `mutex` is valid storage for a
+    // `pthread_mutex_t`.
+    let ret = unsafe { libc::pthread_mutex_init(&mut dev.mutex, ptr::null()) };
     if ret != 0 {
         // C ignores this failure and keeps an uninitialized mutex.
         pr_err!("pthread mutex initialize failed");
-        set_errno(ret);
-        return -ret;
+        // SAFETY: `set_errno` writes the thread-local errno slot.
+        unsafe { set_errno(ret) };
+        return Err(-ret);
     }
 
-    let ret = submodule_init(&mut *dev, flags);
+    let ret = {
+        // SAFETY: the zeroed allocation is live for this borrow and exclusive.
+        let mut board = unsafe { DeviceMut::from_raw(dev.as_mut() as *mut device) };
+        submodule_init(&mut board, flags)
+    };
     if ret != 0 {
         pr_err!("initialize the submodule failed (modnum: {})", modnum);
-        destroy_device(&mut *dev);
-        return ret;
+        destroy_device(&mut dev);
+        return Err(ret);
     }
 
     dev.badseg_bitmap = ptr::null_mut();
-    *out = Box::into_raw(dev);
-    0
+    Ok(dev)
+}
+
+/// Create a device module allocation for a native caller.
+///
+/// # Errors
+/// Returns the module's negative error code when the module number is invalid,
+/// the backend is absent, or backend initialization fails.
+pub(crate) fn create_device(modnum: u64, flags: u64) -> Result<Box<device>, c_int> {
+    module_init_with(&SUBMODULE_INIT, modnum, flags)
 }
 
 /// Initialize a device module, mirroring C's `device_module_init`.
@@ -846,7 +728,17 @@ pub unsafe extern "C" fn ffi_device_module_init(
     dev: *mut *mut device,
     flags: u64,
 ) -> c_int {
-    module_init_with(&SUBMODULE_INIT, modnum, dev, flags)
+    if dev.is_null() {
+        pr_err!("device output pointer is NULL");
+        return -libc::EINVAL;
+    }
+    match create_device(modnum, flags) {
+        Ok(device) => {
+            *dev = Box::into_raw(device);
+            0
+        }
+        Err(err) => err,
+    }
 }
 
 /// Deallocate a device module, mirroring C's `device_module_exit`.
@@ -855,7 +747,10 @@ pub unsafe extern "C" fn ffi_device_module_init(
 /// `dev` is `NULL` or a live device from [`ffi_device_module_init`].
 #[no_mangle]
 pub unsafe extern "C" fn ffi_device_module_exit(dev: *mut device) -> c_int {
-    destroy_device(dev)
+    if !dev.is_null() {
+        destroy_raw(dev);
+    }
+    0
 }
 
 #[cfg(test)]
@@ -863,6 +758,7 @@ mod tests {
     use super::*;
     use core::cell::Cell;
     use core::mem::{align_of, offset_of, size_of};
+    use std::ffi::CStr;
 
     /// Width of a pointer, spelled once for the layout assertions.
     const PTR: usize = size_of::<*const c_void>();
@@ -1142,42 +1038,43 @@ mod tests {
         calls: *const MockCalls,
     }
 
-    impl DeviceOperations for MockBackend {
-        unsafe fn open(&self, _dev: *mut device, _name: *const c_char, _flags: c_int) -> c_int {
-            let calls = &*self.calls;
+    impl DeviceBackend for MockBackend {
+        fn open(&self, _dev: &mut DeviceMut<'_>, _name: Option<&CStr>, _flags: c_int) -> c_int {
+            // SAFETY: the test's MockCalls outlives the backend slot.
+            let calls = unsafe { &*self.calls };
             calls.opens.set(calls.opens.get() + 1);
             0
         }
 
-        unsafe fn write(&self, _dev: *mut device, request: *mut device_request) -> isize {
-            if (*request).flag != DeviceDirection::Write as c_uint {
+        fn write(&self, _dev: &DeviceRef<'_>, request: RequestToken) -> isize {
+            if request.flag() != DeviceDirection::Write as c_uint {
                 return -libc::EINVAL as isize;
             }
-            (*request).data_len as isize
+            request.data_len() as isize
         }
 
-        unsafe fn read(&self, _dev: *mut device, request: *mut device_request) -> isize {
-            (*request).data_len as isize
+        fn read(&self, _dev: &DeviceRef<'_>, request: RequestToken) -> isize {
+            request.data_len() as isize
         }
 
-        unsafe fn erase(&self, _dev: *mut device, _request: *mut device_request) -> c_int {
+        fn erase(&self, _dev: &DeviceRef<'_>, _request: RequestToken) -> c_int {
             0
         }
 
-        unsafe fn close(&self, _dev: *mut device) -> c_int {
+        fn close(&self, _dev: &mut DeviceMut<'_>) -> c_int {
             0
         }
     }
 
-    unsafe extern "C" fn mock_init(dev: *mut device, flags: u64) -> c_int {
+    fn mock_init(dev: &mut DeviceMut<'_>, flags: u64) -> c_int {
         // The test that builds the table is the only writer of the word.
         let calls = flags as *const MockCalls;
         assert!(
             !calls.is_null(),
             "mock_init takes the test's MockCalls slot through the init word"
         );
-        (*dev).install_backend(MockBackend { calls });
-        (*dev).d_submodule_exit = Some(mock_exit);
+        dev.install_backend(MockBackend { calls });
+        dev.set_submodule_exit(Some(mock_exit));
         0
     }
 
@@ -1188,25 +1085,24 @@ mod tests {
             !(*dev).d_private.is_null(),
             "mock exit reached a device with no backend installed"
         );
-        let slot = &*((*dev).d_private as *const BackendSlot<MockBackend>);
+        let slot = &*((*dev).d_private as *const adapter::BackendSlot<MockBackend>);
         let calls = &*slot.backend.calls;
         calls.exits.set(calls.exits.get() + 1);
-        (*dev).uninstall_backend::<MockBackend>();
+        let mut board = DeviceMut::from_raw(dev);
+        board.uninstall_backend::<MockBackend>();
         0
     }
 
     #[test]
     fn module_init_dispatches_through_the_trait() {
         let calls = MockCalls::default();
+        let table: [Option<BackendInitFn>; DEVICE_MODULE_COUNT] =
+            [Some(mock_init), None, None, None];
+        let flags = mock_flags(&calls);
+        let dev =
+            module_init_with(&table, DeviceModule::Ramdisk as u64, flags).expect("module init");
+        let dev = Box::into_raw(dev);
         unsafe {
-            let table = [Some(mock_init as SubmoduleInitFn), None, None, None];
-            let flags = mock_flags(&calls);
-            let mut dev: *mut device = ptr::null_mut();
-            assert_eq!(
-                module_init_with(&table, DeviceModule::Ramdisk as u64, &mut dev, flags),
-                0
-            );
-            assert!(!dev.is_null());
             assert!(!(*dev).d_op.is_null());
             assert!((*dev).badseg_bitmap.is_null());
 
@@ -1236,35 +1132,31 @@ mod tests {
 
     #[test]
     fn module_init_error_paths() {
-        unsafe {
-            let table = [None; DEVICE_MODULE_COUNT];
-            let mut dev: *mut device = ptr::null_mut();
+        let table = [None; DEVICE_MODULE_COUNT];
 
-            // A valid module without a backend: -ENODEV, nothing allocated.
-            assert_eq!(
-                module_init_with(&table, DeviceModule::Ramdisk as u64, &mut dev, 0),
-                -libc::ENODEV
-            );
-            assert!(dev.is_null());
+        // A valid module without a backend: -ENODEV, nothing allocated.
+        assert_eq!(
+            module_init_with(&table, DeviceModule::Ramdisk as u64, 0).err(),
+            Some(-libc::ENODEV)
+        );
 
-            // Out of range modnum: C reads past submodule_init[] here.
-            assert_eq!(
-                module_init_with(&table, DEVICE_MODULE_COUNT as u64, &mut dev, 0),
-                -libc::EINVAL
-            );
-            assert_eq!(
-                module_init_with(&table, u64::MAX, &mut dev, 0),
-                -libc::EINVAL
-            );
+        // Out of range modnum: C reads past submodule_init[] here.
+        assert_eq!(
+            module_init_with(&table, DEVICE_MODULE_COUNT as u64, 0).err(),
+            Some(-libc::EINVAL)
+        );
+        assert_eq!(
+            module_init_with(&table, u64::MAX, 0).err(),
+            Some(-libc::EINVAL)
+        );
 
-            // NULL output pointer: C dereferences it.
-            assert_eq!(
-                module_init_with(&table, DeviceModule::Ramdisk as u64, ptr::null_mut(), 0),
-                -libc::EINVAL
-            );
+        // NULL output pointer: C dereferences it.
+        assert_eq!(
+            unsafe { ffi_device_module_init(DeviceModule::Ramdisk as u64, ptr::null_mut(), 0) },
+            -libc::EINVAL
+        );
 
-            assert_eq!(ffi_device_module_exit(ptr::null_mut()), 0);
-        }
+        assert_eq!(unsafe { ffi_device_module_exit(ptr::null_mut()) }, 0);
     }
 
     #[test]
@@ -1272,50 +1164,44 @@ mod tests {
         let calls = MockCalls::default();
         unsafe {
             let mut dev = zeroed_device();
-            dev.install_backend(MockBackend { calls: &calls });
+            let raw = &mut dev as *mut device;
+            let mut board = DeviceMut::from_raw(raw);
+            board.install_backend(MockBackend { calls: &calls });
             assert!(!dev.d_op.is_null());
             assert!(!dev.d_private.is_null());
 
             // The vtable lives in the same allocation as the backend, so the
             // pointer C calls through and the recovered type cannot disagree.
             let ops = &*dev.d_op;
-            assert_eq!((ops.open.unwrap())(&mut dev, ptr::null(), 0), 0);
+            assert_eq!((ops.open.unwrap())(raw, ptr::null(), 0), 0);
             assert_eq!(calls.opens.get(), 1);
 
-            dev.uninstall_backend::<MockBackend>();
+            board.uninstall_backend::<MockBackend>();
             assert!(dev.d_private.is_null());
             assert!(dev.d_op.is_null());
 
             // A second uninstall is a no-op, not a double free.
-            dev.uninstall_backend::<MockBackend>();
+            board.uninstall_backend::<MockBackend>();
         }
     }
 
     #[test]
     fn module_init_rejects_a_table_that_is_too_short() {
         let calls = MockCalls::default();
-        unsafe {
-            // A list shorter than the module list must report -ENODEV, not
-            // index past its end.
-            let table = [Some(mock_init as SubmoduleInitFn)];
+        // A list shorter than the module list must report -ENODEV, not index
+        // past its end.
+        let table = [Some(mock_init as BackendInitFn)];
+        let flags = mock_flags(&calls);
+        let dev = module_init_with(&table, DeviceModule::Ramdisk as u64, flags)
+            .expect("ramdisk module init");
+        let dev = Box::into_raw(dev);
+        assert_eq!(unsafe { ffi_device_module_exit(dev) }, 0);
+        assert_eq!(calls.exits.get(), 1);
 
-            let flags = mock_flags(&calls);
-            let mut dev: *mut device = ptr::null_mut();
-            assert_eq!(
-                module_init_with(&table, DeviceModule::Ramdisk as u64, &mut dev, flags),
-                0
-            );
-            assert!(!dev.is_null());
-            assert_eq!(ffi_device_module_exit(dev), 0);
-            assert_eq!(calls.exits.get(), 1);
-
-            let mut dev: *mut device = ptr::null_mut();
-            assert_eq!(
-                module_init_with(&table, DeviceModule::Zone as u64, &mut dev, 0),
-                -libc::ENODEV
-            );
-            assert!(dev.is_null());
-        }
+        assert_eq!(
+            module_init_with(&table, DeviceModule::Zone as u64, 0).err(),
+            Some(-libc::ENODEV)
+        );
     }
 
     #[test]

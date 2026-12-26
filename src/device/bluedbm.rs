@@ -18,15 +18,15 @@
 //! | 22 | `g_badseg_counter` | `EraseCounters::badseg` |
 //! | 23 | `g_erase_counter` | `EraseCounters::erase` |
 //! | 34 | `bluedbm_erase_end_request` | [`erase_end_request`] |
-//! | 52 | `bluedbm_clear` | [`Bluedbm::clear`] |
-//! | 87 | `bluedbm_wait_erase_finish` | [`Bluedbm::wait_erase_finish`] |
-//! | 115 | `bluedbm_open` | [`Bluedbm::open`] + [`Bluedbm::open_storage`] |
+//! | 52 | `bluedbm_clear` | `Bluedbm::clear_board` |
+//! | 87 | `bluedbm_wait_erase_finish` | `Bluedbm::wait_erase_finish_board` |
+//! | 115 | `bluedbm_open` | `Bluedbm::open` + `Bluedbm::open_storage_board` |
 //! | 199 | `bluedbm_end_rw_request` | [`end_rw_request`] |
-//! | 238 | `bluedbm_write` | [`Bluedbm::write`] |
-//! | 327 | `bluedbm_read` | [`Bluedbm::read`] |
-//! | 405 | `bluedbm_erase` | [`Bluedbm::erase`] |
-//! | 499 | `bluedbm_close` | [`Bluedbm::close`] |
-//! | 522 | `__bluedbm_dops` | the `DeviceOperations` vtable |
+//! | 238 | `bluedbm_write` | `Bluedbm::write` |
+//! | 327 | `bluedbm_read` | `Bluedbm::read` |
+//! | 405 | `bluedbm_erase` | `Bluedbm::erase` |
+//! | 499 | `bluedbm_close` | `Bluedbm::close` |
+//! | 522 | `__bluedbm_dops` | the adapter's C vtable |
 //! | 536 | `bluedbm_device_init` | [`ffi_bluedbm_device_init`] |
 //! | 565 | `bluedbm_device_exit` | [`ffi_bluedbm_device_exit`] |
 //! | 13 | `bluedbm_dma_t` | [`BluedbmDma`] |
@@ -37,7 +37,7 @@
 //! - Geometry is the `bluedbm` section of `ftl.yaml` (generated into
 //!   `src/ftl_config.rs` and `include/ftl-config.h`): bus 3 bits, chip 3 bits,
 //!   page 7 bits, block 19 bits, 8192 byte pages, segment field at bit 13.
-//! - Fields are `Cell`s behind `&self` because [`DeviceOperations`] hands out
+//! - Fields are `Cell`s behind `&self` because the backend trait hands out
 //!   `&self` and `open`/`close` mutate in place, as C mutates `dev->d_private`.
 //!   `o_flags` stays for C's `O_CREAT` check, `size` is dropped (C stores
 //!   `device_get_total_size` and never reads it back).
@@ -81,18 +81,17 @@
 
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
-use core::mem::size_of;
 use core::ptr;
 use core::slice;
 use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::ffi::CStr;
 
-use crate::bits;
 // The shared, generated `ftl.yaml` bluedbm section, not a private copy, so the
 // whole crate packs the same address.
 use crate::device::{
-    device, device_request, DeviceOperations, DEVICE_NR_BUS_BITS as BLUEDBM_NR_BUS_BITS,
-    DEVICE_NR_CHIPS_BITS as BLUEDBM_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS as BLUEDBM_NR_PAGES_BITS,
-    DEVICE_PAGE_SIZE,
+    device, DeviceBackend, DeviceDirection, DeviceMut, DeviceRef, Geometry, RequestToken,
+    DEVICE_NR_BUS_BITS as BLUEDBM_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS as BLUEDBM_NR_CHIPS_BITS,
+    DEVICE_NR_PAGES_BITS as BLUEDBM_NR_PAGES_BITS, DEVICE_PAGE_SIZE,
 };
 use crate::{pr_err, pr_warn};
 
@@ -129,7 +128,8 @@ struct memio_t {
 struct BluedbmDma {
     tag: u32,
     data: *mut c_char,
-    d_private: *mut c_void,
+    /// The request token the async callback completes, consumed once.
+    user_rq: Option<RequestToken>,
     /// Entry point for the completion callback, which has no backend to ask.
     free_dma: unsafe extern "C" fn(c_int, c_int),
 }
@@ -316,7 +316,7 @@ impl EraseCounters {
 
 /// `BlueDBM` backend, the Rust form of C's `struct bluedbm`.
 ///
-/// Fields are `Cell`s because [`DeviceOperations`] hands out `&self` and
+/// Fields are `Cell`s because [`DeviceBackend`] hands out `&self` and
 /// `open`/`close` mutate in place. No lock, matching C.
 pub struct Bluedbm {
     mio: Cell<*mut memio_t>,
@@ -326,31 +326,28 @@ pub struct Bluedbm {
     counters: Cell<*mut EraseCounters>,
 }
 
-// [`DeviceOperations`] makes this callable from any thread, with the caller not
+// [`DeviceBackend`] makes this callable from any thread, with the caller not
 // issuing overlapping requests, as C's `bluedbm` does. `Cell` would otherwise
 // make this `!Sync`.
 //
 // The counters are the one state two threads reach at once: libmemio's device
 // manager thread runs [`erase_end_request`] while the FTL thread runs
-// [`Bluedbm::wait_erase_finish`]. Both touch only the atomic elements of that
-// allocation (the callback `fetch_add`/`store`, the wait `load`/`store`/`swap`),
-// so neither observes a torn value. The allocation is never freed, so the
-// callback cannot outlive it.
+// [`Bluedbm::wait_erase_finish_board`]. Both touch only the atomic elements of
+// that allocation (the callback `fetch_add`/`store`, the wait
+// `load`/`store`/`swap`), so neither observes a torn value. The allocation is
+// never freed, so the callback cannot outlive it.
 // SAFETY: shared state is limited to the atomic erase counters described above.
 unsafe impl Sync for Bluedbm {}
 
-/// Fill the flash geometry, the first block of C's `bluedbm_open`: bus and
-/// chip counts, block count, pages per block and page size. Factored out so
-/// unit tests check it without opening memio.
-///
-/// # Safety
-/// `dev` is the device this backend was installed into.
-unsafe fn configure_geometry(dev: *mut device) {
-    (*dev).info.nr_bus = 1usize << BLUEDBM_NR_BUS_BITS;
-    (*dev).info.nr_chips = 1usize << BLUEDBM_NR_CHIPS_BITS;
-    (*dev).info.package.nr_blocks = BLUEDBM_NR_BLOCKS;
-    (*dev).info.package.block.nr_pages = 1usize << BLUEDBM_NR_PAGES_BITS;
-    (*dev).info.package.block.page.size = DEVICE_PAGE_SIZE;
+/// Write the `BlueDBM` geometry into the device.
+fn set_geometry(dev: &mut DeviceMut<'_>) {
+    dev.set_geometry(Geometry {
+        nr_bus: 1usize << BLUEDBM_NR_BUS_BITS,
+        nr_chips: 1usize << BLUEDBM_NR_CHIPS_BITS,
+        nr_blocks: BLUEDBM_NR_BLOCKS,
+        pages_per_block: 1usize << BLUEDBM_NR_PAGES_BITS,
+        page_size: DEVICE_PAGE_SIZE,
+    });
 }
 
 impl Bluedbm {
@@ -389,46 +386,47 @@ impl Bluedbm {
     /// handle and flags, allocate the bitmap and the two counters, and clear
     /// the board when `O_CREAT` is set. Split out so unit tests drive it with
     /// a non-null handle and no libmemio, keeping C's order.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn open_storage(&self, dev: *mut device, mio: *mut memio_t, flags: c_int) -> c_int {
+    fn open_storage_board(
+        &self,
+        dev: &mut DeviceMut<'_>,
+        mio: *mut memio_t,
+        flags: c_int,
+    ) -> c_int {
         // C stores `device_get_total_size` in `bdbm->size` and never reads it.
         self.o_flags.set(flags);
         self.mio.set(mio);
 
-        let nr_segments = (*dev).nr_segments();
+        let nr_segments = dev.nr_segments();
 
-        // C leaks the previous bitmap here. Release it the way `close` does.
-        if !(*dev).badseg_bitmap.is_null() {
-            libc::free((*dev).badseg_bitmap as *mut c_void);
-            (*dev).badseg_bitmap = ptr::null_mut();
-        }
-        let badseg = libc::calloc(
-            nr_segments.div_ceil(bits::BITS_PER_UINT64),
-            size_of::<u64>(),
-        ) as *mut u64;
-        if badseg.is_null() {
+        if !dev.allocate_badseg_bitmap() {
             pr_err!("memory allocation failed");
             return -libc::ENOMEM;
         }
-        (*dev).badseg_bitmap = badseg;
 
         // Cleared rather than reallocated on re-open, so a callback still
         // indexing the counters keeps a live buffer.
         let installed = self.counters.get();
         if installed.is_null() {
-            let Some(fresh) = EraseCounters::allocate(nr_segments) else {
+            // SAFETY: `EraseCounters::allocate` has no pointer preconditions.
+            let Some(fresh) = (unsafe { EraseCounters::allocate(nr_segments) }) else {
                 pr_err!("memory allocation failed");
                 return -libc::ENOMEM;
             };
             self.counters.set(fresh);
-        } else if (*installed).erase.len() == nr_segments {
-            (*installed).reset();
+        } else if {
+            // SAFETY: `installed` is the counters allocation this backend owns
+            // for its whole life.
+            unsafe { (*installed).erase.len() }
+        } == nr_segments
+        {
+            // SAFETY: `installed` is the counters allocation this backend owns
+            // for its whole life.
+            unsafe { (*installed).reset() };
         } else {
             // The geometry changed, so the old arrays are too small. Leave
             // them, for the same reason as in `context`.
-            let Some(fresh) = EraseCounters::allocate(nr_segments) else {
+            // SAFETY: `EraseCounters::allocate` has no pointer preconditions.
+            let Some(fresh) = (unsafe { EraseCounters::allocate(nr_segments) }) else {
                 pr_err!("memory allocation failed");
                 return -libc::ENOMEM;
             };
@@ -436,38 +434,40 @@ impl Bluedbm {
         }
 
         if self.o_flags.get() & libc::O_CREAT != 0 {
-            let _ = self.clear(dev);
-            libc::sleep(1);
-            self.wait_erase_finish(dev, 0, nr_segments);
+            let _ = self.clear_board(&dev.as_ref());
+            // SAFETY: `sleep` has no preconditions.
+            unsafe { libc::sleep(1) };
+            self.wait_erase_finish_board(&dev.as_ref(), 0, nr_segments);
         }
 
         0
     }
 
     /// Clear every segment in the board, mirroring C's `bluedbm_clear`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn clear(&self, dev: *mut device) -> c_int {
+    fn clear_board(&self, dev: &DeviceRef<'_>) -> c_int {
         let mio = self.mio.get();
         if mio.is_null() {
             pr_err!("mio must be specified.");
             return -libc::EINVAL;
         }
 
-        let pages_per_segment = (*dev).pages_per_segment();
-        let erase_size = pages_per_segment * (*dev).page_size();
+        let pages_per_segment = dev.pages_per_segment();
+        let erase_size = pages_per_segment * dev.page_size();
         // C's `addr.format.block = segnum` with the BlueDBM bit counts, so the
         // segment sits at bit 13.
-        for segnum in 0..(*dev).nr_segments() {
+        for segnum in 0..dev.nr_segments() {
             let lpn = (segnum as u32) << BLUEDBM_BLOCK_SHIFT;
-            (self.api.trim)(
-                mio,
-                lpn,
-                erase_size as u64,
-                erase_end_request,
-                self.context(),
-            );
+            // SAFETY: `mio` is the open memio handle and `trim` follows its
+            // callback contract.
+            unsafe {
+                (self.api.trim)(
+                    mio,
+                    lpn,
+                    erase_size as u64,
+                    erase_end_request,
+                    self.context(),
+                );
+            }
         }
         0
     }
@@ -476,20 +476,15 @@ impl Bluedbm {
     /// finish, mirroring C's `bluedbm_wait_erase_finish`. A segment is bad when
     /// its bad counter is non-zero, and its erase counter clears once every
     /// block in it is erased. Sleeps one second between polls, as C does.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into, and
-    /// `(*dev).badseg_bitmap` is a live `nr_segments.div_ceil(64)` u64
-    /// allocation when a segment can be bad. Missing or too-short counters
-    /// return without polling.
-    unsafe fn wait_erase_finish(&self, dev: *mut device, segnum: usize, nr_segments: usize) {
-        let Some(counters) = self.counters.get().as_ref() else {
+    fn wait_erase_finish_board(&self, dev: &DeviceRef<'_>, segnum: usize, nr_segments: usize) {
+        // SAFETY: the counters allocation lives for the backend's whole life.
+        let Some(counters) = (unsafe { self.counters.get().as_ref() }) else {
             pr_err!("erase wait has no counters (segnum: {})", segnum);
             return;
         };
         // The counters and bitmap are sized from the same `nr_segments`, so the
         // smaller of the two is the range both take.
-        let len = (*dev).nr_segments().min(counters.erase.len());
+        let len = dev.nr_segments().min(counters.erase.len());
         let Some(end_segment) = segnum.checked_add(nr_segments) else {
             pr_err!(
                 "erase wait overflows (segnum: {}, segments: {})",
@@ -509,13 +504,11 @@ impl Bluedbm {
         }
         // Report drops from earlier callbacks, then any the poll drops.
         counters.report_dropped();
-        let blocks_per_segment = (*dev).blocks_per_segment();
+        let blocks_per_segment = dev.blocks_per_segment();
         let mut segnum = segnum;
         while segnum < end_segment {
             if counters.badseg[segnum].load(Ordering::SeqCst) != 0 {
-                let words = (*dev).nr_segments().div_ceil(bits::BITS_PER_UINT64);
-                let bitmap = slice::from_raw_parts_mut((*dev).badseg_bitmap, words);
-                bits::set_bit(bitmap, segnum as u64);
+                dev.mark_bad_segment(segnum);
                 segnum += 1;
                 continue;
             }
@@ -525,96 +518,96 @@ impl Bluedbm {
                 segnum += 1;
                 continue;
             }
-            libc::sleep(1);
+            // SAFETY: `sleep` has no preconditions.
+            unsafe { libc::sleep(1) };
         }
         counters.report_dropped();
     }
 }
 
-impl DeviceOperations for Bluedbm {
-    /// Open the board, mirroring C's `bluedbm_open`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn open(&self, dev: *mut device, _name: *const c_char, flags: c_int) -> c_int {
-        configure_geometry(dev);
+impl DeviceBackend for Bluedbm {
+    fn open(&self, dev: &mut DeviceMut<'_>, _name: Option<&CStr>, flags: c_int) -> c_int {
+        set_geometry(dev);
 
-        let mio = (self.api.open)();
+        // SAFETY: `self.api.open` is the memio entry point.
+        let mio = unsafe { (self.api.open)() };
         if mio.is_null() {
             pr_err!("memio open failed");
             let ret = -libc::EFAULT;
-            let _ = self.close(dev);
+            let _ = DeviceBackend::close(self, dev);
             return ret;
         }
 
-        let ret = self.open_storage(dev, mio, flags);
+        let ret = self.open_storage_board(dev, mio, flags);
         if ret < 0 {
             // C reaches `bluedbm_close` through its `exception` label on every
             // allocation failure in the open sequence.
-            let _ = self.close(dev);
+            let _ = DeviceBackend::close(self, dev);
         }
         ret
     }
 
-    /// Write one page, mirroring C's `bluedbm_write`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn write(&self, dev: *mut device, request: *mut device_request) -> isize {
+    fn write(&self, dev: &DeviceRef<'_>, request: RequestToken) -> isize {
         let mio = self.mio.get();
         if mio.is_null() {
             pr_err!("memio global structure doesn't exist");
             return -(libc::EFAULT as isize);
         }
-        if (*request).data.is_null() {
+        if request.data_is_null() {
             pr_err!("you do not pass the data pointer to NULL");
             return -(libc::ENODATA as isize);
         }
-        if (*request).paddr.lpn == crate::device::PADDR_EMPTY {
+        if request.paddr().lpn == crate::device::PADDR_EMPTY {
             pr_err!("physical address is not specified...");
             return -(libc::EINVAL as isize);
         }
-        if (*request).flag != crate::device::DeviceDirection::Write as u32 {
+        if request.direction() != Some(DeviceDirection::Write) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
-                crate::device::DeviceDirection::Write as u32,
-                (*request).flag
+                DeviceDirection::Write as u32,
+                request.flag()
             );
             return -(libc::EINVAL as isize);
         }
-        let page_size = (*dev).page_size();
-        if (*request).data_len != page_size {
+        let page_size = dev.page_size();
+        let data_len = request.data_len();
+        if data_len != page_size {
             // C passes `(request->data_len, page_size)` to this format string,
             // so the two print under the wrong labels. Kept as C has it.
             pr_err!(
                 "data write size is must be {} (current: {})",
-                (*request).data_len,
+                data_len,
                 page_size
             );
             return -(libc::EINVAL as isize);
         }
 
-        let lpn = (*request).paddr.lpn;
+        let lpn = request.paddr().lpn;
 
         let dma = Box::into_raw(Box::new(BluedbmDma {
             tag: 0,
             data: ptr::null_mut(),
-            d_private: ptr::null_mut(),
+            user_rq: None,
             free_dma: self.api.free_dma,
         }));
-        (*dma).tag = (self.api.alloc_dma)(DMA_WRITE_BUF, ptr::addr_of_mut!((*dma).data)) as u32;
-        (*dma).d_private = request as *mut c_void;
-        if (*dma).data.is_null() {
+        // SAFETY: `dma` is live and `alloc_dma` fills its out-parameter.
+        unsafe {
+            (*dma).tag = (self.api.alloc_dma)(DMA_WRITE_BUF, ptr::addr_of_mut!((*dma).data)) as u32;
+        }
+        // SAFETY: `dma` is live.
+        if unsafe { (*dma).data.is_null() } {
             pr_err!("DMA allocation failed");
-            drop(Box::from_raw(dma));
+            // SAFETY: `dma` came from `Box::into_raw` above and has no owner.
+            unsafe { drop(Box::from_raw(dma)) };
             return -(libc::ENOMEM as isize);
         }
-        ptr::copy_nonoverlapping(
-            (*request).data as *const u8,
-            (*dma).data.cast::<u8>(),
-            page_size,
-        );
+        let src = request.data().expect("data pointer checked above");
+        // SAFETY: `dma.data` is the live DMA buffer of `page_size` bytes and
+        // `src` has the same length.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), (*dma).data.cast::<u8>(), page_size);
+            (*dma).user_rq = Some(request);
+        }
 
         let write_rq = Box::into_raw(Box::new(AsyncBdbmReq {
             type_: REQTYPE_IO_WRITE,
@@ -622,72 +615,79 @@ impl DeviceOperations for Bluedbm {
             private_data: dma as *mut c_void,
         }));
 
-        let ret = (self.api.write)(
-            mio,
-            lpn,
-            page_size as u64,
-            (*dma).data.cast::<u8>(),
-            0,
-            write_rq as *mut c_void,
-            (*dma).tag as c_int,
-        );
+        // SAFETY: `dma` is live and the allocation above succeeded.
+        let tag = unsafe { (*dma).tag };
+        // SAFETY: `dma` is live and the allocation above succeeded.
+        let data = unsafe { (*dma).data.cast::<u8>() };
+        // SAFETY: `mio` is open and `write_rq`/`dma` stay live for libmemio.
+        let ret = unsafe {
+            (self.api.write)(
+                mio,
+                lpn,
+                page_size as u64,
+                data,
+                0,
+                write_rq as *mut c_void,
+                tag as c_int,
+            )
+        };
         // C returns the value and leaks both structures. libmemio may have run
         // `end_rw_request` already, so freeing here could double free.
         ret as isize
     }
 
-    /// Read one page, mirroring C's `bluedbm_read`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn read(&self, dev: *mut device, request: *mut device_request) -> isize {
+    fn read(&self, dev: &DeviceRef<'_>, request: RequestToken) -> isize {
         let mio = self.mio.get();
         if mio.is_null() {
             pr_err!("memio global structure doesn't exist");
             return -(libc::EFAULT as isize);
         }
-        if (*request).data.is_null() {
+        if request.data_is_null() {
             pr_err!("you do not pass the data pointer to NULL");
             return -(libc::ENODATA as isize);
         }
-        if (*request).flag != crate::device::DeviceDirection::Read as u32 {
+        if request.direction() != Some(DeviceDirection::Read) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
-                crate::device::DeviceDirection::Read as u32,
-                (*request).flag
+                DeviceDirection::Read as u32,
+                request.flag()
             );
             return -(libc::EINVAL as isize);
         }
-        if (*request).paddr.lpn == crate::device::PADDR_EMPTY {
+        if request.paddr().lpn == crate::device::PADDR_EMPTY {
             pr_err!("physical address is not specified...");
             return -(libc::EINVAL as isize);
         }
-        let page_size = (*dev).page_size();
-        if (*request).data_len != page_size {
+        let page_size = dev.page_size();
+        let data_len = request.data_len();
+        if data_len != page_size {
             // C passes `(request->data_len, page_size)` here too, so the two
             // print under the wrong labels, as in `write`.
             pr_err!(
                 "data read size is must be {} (current: {})",
-                (*request).data_len,
+                data_len,
                 page_size
             );
             return -(libc::EINVAL as isize);
         }
 
-        let lpn = (*request).paddr.lpn;
+        let lpn = request.paddr().lpn;
 
         let dma = Box::into_raw(Box::new(BluedbmDma {
             tag: 0,
             data: ptr::null_mut(),
-            d_private: ptr::null_mut(),
+            user_rq: Some(request),
             free_dma: self.api.free_dma,
         }));
-        (*dma).tag = (self.api.alloc_dma)(DMA_READ_BUF, ptr::addr_of_mut!((*dma).data)) as u32;
-        (*dma).d_private = request as *mut c_void;
-        if (*dma).data.is_null() {
+        // SAFETY: `dma` is live and `alloc_dma` fills its out-parameter.
+        unsafe {
+            (*dma).tag = (self.api.alloc_dma)(DMA_READ_BUF, ptr::addr_of_mut!((*dma).data)) as u32;
+        }
+        // SAFETY: `dma` is live.
+        if unsafe { (*dma).data.is_null() } {
             pr_err!("DMA allocation failed");
-            drop(Box::from_raw(dma));
+            // SAFETY: `dma` came from `Box::into_raw` above and has no owner.
+            unsafe { drop(Box::from_raw(dma)) };
             return -(libc::ENOMEM as isize);
         }
 
@@ -697,87 +697,84 @@ impl DeviceOperations for Bluedbm {
             private_data: dma as *mut c_void,
         }));
 
-        let ret = (self.api.read)(
-            mio,
-            lpn,
-            page_size as u64,
-            (*dma).data.cast::<u8>(),
-            0,
-            read_rq as *mut c_void,
-            (*dma).tag as c_int,
-        );
+        // SAFETY: `dma` is live and the allocation above succeeded.
+        let tag = unsafe { (*dma).tag };
+        // SAFETY: `dma` is live and the allocation above succeeded.
+        let data = unsafe { (*dma).data.cast::<u8>() };
+        // SAFETY: `mio` is open and `read_rq`/`dma` stay live for libmemio.
+        let ret = unsafe {
+            (self.api.read)(
+                mio,
+                lpn,
+                page_size as u64,
+                data,
+                0,
+                read_rq as *mut c_void,
+                tag as c_int,
+            )
+        };
         // C returns the value and leaks both structures. libmemio may have run
         // `end_rw_request` already, so freeing here could double free.
         ret as isize
     }
 
-    /// Erase a segment, mirroring C's `bluedbm_erase`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into and `request` is a
-    /// live request.
-    unsafe fn erase(&self, dev: *mut device, request: *mut device_request) -> c_int {
+    fn erase(&self, dev: &DeviceRef<'_>, request: RequestToken) -> c_int {
         let mio = self.mio.get();
         if mio.is_null() {
             pr_err!("memio global structure doesn't exist");
             return -libc::EFAULT;
         }
-        if (*request).flag != crate::device::DeviceDirection::Erase as u32 {
+        if request.direction() != Some(DeviceDirection::Erase) {
             pr_err!(
                 "request type is not matched (expected: {}, current: {})",
-                crate::device::DeviceDirection::Erase as u32,
-                (*request).flag
+                DeviceDirection::Erase as u32,
+                request.flag()
             );
             return -libc::EINVAL;
         }
-        if (*request).paddr.lpn == crate::device::PADDR_EMPTY {
+        if request.paddr().lpn == crate::device::PADDR_EMPTY {
             pr_err!("physical address is not specified...");
             return -libc::EINVAL;
         }
 
-        let page_size = (*dev).page_size();
+        let page_size = dev.page_size();
         // C's `(uint32_t)device_get_pages_per_segment`.
-        let pages_per_segment = (*dev).pages_per_segment() as u32;
+        let pages_per_segment = dev.pages_per_segment() as u32;
         // C's `segnum = addr.format.block` with the BlueDBM bit counts.
-        let segnum = (*request).paddr.lpn >> BLUEDBM_BLOCK_SHIFT;
-        if segnum as usize >= (*dev).nr_segments() {
+        let segnum = request.paddr().lpn >> BLUEDBM_BLOCK_SHIFT;
+        if segnum as usize >= dev.nr_segments() {
             pr_err!(
                 "invalid segment detected (segnum: {}, max: {})",
                 segnum,
-                (*dev).nr_segments()
+                dev.nr_segments()
             );
             return -libc::EINVAL;
         }
 
-        if let Some(end_rq) = (*request).end_rq {
-            end_rq(request);
-        }
+        request.complete();
         let erase_size = pages_per_segment as usize * page_size;
         let lpn = segnum << BLUEDBM_BLOCK_SHIFT;
-        (self.api.trim)(
-            mio,
-            lpn,
-            erase_size as u64,
-            erase_end_request,
-            self.context(),
-        );
-        self.wait_erase_finish(dev, segnum as usize, 1);
+        // SAFETY: `mio` is open and the callback context outlives the trim.
+        unsafe {
+            (self.api.trim)(
+                mio,
+                lpn,
+                erase_size as u64,
+                erase_end_request,
+                self.context(),
+            );
+        }
+        self.wait_erase_finish_board(dev, segnum as usize, 1);
         0
     }
 
-    /// Close the board, mirroring C's `bluedbm_close`.
-    ///
-    /// # Safety
-    /// `dev` is the device this backend was installed into.
-    unsafe fn close(&self, dev: *mut device) -> c_int {
+    fn close(&self, dev: &mut DeviceMut<'_>) -> c_int {
         if !self.mio.get().is_null() {
-            (self.api.close)(self.mio.get());
+            // SAFETY: `mio` is the open memio handle.
+            unsafe { (self.api.close)(self.mio.get()) };
             self.mio.set(ptr::null_mut());
         }
-        if !(*dev).badseg_bitmap.is_null() {
-            libc::free((*dev).badseg_bitmap as *mut c_void);
-            (*dev).badseg_bitmap = ptr::null_mut();
-        }
+        dev.release_badseg_bitmap();
         // The counters stay allocated here and at uninstall: the wait leaves a
         // segment as soon as one block reports bad, so up to
         // `blocks_per_segment - 1` callbacks can still index these vectors.
@@ -826,33 +823,30 @@ unsafe extern "C" fn end_rw_request(rw_req: *mut AsyncBdbmReq) {
         return;
     }
 
-    let dma = (*rw_req).private_data as *mut BluedbmDma;
-    if dma.is_null() {
+    let dma_ptr = (*rw_req).private_data as *mut BluedbmDma;
+    if dma_ptr.is_null() {
         pr_warn!("NULL request detected (rw_req: {:p})", rw_req);
         drop(Box::from_raw(rw_req));
         return;
     }
-    let user_rq = (*dma).d_private as *mut device_request;
-    assert!(!user_rq.is_null());
+    let mut dma = Box::from_raw(dma_ptr);
+    let mut user_rq = dma.user_rq.take().expect("DMA carries a user request");
 
     match (*rw_req).type_ {
-        REQTYPE_IO_WRITE => ((*dma).free_dma)(DMA_WRITE_BUF, (*dma).tag as c_int),
+        REQTYPE_IO_WRITE => (dma.free_dma)(DMA_WRITE_BUF, dma.tag as c_int),
         REQTYPE_IO_READ => {
-            ptr::copy_nonoverlapping(
-                (*dma).data as *const u8,
-                (*user_rq).data as *mut u8,
-                (*user_rq).data_len,
-            );
-            ((*dma).free_dma)(DMA_READ_BUF, (*dma).tag as c_int);
+            let len = user_rq.data_len();
+            let src = slice::from_raw_parts(dma.data as *const u8, len);
+            let dst = user_rq.data_mut().expect("read request has a data buffer");
+            dst.copy_from_slice(src);
+            (dma.free_dma)(DMA_READ_BUF, dma.tag as c_int);
         }
         _ => pr_warn!("unknown request type detected (flag: {})", (*rw_req).type_),
     }
-    drop(Box::from_raw(dma));
+    drop(dma);
     drop(Box::from_raw(rw_req));
 
-    if let Some(end_rq) = (*user_rq).end_rq {
-        end_rq(user_rq);
-    }
+    user_rq.complete();
 }
 
 /// Close the board, mirroring C's `bluedbm_close` reached through `dev->d_op`.
@@ -870,6 +864,14 @@ pub unsafe extern "C" fn ffi_bluedbm_close(dev: *mut device) -> c_int {
     }
 }
 
+/// Native init routine used by the device module table.
+pub(crate) fn init_backend(dev: &mut DeviceMut<'_>, flags: u64) -> c_int {
+    let _ = flags;
+    dev.install_backend(Bluedbm::new());
+    dev.set_submodule_exit(Some(ffi_bluedbm_device_exit));
+    0
+}
+
 /// Initialize the `BlueDBM` backend, mirroring C's `bluedbm_device_init`: C
 /// allocates and zeroes `struct bluedbm` and installs the vtable, ignoring
 /// `flags` and not opening the board, and neither does this.
@@ -878,13 +880,12 @@ pub unsafe extern "C" fn ffi_bluedbm_close(dev: *mut device) -> c_int {
 /// `dev` is `NULL` or a live device with no backend installed yet.
 #[no_mangle]
 pub unsafe extern "C" fn ffi_bluedbm_device_init(dev: *mut device, flags: u64) -> c_int {
-    let _ = flags;
     if dev.is_null() {
         return -libc::EINVAL;
     }
-    (*dev).install_backend(Bluedbm::new());
-    (*dev).d_submodule_exit = Some(ffi_bluedbm_device_exit);
-    0
+    // SAFETY: `dev` is a live device with no backend installed yet.
+    let mut board = DeviceMut::from_raw(dev);
+    init_backend(&mut board, flags)
 }
 
 /// Deallocate the `BlueDBM` backend, mirroring C's `bluedbm_device_exit`.
@@ -894,11 +895,16 @@ pub unsafe extern "C" fn ffi_bluedbm_device_init(dev: *mut device, flags: u64) -
 /// [`ffi_bluedbm_device_init`].
 #[no_mangle]
 pub unsafe extern "C" fn ffi_bluedbm_device_exit(dev: *mut device) -> c_int {
-    if dev.is_null() || (*dev).d_private.is_null() {
+    if dev.is_null() {
+        return 0;
+    }
+    // SAFETY: `dev` is a live device from the device module.
+    let mut board = DeviceMut::from_raw(dev);
+    if !board.has_backend() {
         return 0;
     }
     let _ = ffi_bluedbm_close(dev);
-    (*dev).uninstall_backend::<Bluedbm>();
+    board.uninstall_backend::<Bluedbm>();
     0
 }
 
@@ -906,12 +912,66 @@ pub unsafe extern "C" fn ffi_bluedbm_device_exit(dev: *mut device) -> c_int {
 mod tests {
     use super::*;
     use crate::bits;
-    use crate::device::{device_address, DeviceDirection, DeviceModule, Request, PADDR_EMPTY};
-    use core::mem::MaybeUninit;
+    use crate::device::{
+        device_address, device_request, DeviceDirection, DeviceModule, Request, PADDR_EMPTY,
+    };
+    use core::mem::{size_of, MaybeUninit};
     use core::ptr::NonNull;
 
     fn zeroed_device() -> device {
         unsafe { MaybeUninit::<device>::zeroed().assume_init() }
+    }
+
+    unsafe fn configure_geometry(dev: &mut device) {
+        let mut board = DeviceMut::from_raw(dev as *mut device);
+        set_geometry(&mut board);
+    }
+
+    impl Bluedbm {
+        unsafe fn open(&self, dev: &mut device, name: *const c_char, flags: c_int) -> c_int {
+            let mut board = DeviceMut::from_raw(dev as *mut device);
+            let name = if name.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(name))
+            };
+            DeviceBackend::open(self, &mut board, name, flags)
+        }
+
+        unsafe fn write(&self, dev: &mut device, request: *mut device_request) -> isize {
+            let board = DeviceRef::from_raw(dev as *mut device);
+            DeviceBackend::write(self, &board, RequestToken::from_raw(request))
+        }
+
+        unsafe fn read(&self, dev: &mut device, request: *mut device_request) -> isize {
+            let board = DeviceRef::from_raw(dev as *mut device);
+            DeviceBackend::read(self, &board, RequestToken::from_raw(request))
+        }
+
+        unsafe fn erase(&self, dev: &mut device, request: *mut device_request) -> c_int {
+            let board = DeviceRef::from_raw(dev as *mut device);
+            DeviceBackend::erase(self, &board, RequestToken::from_raw(request))
+        }
+
+        unsafe fn close(&self, dev: &mut device) -> c_int {
+            let mut board = DeviceMut::from_raw(dev as *mut device);
+            DeviceBackend::close(self, &mut board)
+        }
+
+        unsafe fn open_storage(&self, dev: &mut device, mio: *mut memio_t, flags: c_int) -> c_int {
+            let mut board = DeviceMut::from_raw(dev as *mut device);
+            self.open_storage_board(&mut board, mio, flags)
+        }
+
+        unsafe fn clear(&self, dev: &mut device) -> c_int {
+            let board = DeviceRef::from_raw(dev as *mut device);
+            self.clear_board(&board)
+        }
+
+        unsafe fn wait_erase_finish(&self, dev: &mut device, segnum: usize, nr_segments: usize) {
+            let board = DeviceRef::from_raw(dev as *mut device);
+            self.wait_erase_finish_board(&board, segnum, nr_segments);
+        }
     }
 
     /// A backend with a non-null, never dereferenced handle, so write/read/
@@ -1514,7 +1574,7 @@ mod tests {
                 let dma = Box::into_raw(Box::new(BluedbmDma {
                     tag: 1,
                     data: dma_page.as_mut_ptr() as *mut c_char,
-                    d_private: request.as_ptr() as *mut c_void,
+                    user_rq: Some(RequestToken::from_raw(request.as_ptr())),
                     free_dma: counting_free_dma,
                 }));
                 let rw_req = Box::into_raw(Box::new(AsyncBdbmReq {

@@ -1,7 +1,7 @@
 //! Page FTL write path, ported from `ftl/page/page-write.c`.
 //!
-//! [`write_page`] mirrors C's `page_ftl_write` and `write_end_rq` its static
-//! `page_ftl_write_end_rq` completion callback. `invalidate`,
+//! [`write_page`] mirrors C's `page_ftl_write`; the adapter's completion wait
+//! replaces C's static `page_ftl_write_end_rq` callback. `invalidate`,
 //! `read_for_overwrite` and `update_metadata` mirror C's file-static helpers.
 //! The C-ABI entry point is [`ffi_page_ftl_write`].
 //!
@@ -14,28 +14,27 @@
 //! joins the GC queue once it has no free page left. The return value is the
 //! caller's byte count, not the page written.
 //!
-//! A partial write prepares its page in a reusable per-worker buffer instead of
-//! allocating one per call, and the completion callback returns it to that
-//! worker. The device still programs a whole physical page per partial write,
-//! because NAND cannot rewrite part of a page: a 4K write to an 8K page writes
-//! 8K and doubles the physical bytes per logical byte. That amplification is
-//! inherent to the page geometry, not a buffer allocation cost.
+//! A partial write prepares its page in a reusable per-worker buffer instead
+//! of allocating one per call, and `write_page` returns it after the
+//! synchronous device write. The device still programs a whole physical page
+//! per partial write, because NAND cannot rewrite part of a page: a 4K write
+//! to an 8K page writes 8K and doubles the physical bytes per logical byte.
+//! That amplification is inherent to the page geometry, not a buffer
+//! allocation cost.
 //!
 //! Deviations from C are in the [`crate::ftl`] module docs.
 
 use core::cell::Cell;
-use core::ffi::c_void;
-use core::mem;
 use core::sync::atomic::Ordering;
 use std::io;
 
 use crate::bits;
 use crate::device::{
-    device_address, device_request, DeviceDirection, Request, DEVICE_DEFAULT_REQUEST, PADDR_EMPTY,
+    device_address, device_request, page_request_from_raw, DeviceDirection, PADDR_EMPTY,
 };
 use crate::ftl::page_map;
 use crate::ftl::page_read;
-use crate::ftl::{PageFtl, PageFtlLock};
+use crate::ftl::{PageFtl, PageFtlLock, PageRequest};
 use crate::{pr_debug, pr_err};
 
 std::thread_local! {
@@ -55,30 +54,6 @@ fn take_page_buffer(page_size: usize) -> Vec<u8> {
 /// Return a page buffer to this worker for the next partial write.
 fn return_page_buffer(buffer: Vec<u8>) {
     WORKER_PAGE_BUFFER.with(|cell| cell.set(Some(buffer)));
-}
-
-/// C's `page_ftl_write_end_rq`: return the page buffer, when this write owned
-/// one, to the worker for reuse, and release the request that carried it.
-///
-/// # Safety
-/// `request` is a live request produced by [`write_page`], not used afterwards.
-/// Its `data` points at a `data_len` byte page buffer, a forgotten `Vec` the
-/// callback returns to the worker when `rq_private` is not null, and the
-/// caller's own buffer, which it must not touch, when `rq_private` is null.
-unsafe extern "C" fn write_end_rq(request: *mut device_request) {
-    // C's `free(request->data)` (`ftl/page/page-write.c:61`). A page buffer
-    // came from the worker, so its length equals its capacity and it goes back
-    // for reuse. A whole-page write left `rq_private` null, so `data` is the
-    // caller's buffer, which must not be freed here.
-    if !(*request).rq_private.is_null() {
-        let buffer = Vec::from_raw_parts(
-            (*request).data as *mut u8,
-            (*request).data_len,
-            (*request).data_len,
-        );
-        return_page_buffer(buffer);
-    }
-    crate::device::ffi_device_free_request(request);
 }
 
 /// C's `page_ftl_invalidate`: drop the mapping of `lpn`, unlink it from its
@@ -116,28 +91,14 @@ fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
 /// page, splices the new bytes into it and writes the result to a fresh page.
 ///
 /// # Errors
-/// `ENOMEM` when the read request cannot be allocated, and `EFAULT` for any
-/// read failure, the error code C reports.
+/// `EFAULT` for any read failure, the error code C reports.
 fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
 
-    let mut read_rq = match Request::new() {
-        Ok(request) => request,
-        Err(_) => {
-            pr_err!("crete read request failed");
-            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
-        }
-    };
-
     // C reads from the start of the page holding `lpn`, not from the sector the
     // caller wrote at (`ftl/page/page-write.c:95-98`).
-    read_rq.flag = DeviceDirection::Read.into();
-    read_rq.sector = lpn * page_size;
-    read_rq.data_len = page_size;
-    read_rq.data = buffer.as_mut_ptr() as *mut c_void;
-    read_rq.end_rq = None;
-
-    if page_read::read_page(pgftl, &mut read_rq).is_err() {
+    let mut read_request = PageRequest::new(DeviceDirection::Read, lpn * page_size, buffer);
+    if page_read::read_page(pgftl, &mut read_request).is_err() {
         pr_err!("previous buffer read failed");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
@@ -179,8 +140,8 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
 /// A whole-page request replaces every byte, so it skips the page buffer and
 /// the read for overwrite and hands the caller's bytes to the device. A
 /// partial request uses this worker's reusable page buffer, returned for reuse
-/// by the completion callback. The device still programs the whole page, so a
-/// partial write consumes physical page granularity bytes.
+/// after the synchronous device write. The device still programs the whole
+/// page, so a partial write consumes physical page granularity bytes.
 ///
 /// Returns the number of bytes written, `request.data_len`, not the page size.
 ///
@@ -194,14 +155,14 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
 /// # Panics
 /// When the FTL has no backing device or the backend exposes no write
 /// operation.
-pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Result<usize> {
+pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<usize> {
     let page_size = pgftl.dev().page_size();
-    let write_size = request.data_len;
-    let sector = request.sector;
+    let write_size = request.data_len();
+    let sector = request.sector();
     let lpn = pgftl.lpn(sector);
     let offset = pgftl.page_offset(sector);
 
-    // C checks `lpn > nr_entries` (`ftl/page/page-write.c:175-179`), letting
+    // C checks `lpn > nr_entries` (`ftl/page/page_write.c:175-179`), letting
     // the slot one past the table through and reading `trans_map` out of
     // bounds. `update_map` already refuses that slot with `lpn >= map_size`
     // (`src/ftl/page_map.rs`), and this guard matches it. See `crate::ftl`.
@@ -226,10 +187,10 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
     };
 
     // A whole-page write replaces every byte, so it needs neither a page buffer
-    // nor the read for overwrite: the device takes the caller's bytes and the
-    // completion callback has nothing to return. A partial write still needs a
-    // whole page buffer, because NAND cannot be written in place.
-    let uses_page_buffer = !(offset == 0 && write_size == page_size && !request.data.is_null());
+    // nor the read for overwrite: the device takes the caller's bytes. A
+    // partial write still needs a whole page buffer, because NAND cannot be
+    // written in place.
+    let uses_page_buffer = !(offset == 0 && write_size == page_size && request.has_data());
 
     let mut buffer = if uses_page_buffer {
         take_page_buffer(page_size)
@@ -249,82 +210,27 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut device_request) -> io::Resu
         }
     }
 
-    // C's `memcpy(&buffer[offset], request->data, write_size)`
-    // (`ftl/page/page-write.c:211`). Only the page buffer path copies: a
-    // whole-page write hands `request->data` to the device.
-    // SAFETY: the request contract ties `data` to `data_len` writable bytes for
-    // the duration of this call.
-    let src = match unsafe { request.buffer_mut() } {
-        Some(src) => src,
-        None => {
-            if uses_page_buffer {
-                return_page_buffer(buffer);
-            }
-            pr_err!("write data pointer is NULL");
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
-        }
-    };
-
-    // SAFETY: the allocator takes only a flag and returns an owned request or
-    // null.
-    let page_rq = unsafe { crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
-    if page_rq.is_null() {
+    let Some(src) = request.data_mut() else {
         if uses_page_buffer {
             return_page_buffer(buffer);
         }
-        pr_err!("memory allocation failed");
-        return Err(io::Error::from_raw_os_error(libc::ENOMEM));
-    }
-
-    let buffer_ptr = if uses_page_buffer {
-        buffer[offset..offset + write_size].copy_from_slice(src);
-        let buffer_ptr = buffer.as_mut_ptr();
-        mem::forget(buffer);
-        buffer_ptr
-    } else {
-        src.as_mut_ptr()
+        pr_err!("write data pointer is NULL");
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
     };
-
-    // SAFETY: `page_rq` is a non-null request owned by this function.
-    unsafe {
-        (*page_rq).flag = DeviceDirection::Write.into();
-        (*page_rq).data = buffer_ptr as *mut c_void;
-        (*page_rq).paddr = paddr;
-        // A null `rq_private` tells `write_end_rq` that `data` is the caller's
-        // buffer, not a page buffer it owns.
-        (*page_rq).rq_private = if uses_page_buffer {
-            pgftl as *mut PageFtl as *mut c_void
-        } else {
-            core::ptr::null_mut()
-        };
-        (*page_rq).data_len = page_size;
-        (*page_rq).end_rq = Some(write_end_rq);
+    if uses_page_buffer {
+        // C's `memcpy(&buffer[offset], request->data, write_size)`
+        // (`ftl/page/page-write.c:211`).
+        buffer[offset..offset + write_size].copy_from_slice(&src[..write_size]);
     }
+    let payload: &[u8] = if uses_page_buffer { &buffer } else { src };
 
-    let dev_ptr = pgftl.dev;
-    // SAFETY: `dev_ptr` is the live backing device and `page_rq` is the owned
-    // request built above.
-    let ret = unsafe {
-        let ops = (*dev_ptr).d_op;
-        let write = (*ops).write.expect("device backend has no write operation");
-        write(dev_ptr, page_rq)
-    };
-    if ret != page_size as isize {
+    let result = pgftl.dev().write_page(paddr, payload);
+    if uses_page_buffer {
+        return_page_buffer(buffer);
+    }
+    if let Err(err) = result {
         pr_err!("device write failed (ppn: {})", paddr);
-        // A backend that fails does not run the completion callback, so a
-        // page buffer and the request are still ours.
-        // SAFETY: on this error path `page_rq` has not been handed to a
-        // callback, and `buffer_ptr` is our forgotten page allocation when
-        // `uses_page_buffer` is set.
-        unsafe {
-            if uses_page_buffer {
-                let buffer = Vec::from_raw_parts(buffer_ptr, page_size, page_size);
-                return_page_buffer(buffer);
-            }
-            crate::device::ffi_device_free_request(page_rq);
-        }
-        let errno = if ret < 0 { -ret as i32 } else { libc::EIO };
-        return Err(io::Error::from_raw_os_error(errno));
+        return Err(err);
     }
 
     update_metadata(pgftl, paddr, sector);
@@ -353,10 +259,11 @@ pub unsafe extern "C" fn ffi_page_ftl_write(
         return -(libc::EINVAL as isize);
     }
 
+    let mut page_request = page_request_from_raw(request);
     // SAFETY: the null checks above keep `pgftl` live and the FFI contract
     // holds its mutex for this call.
     let mut lock = unsafe { PageFtlLock::acquire(pgftl) };
-    match write_page(lock.get(), &mut *request) {
+    match write_page(lock.get(), &mut page_request) {
         Ok(len) => {
             crate::device::ffi_device_free_request(request);
             len as isize
@@ -368,8 +275,9 @@ pub unsafe extern "C" fn ffi_page_ftl_write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{device, device_operations, DEVICE_PAGE_SIZE};
+    use crate::device::{device, device_operations, DEVICE_DEFAULT_REQUEST, DEVICE_PAGE_SIZE};
     use crate::ftl::test_support::{self, Fixture};
+    use core::ffi::c_void;
     use core::ptr;
 
     /// Two segments of four pages each, over a real ramdisk.
@@ -381,29 +289,6 @@ mod tests {
     /// [`crate::ftl::test_support`], shared with the garbage collection tests.
     fn new_fixture() -> Fixture {
         Fixture::new(NR_SEGMENTS, PAGES_PER_SEGMENT)
-    }
-
-    #[test]
-    fn completion_returns_the_page_buffer_to_the_worker() {
-        WORKER_PAGE_BUFFER.with(|cell| cell.set(None));
-
-        let mut buffer = vec![0x5au8; DEVICE_PAGE_SIZE];
-        let page_ptr = buffer.as_ptr();
-        let request = unsafe { crate::device::ffi_device_alloc_request(DEVICE_DEFAULT_REQUEST) };
-        assert!(!request.is_null());
-        // SAFETY: the fresh request is fields the test fills before the
-        // callback consumes it, and `buffer` is its forgotten page buffer.
-        unsafe {
-            (*request).data = buffer.as_mut_ptr() as *mut c_void;
-            (*request).data_len = DEVICE_PAGE_SIZE;
-            (*request).rq_private = ptr::dangling_mut::<c_void>();
-            mem::forget(buffer);
-            write_end_rq(request);
-        }
-
-        let returned = take_page_buffer(DEVICE_PAGE_SIZE);
-        assert_eq!(returned.as_ptr(), page_ptr);
-        assert_eq!(returned[0], 0x5a);
     }
 
     #[test]
@@ -680,12 +565,7 @@ mod tests {
     fn null_write_buffer_is_rejected() {
         let mut f = new_fixture();
 
-        let mut request = Request::new().expect("allocate a request");
-        request.flag = DeviceDirection::Write.into();
-        request.sector = 0;
-        request.data_len = 8;
-        request.data = ptr::null_mut();
-        request.end_rq = None;
+        let mut request = PageRequest::from_parts(Some(DeviceDirection::Write), 0, None, 8);
 
         let err = write_page(&mut f.pgftl, &mut request).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
