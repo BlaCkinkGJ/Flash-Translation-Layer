@@ -64,10 +64,11 @@ ABI entry points and layouts.
 FTL factory `ftl::page_interface::init_module`.
 
 `src/ftl/mod.rs` defines the `Ftl` trait, the contract every FTL policy
-implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `teardown`
-and `total_size`, and requires `Send`. `src/flash.rs` is the native interface:
-`FlashHandle` owns the shared `Arc<Mutex<()>>` and the boxed `Option<Box<dyn
-Ftl>>` in a `RefCell`, with no C layouts or unsafe blocks.
+implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `flush`,
+`teardown` and `total_size`, and requires `Send`. `src/flash.rs` is the
+native interface: `FlashHandle` owns the shared `Arc<Mutex<()>>` and the
+boxed `Option<Box<dyn Ftl>>` in a `RefCell`, with no C layouts or unsafe
+blocks.
 
 `src/ffi_flash.rs` owns the C boundary. It defines the `#[repr(C)]`
 `flash_device` and `flash_operations` mirrors, the `FfiFlash` wrapper that
@@ -89,12 +90,12 @@ that open without a collector. A read or write splits the caller's slice into
 one `PageRequest` per page touched. `PageRequest` borrows the payload rather
 than carrying a raw C pointer.
 
-`page_core` owns lifecycle, journal recovery and request dispatch. `page_read`,
-`page_write`, `page_gc` and `page_map` implement the data paths and segment
-collection. `journal` owns the on-device record framing, checkpoint slots,
-replay and compaction. The collector thread holds a clone of the shared
-`Arc<Mutex<PageFtl>>` state and the stop flag, sleeps between passes and locks
-the state mutex for each pass.
+`page_core` owns lifecycle, journal recovery, request dispatch and the
+device flush operation. `page_read`, `page_write`, `page_gc` and `page_map`
+implement the data paths and segment collection. `journal` owns the on-device
+record framing, checkpoint slots, replay and compaction. The collector thread
+holds a clone of the shared `Arc<Mutex<PageFtl>>` state and the stop flag,
+sleeps between passes and locks the state mutex for each pass.
 
 ### 2.3 Device layer
 

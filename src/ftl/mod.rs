@@ -190,6 +190,10 @@
 //!   zone calls `fsync` on its write descriptor, and bluedbm and raspberry
 //!   return success without a barrier because their libraries expose none.
 //!   Those two backends stay outside the power-loss guarantee.
+//! - `Ftl::flush` flushes the attached journal through `journal::flush_journal`,
+//!   which marks the journal broken on a device flush failure. Without a
+//!   journal, including the `no-journal` feature, it calls the backend
+//!   `Device::flush` directly so pending file-backend pages reach the file.
 //! - The `ioctl` slot of [`crate::ffi_flash::flash_operations`] is narrowed to
 //!   the one argument shape the two callers in this repository use
 //!   (`integration-test.rs:322`, `example/rw_example.rs:97`), because C declares
@@ -256,6 +260,9 @@ pub(crate) trait Ftl: Send {
     /// Close the FTL.
     fn close(&mut self) -> c_int;
 
+    /// Flush pending writes to the backing device.
+    fn flush(&mut self) -> c_int;
+
     /// Tear the FTL down when the module is released.
     fn teardown(&mut self) -> c_int {
         let _ = self.close();
@@ -287,6 +294,10 @@ impl<T: Ftl + ?Sized> Ftl for Box<T> {
 
     fn close(&mut self) -> c_int {
         (**self).close()
+    }
+
+    fn flush(&mut self) -> c_int {
+        (**self).flush()
     }
 
     fn teardown(&mut self) -> c_int {

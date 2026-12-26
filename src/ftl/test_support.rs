@@ -34,6 +34,8 @@ pub struct TestFaults {
     pub fail_erase: AtomicBool,
     /// Fail every open with `EIO`.
     pub fail_open: AtomicBool,
+    /// Fail every flush with `EIO`.
+    pub fail_flush: AtomicBool,
     /// Report a short write.
     pub short_write: AtomicBool,
     /// Keep the board geometry installed before open.
@@ -98,6 +100,13 @@ impl DeviceBackend for TestBackend {
 
     fn close(&mut self, board: &mut Board) -> c_int {
         self.inner.close(board)
+    }
+
+    fn flush(&mut self, board: &Board) -> c_int {
+        if TestFaults::enabled(&self.faults.fail_flush) {
+            return -libc::EIO;
+        }
+        self.inner.flush(board)
     }
 }
 

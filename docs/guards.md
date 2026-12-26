@@ -214,12 +214,15 @@ real dependency cannot run on every machine.
 | libmemio symbols | `src/device/bluedbm.rs` | the library in a test build |
 | `TestBackend` and `TestFaults` | `src/ftl/test_support.rs` | failing backend |
 | `TestFlash` | `src/device/test_flash.rs` | persistent fault backend |
+| `BlockDevice` and `MockFtl` | `nbd-ftl.rs` | NBD FTL flush seam |
 
 `module_init_with` takes its table as a parameter, so the shipped table and a
 mock table run the same code. `NandApi` and `MemioApi` are structs of function
 pointers filled from the real symbols in `system` and from fakes in
-`fake_api`. `TestBackend` wraps a real ramdisk and injects read, erase, open
-and short-write failures for the page FTL tests.
+`fake_api`. `TestBackend` wraps a real ramdisk and injects read, erase, open,
+short-write and flush failures for the page FTL tests. `MockFtl` implements
+the NBD server's `BlockDevice` trait so flush commands and failures can be
+observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
 `Board::badseg_bitmap_len` in `src/device/mod.rs`, and the `RESERVED_SEGMENTS`

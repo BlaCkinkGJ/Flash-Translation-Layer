@@ -169,6 +169,11 @@ impl Ftl for PageFtlHandle {
         page_core::close_with_status(&mut state, panicked)
     }
 
+    fn flush(&mut self) -> c_int {
+        let mut state = crate::ftl::lock_recover(&self.state);
+        Ftl::flush(&mut *state)
+    }
+
     fn total_size(&self) -> Option<usize> {
         let state = crate::ftl::lock_recover(&self.state);
         Ftl::total_size(&*state)
@@ -284,6 +289,10 @@ impl Ftl for PageFtl {
 
     fn close(&mut self) -> c_int {
         page_core::close(self)
+    }
+
+    fn flush(&mut self) -> c_int {
+        page_core::flush(self)
     }
 
     fn total_size(&self) -> Option<usize> {

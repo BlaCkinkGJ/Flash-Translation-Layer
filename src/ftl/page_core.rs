@@ -343,6 +343,25 @@ pub(crate) fn close(pgftl: &mut PageFtl) -> c_int {
     close_with_status(pgftl, false)
 }
 
+/// Flush pending writes to the device backend.
+///
+/// With an attached journal this uses the same failure handling as the data
+/// paths: a failed device flush marks the journal broken. Without one, such
+/// as under the `no-journal` feature or a directly built test FTL, it calls
+/// the backend flush directly so pending writes become durable.
+#[must_use]
+pub fn flush(pgftl: &mut PageFtl) -> c_int {
+    if !pgftl.has_device() {
+        return -libc::ENODEV;
+    }
+    let result = if pgftl.journal.is_some() {
+        journal::flush_journal(pgftl)
+    } else {
+        pgftl.dev_mut().flush()
+    };
+    result.map_or_else(|err| -(err.raw_os_error().unwrap_or(libc::EIO)), |()| 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,6 +729,29 @@ mod tests {
         assert_eq!(close(f.pgftl.as_mut()), 0);
         assert!(f.pgftl.gc_list.is_empty());
         assert!(f.pgftl.segments.is_empty());
+    }
+
+    #[test]
+    fn flush_reports_device_failure_and_marks_the_journal_broken() {
+        let mut f = opened_fixture();
+        assert_eq!(flush(f.pgftl.as_mut()), 0);
+
+        f.faults.fail_flush.store(true, Ordering::SeqCst);
+        assert_eq!(flush(f.pgftl.as_mut()), -libc::EIO);
+        if let Some(journal) = f.pgftl.journal.as_ref() {
+            assert!(journal.broken, "a failed flush marks the journal broken");
+        }
+        f.faults.fail_flush.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn handle_flush_dispatches_to_the_ftl() {
+        let (mut handle, faults) = opened_handle();
+        assert_eq!(handle.flush(), 0);
+        faults.fail_flush.store(true, Ordering::SeqCst);
+        assert_eq!(handle.flush(), -libc::EIO);
+        faults.fail_flush.store(false, Ordering::SeqCst);
+        assert_eq!(handle.close(), 0);
     }
 
     #[test]
