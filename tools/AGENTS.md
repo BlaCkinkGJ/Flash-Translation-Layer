@@ -9,7 +9,8 @@ in [docs/orchestrator.md](../docs/orchestrator.md).
 
 ## ftl.yaml and its generated file
 
-`ftl.yaml` holds the page FTL's three GC tuning values and one geometry
+`ftl.yaml` holds the page FTL's GC tuning values, its clean read-cache
+capacity (`cache_pages`, where zero disables the cache) and one geometry
 section per backend (`ramdisk`, `file`, `zone`, `bluedbm`, `raspberry`).
 `make config` regenerates `src/ftl_config.rs`, which is committed so
 `cargo build` needs no Python. `make check-config` fails with a diff when it is

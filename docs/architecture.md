@@ -199,13 +199,20 @@ requests directly to Rust tests are gone. Tests call the native `Ftl`,
 3. `PageFtl::read` splits the slice into one `PageRequest` per page and calls
    `page_read::read_page`.
 4. `page_read::read_page` resolves the LPN, looks up `trans_map`, rejects an
-   out-of-range LPN or page overflow, zero fills an unmapped page, and reads a
-   mapped page through `Device::read_page`.
+   out-of-range LPN or page overflow, zero fills an unmapped page, and serves a
+   matched clean cache entry without a device read. A miss reads the whole
+   mapped page through `Device::read_page` and fills the cache when its
+   `fill_cache` flag is set.
 5. `Device` calls the boxed backend's `read`, converts a negative result to an
    errno and returns the result to the FTL.
 
 A whole-page read hands the caller's slice directly to the backend. A partial
-read stages the page in a scratch `Vec` and copies the requested subrange.
+read stages the page in a scratch `Vec`, copies the requested subrange and
+caches the whole page on a miss. The overwrite preparation and GC copy pass
+`fill_cache = false`, so a page about to lose its mapping does not take a cache
+entry. `page_map::update_map` invalidates the changed LPN. Cache capacity is
+`PAGE_FTL_CACHE_PAGES` from `tuning.cache_pages`, capped to the user page
+count, and zero disables the cache.
 
 ## 6. Write path
 
@@ -218,7 +225,8 @@ read stages the page in a scratch `Vec` and copies the requested subrange.
    uses the caller's slice directly.
 4. `Device::write_page` calls the backend and maps a short write to `EIO`.
 5. `update_metadata` invalidates the old mapping, appends the LPN to the new
-   segment list and updates the L2P table through `page_map::update_map`.
+   segment list and updates the L2P table through `page_map::update_map`, which
+   also drops any clean cache entry for the LPN.
 6. The write path appends a claim record before programming the page, flushes
    the journal after the device write, then appends a commit record before
    updating metadata. Recovery treats a claimed page without a commit as

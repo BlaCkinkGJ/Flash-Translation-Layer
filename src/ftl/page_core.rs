@@ -28,10 +28,14 @@ use crate::bits;
 use crate::device::device_address;
 use crate::device::{DeviceDirection, PADDR_EMPTY};
 use crate::ftl::journal;
+use crate::ftl::page_cache::PageCache;
 use crate::ftl::page_gc;
 use crate::ftl::page_read;
 use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+use crate::ftl::{
+    PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_RATIO,
+    PAGE_FTL_GC_THRESHOLD,
+};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// C's `req.tv_sec = 1` (`ftl/page/page-core.c:35`), the pause between two GC
@@ -138,7 +142,9 @@ pub fn submit_request(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Res
         Some(DeviceDirection::Write) => {
             page_write::write_page(pgftl, request).map(|len| len as isize)
         }
-        Some(DeviceDirection::Read) => page_read::read_page(pgftl, request).map(|len| len as isize),
+        Some(DeviceDirection::Read) => {
+            page_read::read_page(pgftl, request, true).map(|len| len as isize)
+        }
         Some(DeviceDirection::Erase) => page_gc::do_gc(pgftl).map(|()| 0),
         None => {
             pr_err!("invalid flag detected");
@@ -271,6 +277,9 @@ fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     pgftl.gc_seg_bits = gc_seg_bits;
 
     pgftl.o_flags = flags;
+    let cache_pages = PAGE_FTL_CACHE_PAGES.min(pgftl.map_entries().saturating_sub(1));
+    *pgftl.cache.borrow_mut() = PageCache::new(cache_pages, pgftl.dev().page_size());
+
     match journal::recover(pgftl) {
         Ok(state) => {
             pgftl.journal = state;
@@ -321,6 +330,7 @@ pub(crate) fn close_with_status(pgftl: &mut PageFtl, collector_panicked: bool) -
     pgftl.gc_seg_bits = Vec::new();
     pgftl.journal = None;
     pgftl.reserved_segments = 0;
+    pgftl.cache.borrow_mut().clear();
 
     if pgftl.has_device() {
         return pgftl.dev_mut().close();
@@ -425,6 +435,11 @@ mod tests {
             assert!(pgftl.gc_list.is_empty());
             assert_eq!(pgftl.alloc_segnum, 0);
             assert_eq!(pgftl.o_flags, FLAGS);
+            assert_eq!(
+                pgftl.cache.borrow().capacity(),
+                PAGE_FTL_CACHE_PAGES.min(NR_SEGMENTS * PAGES_PER_SEGMENT)
+            );
+            assert!(pgftl.cache.borrow().is_empty());
             assert!(pgftl.gc_thread.is_some(), "the GC thread is running");
         }
         assert!(!handle.stop.load(Ordering::SeqCst));
@@ -438,6 +453,8 @@ mod tests {
             assert!(pgftl.segments.is_empty());
             assert!(pgftl.gc_seg_bits.is_empty());
             assert!(pgftl.gc_list.is_empty());
+            assert!(pgftl.cache.borrow().is_empty());
+            assert_eq!(pgftl.cache.borrow().capacity(), 0);
             assert!(pgftl.gc_thread.is_none());
 
             // The device is closed too: the ramdisk released its bitmap.

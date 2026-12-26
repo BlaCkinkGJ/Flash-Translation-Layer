@@ -61,7 +61,7 @@ fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
 fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
     let mut read_request = PageRequest::new(DeviceDirection::Read, lpn * page_size, buffer);
-    if page_read::read_page(pgftl, &mut read_request).is_err() {
+    if page_read::read_page(pgftl, &mut read_request, false).is_err() {
         pr_err!("previous buffer read failed");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }

@@ -79,7 +79,7 @@ says what each enables, and
 [docs/build-and-test.md](docs/build-and-test.md) lists each backend's library
 requirement.
 
-`ftl.yaml` is the source of truth for GC tuning and backend geometry.
+`ftl.yaml` is the source of truth for FTL tuning and backend geometry.
 `make config` regenerates `src/ftl_config.rs`, and `make check-config` fails
 on drift. Do not edit the generated file by hand.
 

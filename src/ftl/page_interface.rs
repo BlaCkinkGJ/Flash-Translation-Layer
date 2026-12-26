@@ -264,7 +264,7 @@ impl Ftl for PageFtl {
                 (0usize, offset),
                 |(size, sector), data| -> Result<(usize, usize), isize> {
                     let mut request = PageRequest::new(DeviceDirection::Read, sector, data);
-                    crate::ftl::page_read::read_page(self, &mut request)
+                    crate::ftl::page_read::read_page(self, &mut request, true)
                         .map(|read_size| (size + read_size, sector + read_size))
                         .map_err(|_| {
                             pr_err!("page FTL submit request failed");

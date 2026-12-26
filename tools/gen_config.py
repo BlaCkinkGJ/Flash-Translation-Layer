@@ -24,7 +24,7 @@ RUST_BANNER = (
 BACKENDS = ("ramdisk", "file", "zone", "bluedbm", "raspberry")
 BIT_FIELDS = ("bus_bits", "chip_bits", "page_bits", "block_bits")
 GEOMETRY_FIELDS = BIT_FIELDS + ("page_size",)
-TUNING_FIELDS = ("gc_ratio", "gc_all", "gc_threshold")
+TUNING_FIELDS = ("cache_pages", "gc_ratio", "gc_all", "gc_threshold")
 
 # The Rust geometry arms. The no-feature arm selects the ramdisk section.
 RUST_ARMS = (
@@ -53,6 +53,10 @@ GEOMETRY_CONSTANTS = (
 
 
 TUNING_DOCS = {
+    "cache_pages": (
+        "/// Maximum number of page buffers kept by the clean page cache.\n"
+        "/// Zero disables the cache."
+    ),
     "gc_ratio": (
         "/// Maximum fraction of the segments one GC pass collects.\n"
         "/// Mirrors C's `PAGE_FTL_GC_RATIO`."
@@ -188,7 +192,7 @@ def validate(data, where, path=SOURCE.name):
             path, _line_of(where, "tuning"), "'tuning' must be a section"
         )
     _require_keys(tuning, TUNING_FIELDS, "tuning.", where, path, "tuning")
-    for key in TUNING_FIELDS:
+    for key in ("gc_ratio", "gc_all", "gc_threshold"):
         value = tuning[key]
         if isinstance(value, dict):
             raise ConfigError(
@@ -202,6 +206,18 @@ def validate(data, where, path=SOURCE.name):
                 _line_of(where, f"tuning.{key}"),
                 f"tuning.{key} must be in (0.0, 1.0], got {value}",
             )
+    cache_pages = tuning["cache_pages"]
+    if (
+        isinstance(cache_pages, dict)
+        or not isinstance(cache_pages, int)
+        or isinstance(cache_pages, bool)
+        or cache_pages < 0
+    ):
+        raise ConfigError(
+            path,
+            _line_of(where, "tuning.cache_pages"),
+            f"tuning.cache_pages must be a non-negative integer, got {cache_pages}",
+        )
 
     geometry = data["geometry"]
     if not isinstance(geometry, dict):
@@ -292,6 +308,12 @@ def render_rust(config):
     ]
 
     tuning = config["tuning"]
+    lines += ["", "// The page FTL's read-through cache capacity."]
+    lines.append(TUNING_DOCS["cache_pages"])
+    lines.append(
+        f"pub const PAGE_FTL_CACHE_PAGES: usize = {tuning['cache_pages']};"
+    )
+
     lines += ["", "// The page FTL's GC tuning values."]
     for key, name in (
         ("gc_ratio", "PAGE_FTL_GC_RATIO"),

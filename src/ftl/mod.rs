@@ -7,7 +7,8 @@
 //!
 //! The safe accessors on [`PageFtl`] and the address mapping in [`page_map`]
 //! are the native layer. Read, write, garbage collection and lifecycle live in
-//! [`page_read`], [`page_write`], [`page_gc`] and [`page_core`].
+//! [`page_read`], [`page_write`], [`page_gc`] and [`page_core`]. The read path
+//! keeps clean copies in `page_cache`, sized by [`PAGE_FTL_CACHE_PAGES`].
 //!
 //! Deliberate deviations from the C original:
 //!
@@ -228,11 +229,12 @@
 
 use core::ffi::{c_int, c_uint};
 use core::sync::atomic::{AtomicI32, Ordering};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::CStr;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
+use self::page_cache::PageCache;
 use crate::device::Device;
 use crate::pr_warn;
 
@@ -312,6 +314,7 @@ pub(crate) mod journal;
 #[cfg(feature = "no-journal")]
 #[path = "journal/noop.rs"]
 pub(crate) mod journal;
+pub(crate) mod page_cache;
 pub mod page_core;
 pub mod page_gc;
 pub mod page_interface;
@@ -325,9 +328,11 @@ pub use request::PageRequest;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-/// GC tuning values generated from `ftl.yaml` by `tools/gen_config.py`
+/// Tuning values generated from `ftl.yaml` by `tools/gen_config.py`
 /// (`make config` regenerates, `make check-config` verifies them).
-pub use crate::ftl_config::{PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+pub use crate::ftl_config::{
+    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+};
 
 /// C's `enum { PAGE_FTL_IOCTL_TRIM = 0 }`.
 pub const PAGE_FTL_IOCTL_TRIM: core::ffi::c_int = 0;
@@ -424,6 +429,11 @@ pub struct PageFtl {
     /// On-device journal and checkpoint state, set by
     /// [`page_core::open_without_collector`].
     pub(crate) journal: Option<journal::JournalState>,
+    /// Clean read-through cache of mapped pages, sized by
+    /// [`page_core::open_without_collector`]. The flash handle's state mutex
+    /// serializes access, and `read_page` needs interior mutability because
+    /// the `Ftl::read` trait takes `&self`.
+    pub(crate) cache: RefCell<PageCache>,
 }
 
 impl PageFtl {
@@ -443,6 +453,7 @@ impl PageFtl {
             gc_seg_bits: Vec::new(),
             reserved_segments: 0,
             journal: None,
+            cache: RefCell::new(PageCache::default()),
         }
     }
 

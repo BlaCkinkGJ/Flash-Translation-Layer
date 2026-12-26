@@ -57,7 +57,7 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     let page_size = pgftl.dev().page_size();
     let mut buffer = vec![0u8; page_size];
     let mut request = PageRequest::new(DeviceDirection::Read, lpn * page_size, &mut buffer);
-    let ret = match page_read::read_page(pgftl, &mut request) {
+    let ret = match page_read::read_page(pgftl, &mut request, false) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
