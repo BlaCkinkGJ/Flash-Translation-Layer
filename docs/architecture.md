@@ -35,8 +35,8 @@ flowchart TD
     ffi_module["ffi_module.rs<br/>ffi_module_init, ffi_module_exit"]
     ffi_flash["ffi_flash.rs<br/>flash_device, flash_operations, shims"]
     flash["flash.rs<br/>FlashHandle without unsafe"]
-    ftl["ftl/page_interface.rs<br/>impl Ftl for PageFtlHandle"]
-    page["ftl/<br/>PageFtl, PageRequest, page core, read, write, gc, map"]
+    ftl["ftl/page/interface.rs<br/>impl Ftl for PageFtlHandle"]
+    page["ftl/page/<br/>PageFtl, PageRequest, core, read, write, gc, map"]
     device["device/mod.rs<br/>Device, Board, DeviceBackend"]
     backends["ramdisk, file, bluedbm, zone, raspberry"]
 
@@ -61,7 +61,7 @@ ABI entry points and layouts.
 
 `src/module.rs` keeps a native table of factories of type
 `fn(u64) -> Result<Box<dyn Ftl>, c_int>`. The table currently contains the page
-FTL factory `ftl::page_interface::init_module`.
+FTL factory `ftl::page::interface::init_module`.
 
 `src/ftl/mod.rs` defines the `Ftl` trait, the contract every FTL policy
 implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `flush`,
@@ -83,15 +83,15 @@ lock.
 segments, allocation cursor, collector queue, reserved segment count, journal
 state and the `OnceCell<Device>` installed once during construction.
 
-`src/ftl/page_interface.rs` provides `PageFtlHandle` for production use. It
+`src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
 owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`
 by locking the state for each call. `Ftl for PageFtl` exists for direct tests
 that open without a collector. A read or write splits the caller's slice into
 one `PageRequest` per page touched. `PageRequest` borrows the payload rather
 than carrying a raw C pointer.
 
-`page_core` owns lifecycle, journal recovery, request dispatch and the
-device flush operation. `page_read`, `page_write`, `page_gc` and `page_map`
+`page::core` owns lifecycle, journal recovery, request dispatch and the
+device flush operation. `page::read`, `page::write`, `page::gc` and `page::map`
 implement the data paths and segment collection. `journal` owns the on-device
 record framing, checkpoint slots, replay and compaction. The collector thread
 holds a clone of the shared `Arc<Mutex<PageFtl>>` state and the stop flag,
@@ -136,7 +136,7 @@ between layers.
   Dropping the page FTL drops the backend and its buffers.
 - `PageFtlHandle` owns `Arc<Mutex<PageFtl>>` and the collector stop flag. The
   collector locks the same mutex for one pass. `Ftl::close` sets the flag, takes
-  and joins the collector handle, then runs `page_core::close_with_status`.
+  and joins the collector handle, then runs `page::core::close_with_status`.
 - The BlueDBM backend keeps its erase counters in a never-freed allocation
   because libmemio can report an erase completion after close. Page I/O uses a
   `ThreadCompletion` owned by the request and the waiting caller.
@@ -178,7 +178,7 @@ Inside the crate the remaining crossings are:
   functions, `FLASH_OPS` and the `shim_*` callbacks convert between C pointers
   and the safe `FlashHandle` interface. `flash_total_size` is a Rust-only
   helper for `nbd-ftl`.
-- `src/ftl/page_interface.rs`: `init_module` selects a concrete backend,
+- `src/ftl/page/interface.rs`: `init_module` selects a concrete backend,
   wraps the resulting `PageFtl` in `PageFtlHandle`, and returns `Box<dyn Ftl>`.
   The trait implementation receives slices and `Option<&CStr>`, not C
   pointers.
@@ -198,8 +198,8 @@ requests directly to Rust tests are gone. Tests call the native `Ftl`,
 2. `flash::shim_read` validates the pointer and offset, builds a mutable slice,
    locks the handle and calls `Ftl::read`.
 3. `PageFtl::read` splits the slice into one `PageRequest` per page and calls
-   `page_read::read_page`.
-4. `page_read::read_page` resolves the LPN, looks up `trans_map`, rejects an
+   `page::read::read_page`.
+4. `page::read::read_page` resolves the LPN, looks up `trans_map`, rejects an
    out-of-range LPN or page overflow, zero fills an unmapped page, and reads a
    mapped page through `Device::read_page`.
 5. `Device` calls the boxed backend's `read`, converts a negative result to an
@@ -211,15 +211,15 @@ read stages the page in a scratch `Vec` and copies the requested subrange.
 ## 6. Write path
 
 1. `PageFtl::write` splits the slice, builds `PageRequest`s and calls
-   `page_core::submit_request`.
-2. `page_write::write_page` validates the LPN and page bounds, allocates a free
-   physical page through `page_map::get_free_page`, and for an already mapped
+   `page::core::submit_request`.
+2. `page::write::write_page` validates the LPN and page bounds, allocates a free
+   physical page through `page::map::get_free_page`, and for an already mapped
    LPN reads the old page into a reusable buffer.
 3. The new bytes are spliced into the whole-page buffer. A whole-page request
    uses the caller's slice directly.
 4. `Device::write_page` calls the backend and maps a short write to `EIO`.
 5. `update_metadata` invalidates the old mapping, appends the LPN to the new
-   segment list and updates the L2P table through `page_map::update_map`.
+   segment list and updates the L2P table through `page::map::update_map`.
 6. The write path appends a claim record before programming the page, flushes
    the journal after the device write, then appends a commit record before
    updating metadata. Recovery treats a claimed page without a commit as
@@ -228,7 +228,7 @@ read stages the page in a scratch `Vec` and copies the requested subrange.
 
 ## 7. Garbage collection
 
-`page_gc::do_gc` sorts the GC queue by valid page count, takes the victim,
+`page::gc::do_gc` sorts the GC queue by valid page count, takes the victim,
 pins its free page count, copies each valid page through the read and write
 paths, records erase begin, erases the segment through
 `Device::erase_segment`, flushes the journal, resets segment metadata and the
@@ -238,11 +238,12 @@ installing the mapping.
 The collector thread sleeps for one-second intervals, checks the per-handle
 stop flag, locks the shared `PageFtl` state mutex, and calls `gc_pass` while
 free pages are under `PAGE_FTL_GC_THRESHOLD`. `PAGE_FTL_IOCTL_TRIM` drives
-`page_gc::gc_from_list` directly under the same state mutex.
+`page::gc::gc_from_list` directly under the same state mutex.
 
 ## 8. Geometry and configuration
 
-`ftl.yaml` is the source for GC tuning and the five backend geometry sections.
+`ftl.yaml` is the source for page FTL GC tuning and the five backend sections,
+each with its options and geometry.
 `make config` regenerates `src/ftl_config.rs`, and `make check-config` detects
 drift. Cargo features mirror the `USE_*_DEVICE` Makefile switches.
 `USE_NO_JOURNAL=1` adds the `no-journal` feature for a volatile build without

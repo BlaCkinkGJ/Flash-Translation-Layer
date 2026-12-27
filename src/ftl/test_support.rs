@@ -17,8 +17,7 @@ use crate::device::{
     device_address, Board, Device, DeviceBackend, DeviceDirection, Geometry, DEVICE_PAGE_SIZE,
     PADDR_EMPTY,
 };
-use crate::ftl::page_read;
-use crate::ftl::page_write;
+use crate::ftl::page;
 use crate::ftl::{PageFtl, PageFtlSegment, PageRequest};
 
 /// `u64` words reserved for one segment's `use_bits` bitmap. Large enough for
@@ -281,18 +280,18 @@ impl CoreFixture {
 impl Drop for CoreFixture {
     fn drop(&mut self) {
         if !self.pgftl.trans_map.is_empty() || !self.pgftl.segments.is_empty() {
-            let _ = crate::ftl::page_core::close(self.pgftl.as_mut());
+            let _ = crate::ftl::page::core::close(self.pgftl.as_mut());
         }
     }
 }
 
-/// Write `data.len()` bytes at absolute byte `sector` through [`page_write::write_page`].
+/// Write `data.len()` bytes at absolute byte `sector` through [`page::write::write_page`].
 ///
 /// # Errors
 /// Returns the write path's error.
 pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<usize> {
     let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
-    page_write::write_page(&mut f.pgftl, &mut request)
+    page::write::write_page(&mut f.pgftl, &mut request)
 }
 
 /// Read `buf.len()` bytes at absolute byte `sector` through the read path.
@@ -301,7 +300,7 @@ pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<u
 /// Returns the read path's error.
 pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usize> {
     let mut request = PageRequest::new(DeviceDirection::Read, sector, buf);
-    page_read::read_page(&f.pgftl, &mut request)
+    page::read::read_page(&f.pgftl, &mut request)
 }
 
 /// Read physical page `ppn` straight from the device.

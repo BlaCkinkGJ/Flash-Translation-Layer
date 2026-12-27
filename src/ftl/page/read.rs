@@ -83,7 +83,7 @@ mod tests {
     use crate::device::{
         Board, Device, DeviceBackend, DeviceDirection, Geometry, DEVICE_PAGE_SIZE,
     };
-    use crate::ftl::page_map;
+    use crate::ftl::page;
     use core::ffi::c_int;
     use std::ffi::CStr;
 
@@ -152,7 +152,7 @@ mod tests {
             .dev_mut()
             .write_page(device_address::from(ppn), &page)
             .expect("program physical page");
-        page_map::update_map(&mut f.pgftl, lpn * DEVICE_PAGE_SIZE, ppn).unwrap();
+        page::map::update_map(&mut f.pgftl, lpn * DEVICE_PAGE_SIZE, ppn).unwrap();
     }
 
     fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usize> {
