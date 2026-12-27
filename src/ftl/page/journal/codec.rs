@@ -6,9 +6,9 @@ use crate::device::{device_address, PADDR_EMPTY};
 use crate::ftl::page::PageFtl;
 
 use super::{
-    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CRC32_INIT, KIND_CLAIM, KIND_CLAIM_BATCH, KIND_COMMIT,
-    KIND_COMMIT_BATCH, KIND_ERASE_BEGIN, KIND_ERASE_DONE, RECORD_HEADER_BYTES, RECORD_MAGIC,
-    RECORD_VERSION,
+    CommitEntry, CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CRC32_INIT, KIND_CLAIM, KIND_CLAIM_BATCH,
+    KIND_COMMIT, KIND_COMMIT_BATCH, KIND_ERASE_BEGIN, KIND_ERASE_DONE, RECORD_HEADER_BYTES,
+    RECORD_MAGIC, RECORD_VERSION,
 };
 
 const BATCH_COUNT_BYTES: usize = 4;
@@ -53,7 +53,7 @@ pub(super) enum RecordPayload {
     Claim { paddr: u32 },
     Commit { lpn: usize, paddr: u32 },
     ClaimBatch { paddrs: Vec<u32> },
-    CommitBatch { entries: Vec<(usize, u32)> },
+    CommitBatch { entries: Vec<CommitEntry> },
     EraseBegin { segnum: usize },
     EraseDone { segnum: usize },
 }
@@ -109,7 +109,7 @@ impl RecordRef<'_> {
                         if paddr == PADDR_EMPTY {
                             Err(corrupted())
                         } else {
-                            Ok((lpn, paddr))
+                            Ok(CommitEntry::new(lpn, paddr))
                         }
                     })
                     .collect::<io::Result<Vec<_>>>()?;
@@ -351,29 +351,26 @@ pub(super) fn encode_claim_batch_payload(payload: &mut [u8], paddrs: &[u32]) -> 
 /// Encode a commit batch payload into `payload` and return its length.
 ///
 /// # Errors
-/// Returns `EINVAL` when the slices differ in length, are empty, exceed the
-/// payload area, or when an LPN does not fit `u32`.
+/// Returns `EINVAL` when the batch is empty, exceeds the payload area, or
+/// when an LPN does not fit `u32`.
 pub(super) fn encode_commit_batch_payload(
     payload: &mut [u8],
-    lpns: &[usize],
-    paddrs: &[u32],
+    entries: &[CommitEntry],
 ) -> io::Result<usize> {
-    if lpns.len() != paddrs.len() {
-        return Err(invalid_format());
-    }
-    let count = batch_count(payload.len(), COMMIT_BATCH_ENTRY_BYTES, lpns.len())?;
+    let count = batch_count(payload.len(), COMMIT_BATCH_ENTRY_BYTES, entries.len())?;
     payload[..BATCH_COUNT_BYTES].copy_from_slice(&count.to_le_bytes());
-    lpns.iter().zip(paddrs).enumerate().try_for_each(
-        |(index, (&lpn, &paddr))| -> io::Result<()> {
-            let lpn = u32::try_from(lpn).map_err(|_| invalid_format())?;
+    entries
+        .iter()
+        .enumerate()
+        .try_for_each(|(index, entry)| -> io::Result<()> {
+            let lpn = u32::try_from(entry.lpn).map_err(|_| invalid_format())?;
             let start = BATCH_COUNT_BYTES + index * COMMIT_BATCH_ENTRY_BYTES;
             payload[start..start + 4].copy_from_slice(&lpn.to_le_bytes());
             payload[start + 4..start + COMMIT_BATCH_ENTRY_BYTES]
-                .copy_from_slice(&paddr.to_le_bytes());
+                .copy_from_slice(&entry.paddr.to_le_bytes());
             Ok(())
-        },
-    )?;
-    Ok(BATCH_COUNT_BYTES + lpns.len() * COMMIT_BATCH_ENTRY_BYTES)
+        })?;
+    Ok(BATCH_COUNT_BYTES + entries.len() * COMMIT_BATCH_ENTRY_BYTES)
 }
 
 /// Write the record header and CRC into `page` for a payload already placed at
@@ -474,16 +471,19 @@ mod tests {
 
     #[test]
     fn commit_batch_round_trips() {
-        let lpns = [3usize, 7, 0x20];
-        let paddrs = [9u32, 10, 0x0abc];
+        let entries = [
+            CommitEntry::new(3, 9),
+            CommitEntry::new(7, 10),
+            CommitEntry::new(0x20, 0x0abc),
+        ];
         let page = encode_page(KIND_COMMIT_BATCH, |area| {
-            encode_commit_batch_payload(area, &lpns, &paddrs)
+            encode_commit_batch_payload(area, &entries)
         });
         let record = parse_record(&page).expect("commit batch record");
         assert_eq!(record.seq, 1);
         match record.payload().expect("commit batch payload") {
-            RecordPayload::CommitBatch { entries } => {
-                assert_eq!(entries, vec![(3, 9), (7, 10), (0x20, 0x0abc)])
+            RecordPayload::CommitBatch { entries: decoded } => {
+                assert_eq!(decoded, entries)
             }
             _ => panic!("expected a commit batch"),
         }
@@ -495,6 +495,14 @@ mod tests {
         assert_eq!(commit_batch_capacity(8192), 1020);
         assert_eq!(claim_batch_capacity(2048), 504);
         assert_eq!(commit_batch_capacity(2048), 252);
+        assert_eq!(
+            claim_batch_capacity(RECORD_HEADER_BYTES + BATCH_COUNT_BYTES),
+            0
+        );
+        assert_eq!(
+            commit_batch_capacity(RECORD_HEADER_BYTES + BATCH_COUNT_BYTES),
+            0
+        );
 
         let mut page = vec![0u8; PAGE_SIZE];
         let area = &mut page[RECORD_HEADER_BYTES..];
@@ -502,9 +510,8 @@ mod tests {
         let claim_len = encode_claim_batch_payload(area, &paddrs).expect("full claim page");
         assert_eq!(claim_len, area.len());
 
-        let lpns = vec![1usize; commit_batch_capacity(PAGE_SIZE)];
-        let commit_len = encode_commit_batch_payload(area, &lpns, &paddrs[..lpns.len()])
-            .expect("full commit page");
+        let entries = vec![CommitEntry::new(1, 7); commit_batch_capacity(PAGE_SIZE)];
+        let commit_len = encode_commit_batch_payload(area, &entries).expect("full commit page");
         assert_eq!(commit_len, area.len());
     }
 
@@ -541,7 +548,7 @@ mod tests {
         assert_eq!(payload_error(&page), libc::EIO);
 
         let page = encode_page(KIND_COMMIT_BATCH, |area| {
-            encode_commit_batch_payload(area, &[1], &[PADDR_EMPTY])
+            encode_commit_batch_payload(area, &[CommitEntry::new(1, PADDR_EMPTY)])
         });
         assert_eq!(payload_error(&page), libc::EIO);
     }
@@ -558,10 +565,9 @@ mod tests {
             Some(libc::EINVAL)
         );
 
-        let too_many_lpns = vec![0usize; commit_batch_capacity(PAGE_SIZE) + 1];
-        let paddrs = vec![1u32; too_many_lpns.len()];
+        let too_many_entries = vec![CommitEntry::new(0, 1); commit_batch_capacity(PAGE_SIZE) + 1];
         assert_eq!(
-            encode_commit_batch_payload(area, &too_many_lpns, &paddrs)
+            encode_commit_batch_payload(area, &too_many_entries)
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::EINVAL)
@@ -574,7 +580,13 @@ mod tests {
             Some(libc::EINVAL)
         );
         assert_eq!(
-            encode_commit_batch_payload(area, &[0, 1], &[1])
+            encode_commit_batch_payload(area, &[])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            encode_commit_batch_payload(area, &[CommitEntry::new(usize::MAX, 1)])
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::EINVAL)

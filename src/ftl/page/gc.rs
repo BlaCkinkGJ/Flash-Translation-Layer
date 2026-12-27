@@ -86,7 +86,7 @@ fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     }
     let page_size = pgftl.dev().page_size();
     let mut buffer = vec![0u8; page_size];
-    let copied = page::write::write_batch(pgftl, &lpns, |pgftl, lpn, paddr| {
+    let copied = page::write::write_batch(pgftl, &lpns, |pgftl, _index, lpn, paddr| {
         read_valid_page(pgftl, lpn, &mut buffer)
             .and_then(|()| pgftl.dev_mut().write_page(paddr, &buffer))
     });
@@ -104,7 +104,8 @@ fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
 ///
 /// # Errors
 /// The copy's error when a valid page cannot be relocated, then the erase's
-/// error. Both leave the victim unlinked and its GC bit set.
+/// error. Errors before the erase completes requeue the victim with its GC
+/// bit set.
 pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
     let Some(segnum) = pick_gc_target(pgftl) else {
         pr_debug!("gc target segment doesn't exist");
@@ -114,17 +115,25 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
 
     if let Err(err) = valid_page_copy(pgftl, segnum) {
         pr_err!("valid page copy failed");
+        pgftl.gc_list.push(segnum);
         return Err(err);
     }
 
-    journal::append_erase_begin(pgftl, segnum)?;
+    if let Err(err) = journal::append_erase_begin(pgftl, segnum) {
+        pgftl.gc_list.push(segnum);
+        return Err(err);
+    }
 
     let paddr = device_address::from_segment_page(segnum as u16, 0);
     if let Err(err) = segment_erase(pgftl, paddr) {
         pr_err!("do erase failed");
+        pgftl.gc_list.push(segnum);
         return Err(err);
     }
-    journal::flush_journal(pgftl)?;
+    if let Err(err) = journal::flush_journal(pgftl) {
+        pgftl.gc_list.push(segnum);
+        return Err(err);
+    }
 
     page::core::segment_data_init(pgftl, segnum);
     bits::reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
@@ -391,7 +400,8 @@ mod tests {
 
         let err = f.with_failing_read(|f| do_gc(&mut f.pgftl)).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
-        assert_eq!(f.gc_list_len(), 0);
+        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_head(), f.segment_ptr(0));
         assert_eq!(f.free(0), 0);
         assert_eq!(f.valid(0), 2);
         assert_eq!(f.lpn_list_len(0), 2);
@@ -417,8 +427,9 @@ mod tests {
         );
         let err = do_gc(&mut f.pgftl).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
-        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_len(), 2);
         assert_eq!(f.gc_list_head(), f.segment_ptr(0));
+        assert!(f.pgftl.gc_list.contains(&1));
         assert!(f.gc_bit(1));
         assert_eq!(f.valid(1), 1);
         assert_eq!(f.lpn_list_len(1), 1);
@@ -438,6 +449,27 @@ mod tests {
             &mut still_there,
         );
         assert!(still_there[..LEN].iter().all(|byte| *byte == 0x47));
+
+        let mut replacement = vec![0x77u8; 8];
+        assert_eq!(
+            test_support::write_at(&mut f, 7 * DEVICE_PAGE_SIZE, &mut replacement).unwrap(),
+            8
+        );
+        assert_eq!(f.lpn_list_len(1), 0);
+        assert!(do_gc(&mut f.pgftl).is_ok());
+        assert_eq!(f.free(1), PAGES_PER_SEGMENT as i32);
+        assert_eq!(f.valid(1), 0);
+        assert_eq!(f.lpn_list_len(1), 0);
+        assert_eq!(f.use_bits_word(1), 0);
+        assert!(!f.gc_bit(1));
+        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_head(), f.segment_ptr(0));
+        let mut reclaimed = vec![0u8; 8];
+        assert_eq!(
+            test_support::read_at(&mut f, 7 * DEVICE_PAGE_SIZE, &mut reclaimed).unwrap(),
+            8
+        );
+        assert_eq!(reclaimed, vec![0x77u8; 8]);
     }
 
     #[test]
@@ -455,8 +487,9 @@ mod tests {
         assert_eq!(f.free(1), 0);
         assert_eq!(f.use_bits_word(1), 0b1111);
         assert!(f.gc_bit(1));
-        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_len(), 2);
         assert_eq!(f.gc_list_head(), f.segment_ptr(0));
+        assert!(f.pgftl.gc_list.contains(&1));
 
         let mut still_there = vec![0u8; DEVICE_PAGE_SIZE];
         test_support::read_physical_page(

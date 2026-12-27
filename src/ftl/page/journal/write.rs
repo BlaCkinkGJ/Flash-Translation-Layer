@@ -7,8 +7,8 @@ use super::codec::{self, CheckpointBody, CheckpointHeader};
 use super::layout;
 use super::storage;
 use super::{
-    CHECKPOINT_HEADER_BYTES, KIND_CLAIM, KIND_CLAIM_BATCH, KIND_COMMIT, KIND_COMMIT_BATCH,
-    KIND_ERASE_BEGIN, KIND_ERASE_DONE, RECORD_HEADER_BYTES,
+    CommitEntry, CHECKPOINT_HEADER_BYTES, KIND_CLAIM, KIND_CLAIM_BATCH, KIND_COMMIT,
+    KIND_COMMIT_BATCH, KIND_ERASE_BEGIN, KIND_ERASE_DONE, RECORD_HEADER_BYTES,
 };
 
 fn write_checkpoint(
@@ -184,13 +184,9 @@ pub(super) fn append_claim_batch(pgftl: &mut PageFtl, paddrs: &[u32]) -> io::Res
     })
 }
 
-pub(super) fn append_commit_batch(
-    pgftl: &mut PageFtl,
-    lpns: &[usize],
-    paddrs: &[u32],
-) -> io::Result<()> {
+pub(super) fn append_commit_batch(pgftl: &mut PageFtl, entries: &[CommitEntry]) -> io::Result<()> {
     super::append_with(pgftl, KIND_COMMIT_BATCH, |payload| {
-        codec::encode_commit_batch_payload(payload, lpns, paddrs)
+        codec::encode_commit_batch_payload(payload, entries)
     })
 }
 

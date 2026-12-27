@@ -216,23 +216,22 @@ impl Ftl for PageFtl {
         }
 
         let (first, rest) = buffer.split_at_mut(first_len);
-        let mut requests = Vec::with_capacity(1 + rest.len().div_ceil(page_size));
-        let mut sector = offset;
-        let mut remaining = buffer_len;
-        for data in std::iter::once(first).chain(rest.chunks_mut(page_size)) {
-            let submit_size = data.len();
-            let buffer_offset = data.as_ptr() as usize - buffer_start;
-            pr_debug!(
-                "{} (length: {}, buffer: {}, remain:{})",
-                sector,
-                submit_size,
-                buffer_offset,
-                remaining
-            );
-            requests.push(PageRequest::new(DeviceDirection::Write, sector, data));
-            sector += submit_size;
-            remaining -= submit_size;
-        }
+        let mut requests: Vec<PageRequest<'_>> = std::iter::once(first)
+            .chain(rest.chunks_mut(page_size))
+            .map(|data| {
+                let buffer_offset = data.as_ptr() as usize - buffer_start;
+                let submit_size = data.len();
+                let sector = offset + buffer_offset;
+                pr_debug!(
+                    "{} (length: {}, buffer: {}, remain:{})",
+                    sector,
+                    submit_size,
+                    buffer_offset,
+                    buffer_len - buffer_offset
+                );
+                PageRequest::new(DeviceDirection::Write, sector, data)
+            })
+            .collect();
         page::write::write_pages(self, &mut requests) as isize
     }
 

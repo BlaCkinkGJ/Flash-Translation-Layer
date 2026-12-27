@@ -90,14 +90,14 @@ The six record kinds are:
 | 2 | `Commit` | LPN `u32`, physical address `u32` | Set the L2P mapping |
 | 3 | `EraseBegin` | segment `u32` | Mark the segment pending erase |
 | 4 | `EraseDone` | segment `u32` | Clear pending and reset the used count |
-| 5 | `ClaimBatch` | count `u32`, count physical addresses `u32` | Advance used count and alloc cursor per entry |
-| 6 | `CommitBatch` | count `u32`, count pairs of LPN `u32` and physical address `u32` | Set each L2P mapping |
+| 5 | `ClaimBatch` | count, then `u32` paddrs | Advance used, alloc per entry |
+| 6 | `CommitBatch` | count, then `u32` LPN/paddr pairs | Set each L2P mapping |
 
 `Claim` runs before the data page program. It records that a page was taken
-from the allocator, even if the data program never completes. `Commit` runs
-after the data page and its flush. It is the only record that creates an L2P
-mapping. A claimed page without a commit is left used and unmapped until its
-segment is erased.
+from the allocator, even if the data program never completes. `Commit` and
+`CommitBatch` run after the data page and its flush. They are the only records
+that create L2P mappings. A claimed page without a commit is left used and
+unmapped until its segment is erased.
 
 A batch payload starts with its entry count and then carries the packed
 entries. With the default 8192 byte page and 28 byte header, one claim batch
@@ -136,8 +136,9 @@ floor is two record pages and three flushes until group commit exists.
 
 A failure during the data phase commits the pages already programmed as one
 commit batch and returns that prefix as partial progress. Pages claimed but
-not programmed or committed stay allocated and unmapped, and recovery
-validates them as used pages until a later GC erases them.
+not programmed or committed stay allocated and unmapped. A full segment holding
+them is queued for GC, and recovery rebuilds that queue from checkpoint and
+journal state.
 
 GC copies its live pages through the same batched path. It records the erase
 intent before issuing the erase and records completion after resetting the
@@ -163,7 +164,7 @@ The flush boundaries mean a crash can leave work at one of these points:
 | Crash point | Recovered state |
 | --- | --- |
 | Before the claim record or claim batch is durable | Page is not claimed |
-| After claim batch, during the data pages or before commit batch | Page is used and unmapped |
+| After claim batch, during data or before commit | Page is used and unmapped |
 | After commit record or commit batch | L2P mapping points to the page |
 | After erase begin, before erase done | Recovery erases the segment again |
 | After erase done | Segment is reset and reusable |
@@ -184,7 +185,7 @@ flowchart TD
     newest --> scan["scan journal pages from 0"]
     empty --> scan
     scan --> page{"record page"}
-    page -- "claim or claim batch" --> claim["advance used count and alloc per entry"]
+    page -- "claim or claim batch" --> claim["advance used and alloc per entry"]
     page -- "commit or commit batch" --> commit["set trans_map entries"]
     page -- "erase begin" --> begin["mark segment pending erase"]
     page -- "erase done" --> done["clear pending and used"]

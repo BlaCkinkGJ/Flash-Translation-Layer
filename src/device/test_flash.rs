@@ -61,6 +61,8 @@ pub struct TestFlashState {
     pub reads: usize,
     /// Fail the one-based read number in this field with `EIO`.
     pub read_fail_at: Option<usize>,
+    /// Fail the next write to this physical address once with `EIO`.
+    pub fail_write_once: Option<u32>,
 }
 
 impl TestFlashState {
@@ -83,6 +85,7 @@ impl TestFlashState {
             crashed: false,
             reads: 0,
             read_fail_at: None,
+            fail_write_once: None,
         }
     }
 
@@ -108,6 +111,7 @@ impl TestFlashState {
     pub fn clear_fault(&mut self) {
         self.fault = None;
         self.crashed = false;
+        self.fail_write_once = None;
     }
 }
 
@@ -174,6 +178,10 @@ impl DeviceBackend for TestFlash {
             return -(libc::EINVAL as isize);
         };
         state.writes += 1;
+        if state.fail_write_once == Some(paddr.lpn) {
+            state.fail_write_once = None;
+            return -(libc::EIO as isize);
+        }
         let page_size = state.page_size;
         if let Some(mode) = fault_fires(&mut state) {
             if mode == CrashMode::Partial {

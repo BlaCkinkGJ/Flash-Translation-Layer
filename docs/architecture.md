@@ -81,8 +81,8 @@ lock.
 
 `src/ftl/page/mod.rs` defines the `PageFtl` structure, constants and
 `PageRequest`. Its fields are the L2P table, segments, allocation cursor,
-collector queue, reserved segment count, journal state and the `OnceCell<Device>`
-installed once during construction.
+collector queue, reserved segment count, journal state and the
+`OnceCell<Device>` installed once during construction.
 
 `src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
 owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`
@@ -239,8 +239,9 @@ count, and zero disables the cache.
    segment list and updates the L2P table through `page::map::update_map`, which
    also drops any clean cache entry for the LPN.
 7. Recovery treats a claimed page without a commit as allocated but unmapped.
-   Single-page writes still cost two record pages and three flushes. Invalidation
-   queues a segment for GC once its free page count reaches zero.
+   A failed batch queues any full segment holding uncommitted claims.
+   Single-page writes still cost two record pages and three flushes.
+   Invalidation queues a segment for GC once its free page count reaches zero.
 
 ## 7. Garbage collection
 
@@ -249,8 +250,9 @@ pins its free page count, copies each valid page through the read path and the
 batched write path, records erase begin, erases the segment through
 `Device::erase_segment`, flushes the journal, resets segment metadata and the
 GC bit, then records erase done. The batched copy uses one claim batch, one
-data flush and one commit batch per journal-sized chunk. Recovery repeats an
-interrupted erase before installing the mapping.
+data flush and one commit batch per journal-sized chunk. A failure before the
+erase completes requeues the victim. Recovery repeats an interrupted erase
+before installing the mapping.
 
 The collector thread sleeps for one-second intervals, checks the per-handle
 stop flag, locks the shared `PageFtl` state mutex, and calls `gc_pass` while

@@ -291,7 +291,7 @@ impl RecoveryState {
                 .try_for_each(|paddr| self.apply_claim(paddr, user)),
             RecordPayload::CommitBatch { entries } => entries
                 .into_iter()
-                .try_for_each(|(lpn, paddr)| self.apply_commit(lpn, paddr, user)),
+                .try_for_each(|entry| self.apply_commit(entry.lpn, entry.paddr, user)),
             RecordPayload::EraseBegin { segnum } => self
                 .pending
                 .get_mut(segnum)

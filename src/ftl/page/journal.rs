@@ -52,6 +52,20 @@ const CHECKPOINT_MAGIC: u32 = 0x5046_434b;
 const CHECKPOINT_VERSION: u32 = 1;
 const CHECKPOINT_HEADER_BYTES: usize = 72;
 
+/// One commit batch entry pairing an LPN with its physical address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommitEntry {
+    pub(super) lpn: usize,
+    pub(super) paddr: u32,
+}
+
+impl CommitEntry {
+    #[must_use]
+    pub(super) const fn new(lpn: usize, paddr: u32) -> Self {
+        Self { lpn, paddr }
+    }
+}
+
 /// Persistent journal cursor and checkpoint slot state.
 pub(crate) struct JournalState {
     /// Starting segment of each alternating checkpoint slot.
@@ -137,32 +151,6 @@ pub(crate) fn append(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io::Resu
     })
 }
 
-/// Append a record whose payload `fill_payload` writes into the page buffer
-/// and returns as a byte count. A failure marks the journal broken. A
-/// directly built test FTL without a journal treats this as a no-op.
-fn append_with(
-    pgftl: &mut PageFtl,
-    kind: u32,
-    fill_payload: impl FnOnce(&mut [u8]) -> io::Result<usize>,
-) -> io::Result<()> {
-    if pgftl.journal.is_none() {
-        return Ok(());
-    }
-    let mut scratch = pgftl
-        .journal
-        .as_mut()
-        .map(|journal| core::mem::take(&mut journal.scratch))
-        .unwrap_or_default();
-    let result = write::append_inner(pgftl, kind, &mut scratch, fill_payload);
-    if let Some(journal) = pgftl.journal.as_mut() {
-        journal.scratch = scratch;
-    }
-    if result.is_err() {
-        mark_broken(pgftl);
-    }
-    result
-}
-
 /// Maximum pages one claim and commit batch pair can carry for `page_size`.
 #[must_use]
 pub(crate) fn batch_capacity(page_size: usize) -> usize {
@@ -178,18 +166,13 @@ pub(crate) fn append_claim_batch(pgftl: &mut PageFtl, paddrs: &[u32]) -> io::Res
     write::append_claim_batch(pgftl, paddrs)
 }
 
-/// Append one commit batch mapping each `lpns` entry to the matching `paddrs`
-/// entry and flush it.
+/// Append one commit batch mapping each entry and flush it.
 ///
 /// # Errors
-/// Returns `EINVAL` when the slices differ in length, are empty or exceed one
-/// page, when an LPN does not fit `u32`, or a journal append error.
-pub(crate) fn append_commit_batch(
-    pgftl: &mut PageFtl,
-    lpns: &[usize],
-    paddrs: &[u32],
-) -> io::Result<()> {
-    write::append_commit_batch(pgftl, lpns, paddrs)
+/// Returns `EINVAL` when the batch is empty or exceeds one page, when an LPN
+/// does not fit `u32`, or a journal append error.
+pub(crate) fn append_commit_batch(pgftl: &mut PageFtl, entries: &[CommitEntry]) -> io::Result<()> {
+    write::append_commit_batch(pgftl, entries)
 }
 
 /// Append a claim record before programming `paddr`.
@@ -231,12 +214,38 @@ pub(crate) fn append_erase_done(pgftl: &mut PageFtl, segnum: usize) -> io::Resul
     write::append_erase_done(pgftl, segnum)
 }
 
+/// Append a record whose payload `fill_payload` writes into the page buffer
+/// and returns as a byte count. A failure marks the journal broken. A
+/// directly built test FTL without a journal treats this as a no-op.
+fn append_with(
+    pgftl: &mut PageFtl,
+    kind: u32,
+    fill_payload: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    if pgftl.journal.is_none() {
+        return Ok(());
+    }
+    let mut scratch = pgftl
+        .journal
+        .as_mut()
+        .map(|journal| core::mem::take(&mut journal.scratch))
+        .unwrap_or_default();
+    let result = write::append_inner(pgftl, kind, &mut scratch, fill_payload);
+    if let Some(journal) = pgftl.journal.as_mut() {
+        journal.scratch = scratch;
+    }
+    if result.is_err() {
+        mark_broken(pgftl);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::codec::{ParseRecordError, RecordPayload};
     use super::*;
     use crate::device::test_flash::{CrashMode, Fault, TestFlash, TestFlashState};
-    use crate::device::{Device, DeviceDirection, DEVICE_PAGE_SIZE};
+    use crate::device::{device_address, Device, DeviceDirection, DEVICE_PAGE_SIZE};
     use crate::ftl::page;
     use crate::ftl::page::PageRequest;
     use crate::ftl::Ftl;
@@ -676,7 +685,7 @@ mod tests {
             assert!(entries
                 .iter()
                 .enumerate()
-                .all(|(lpn, &(entry_lpn, paddr))| entry_lpn == lpn && paddr == paddrs[lpn]));
+                .all(|(lpn, entry)| entry.lpn == lpn && entry.paddr == paddrs[lpn]));
             assert!(matches!(
                 codec::parse_record(state.page(journal_segment, 2)),
                 Err(ParseRecordError::Blank)
@@ -726,7 +735,7 @@ mod tests {
             assert!(entries
                 .iter()
                 .enumerate()
-                .all(|(index, &(lpn, paddr))| lpn == 7 - index && paddr == paddrs[index]));
+                .all(|(index, entry)| entry.lpn == 7 - index && entry.paddr == paddrs[index]));
 
             let erase_begin =
                 codec::parse_record(state.page(journal_segment, 6)).expect("erase begin record");
@@ -745,8 +754,238 @@ mod tests {
     }
 
     #[test]
+    fn single_page_write_uses_two_record_pages_and_three_flushes() {
+        let state = fresh_state();
+        let mut h = Harness::open_expect(state.clone());
+        {
+            let mut inner = state.lock().expect("state lock");
+            inner.writes = 0;
+            inner.flushes = 0;
+        }
+        h.write_byte(0, 0x42).expect("single page write");
+        {
+            let state = state.lock().expect("state lock");
+            assert_eq!(state.writes, 1 + 2, "data page and two record pages");
+            assert_eq!(state.flushes, 3, "claim, data and commit flushes");
+            let journal_segment = state.nr_segments - 1;
+            let claim = codec::parse_record(state.page(journal_segment, 0)).expect("claim record");
+            assert!(matches!(
+                claim.payload().expect("claim payload"),
+                RecordPayload::Claim { .. }
+            ));
+            let commit =
+                codec::parse_record(state.page(journal_segment, 1)).expect("commit record");
+            assert!(matches!(
+                commit.payload().expect("commit payload"),
+                RecordPayload::Commit { lpn: 0, .. }
+            ));
+            assert!(matches!(
+                codec::parse_record(state.page(journal_segment, 2)),
+                Err(ParseRecordError::Blank)
+            ));
+        }
+        h.abandon();
+    }
+
+    #[test]
+    fn multi_page_write_larger_than_one_batch_splits_into_chunks() {
+        let state = state_with(61, 34);
+        let mut h = Harness::open_expect(state.clone());
+        let limit = batch_capacity(DEVICE_PAGE_SIZE);
+        assert_eq!(limit, 1020);
+        let page_count = limit + 1;
+        let mut data: Vec<u8> = (0..page_count)
+            .flat_map(|lpn| {
+                (0..DEVICE_PAGE_SIZE).map(move |offset| (lpn.wrapping_add(offset)) as u8)
+            })
+            .collect();
+        {
+            let mut inner = state.lock().expect("state lock");
+            inner.writes = 0;
+            inner.flushes = 0;
+        }
+        assert_eq!(
+            h.write_buffer(0, &mut data),
+            (page_count * DEVICE_PAGE_SIZE) as isize
+        );
+        {
+            let state = state.lock().expect("state lock");
+            assert_eq!(state.writes, page_count + 4, "data pages and four records");
+            assert_eq!(state.flushes, 6, "three flushes per chunk");
+            let journal_segment = state.nr_segments - 1;
+            let first_claim =
+                codec::parse_record(state.page(journal_segment, 0)).expect("first claim");
+            let first_paddrs = match first_claim.payload().expect("first claim payload") {
+                RecordPayload::ClaimBatch { paddrs } => paddrs,
+                _ => panic!("expected a claim batch"),
+            };
+            assert_eq!(first_paddrs.len(), limit);
+            let first_commit =
+                codec::parse_record(state.page(journal_segment, 1)).expect("first commit");
+            let first_entries = match first_commit.payload().expect("first commit payload") {
+                RecordPayload::CommitBatch { entries } => entries,
+                _ => panic!("expected a commit batch"),
+            };
+            assert_eq!(first_entries.len(), limit);
+            assert!(first_entries
+                .iter()
+                .enumerate()
+                .all(|(lpn, entry)| entry.lpn == lpn && entry.paddr == first_paddrs[lpn]));
+
+            let second_claim =
+                codec::parse_record(state.page(journal_segment, 2)).expect("second claim");
+            let second_paddrs = match second_claim.payload().expect("second claim payload") {
+                RecordPayload::ClaimBatch { paddrs } => paddrs,
+                _ => panic!("expected a claim batch"),
+            };
+            assert_eq!(second_paddrs.len(), 1);
+            let second_commit =
+                codec::parse_record(state.page(journal_segment, 3)).expect("second commit");
+            let second_entries = match second_commit.payload().expect("second commit payload") {
+                RecordPayload::CommitBatch { entries } => entries,
+                _ => panic!("expected a commit batch"),
+            };
+            assert_eq!(
+                second_entries,
+                vec![CommitEntry::new(limit, second_paddrs[0])]
+            );
+            assert!(matches!(
+                codec::parse_record(state.page(journal_segment, 4)),
+                Err(ParseRecordError::Blank)
+            ));
+        }
+        h.abandon();
+
+        let mut h = Harness::open_expect(state.clone());
+        (0..page_count).for_each(|lpn| {
+            let start = lpn * DEVICE_PAGE_SIZE;
+            let page = h.read_page(lpn);
+            assert_eq!(
+                page.as_slice(),
+                &data[start..start + DEVICE_PAGE_SIZE],
+                "lpn {lpn}"
+            );
+        });
+        h.close();
+        assert_eq!(state.lock().expect("state lock").double_programs, 0);
+    }
+
+    #[test]
+    fn compaction_between_batch_claim_and_commit_replays_cleanly() {
+        let state = state_with(12, 5);
+        let mut h = Harness::open_expect(state.clone());
+        [0x11u8, 0x22, 0x33]
+            .into_iter()
+            .enumerate()
+            .for_each(|(batch, byte)| {
+                let mut data = vec![byte; 4 * DEVICE_PAGE_SIZE];
+                let offset = batch * 4 * DEVICE_PAGE_SIZE;
+                assert_eq!(
+                    h.write_buffer(offset, &mut data),
+                    (4 * DEVICE_PAGE_SIZE) as isize
+                );
+            });
+        {
+            let journal = h.pgftl.journal.as_ref().expect("attached journal");
+            assert_eq!(journal.active_slot, Some(0), "compaction ran mid-batch");
+            assert_eq!(journal.next_page, 1, "commit batch follows the checkpoint");
+            let state = state.lock().expect("state lock");
+            let journal_segment = state.nr_segments - 1;
+            let commit = codec::parse_record(state.page(journal_segment, 0))
+                .expect("commit batch after compaction");
+            assert_eq!(commit.seq, 6);
+            assert!(matches!(
+                commit.payload().expect("commit payload"),
+                RecordPayload::CommitBatch { entries } if entries.len() == 4
+            ));
+            assert!(matches!(
+                codec::parse_record(state.page(journal_segment, 1)),
+                Err(ParseRecordError::Blank)
+            ));
+        }
+        h.abandon();
+
+        let mut h = Harness::open_expect(state.clone());
+        (0..12).for_each(|lpn| {
+            let byte = match lpn / 4 {
+                0 => 0x11,
+                1 => 0x22,
+                _ => 0x33,
+            };
+            verify_page(&mut h, lpn, byte);
+        });
+        h.write_byte(20, 0x44).expect("post-recovery write");
+        verify_page(&mut h, 20, 0x44);
+        h.close();
+
+        let mut h = Harness::open_expect(state.clone());
+        (0..12).for_each(|lpn| {
+            let byte = match lpn / 4 {
+                0 => 0x11,
+                1 => 0x22,
+                _ => 0x33,
+            };
+            verify_page(&mut h, lpn, byte);
+        });
+        verify_page(&mut h, 20, 0x44);
+        h.close();
+        assert_eq!(state.lock().expect("state lock").double_programs, 0);
+    }
+
+    #[test]
+    fn partial_batch_failure_commits_prefix_and_requeues_remaining_pages() {
+        let state = fresh_state();
+        let mut h = Harness::open_expect(state.clone());
+        let mut baseline = vec![0x77u8; 4 * DEVICE_PAGE_SIZE];
+        assert_eq!(
+            h.write_buffer(8 * DEVICE_PAGE_SIZE, &mut baseline),
+            (4 * DEVICE_PAGE_SIZE) as isize
+        );
+        let failed_paddr = device_address::from_segment_page(1, 1).lpn;
+        state.lock().expect("state lock").fail_write_once = Some(failed_paddr);
+        let mut update = vec![0x11u8; 4 * DEVICE_PAGE_SIZE];
+        assert_eq!(
+            h.write_buffer(0, &mut update),
+            DEVICE_PAGE_SIZE as isize,
+            "only the programmed prefix is acknowledged"
+        );
+        verify_page(&mut h, 0, 0x11);
+        (1..4).for_each(|lpn| {
+            verify_page(&mut h, lpn, 0x00);
+            assert_eq!(h.pgftl.trans_map[lpn], crate::device::PADDR_EMPTY);
+        });
+        assert_eq!(h.pgftl.segments[1].free_pages(), 0);
+        assert_eq!(h.pgftl.segments[1].lpn_list.len(), 1);
+        assert_eq!(h.pgftl.segments[1].use_bits[0] & 0xf, 0xf);
+        assert!(h.pgftl.gc_list.contains(&1));
+        assert!(crate::bits::get_bit(&h.pgftl.gc_seg_bits, 1));
+        assert_eq!(state.lock().expect("state lock").fail_write_once, None);
+        h.abandon();
+        restore_power(&state);
+
+        let mut h = Harness::open_expect(state.clone());
+        verify_page(&mut h, 0, 0x11);
+        (1..4).for_each(|lpn| verify_page(&mut h, lpn, 0x00));
+        assert_eq!(h.pgftl.segments[1].free_pages(), 0);
+        assert!(h.pgftl.gc_list.contains(&1));
+        h.do_gc().expect("gc reclaims the unmapped suffix");
+        assert_eq!(h.pgftl.segments[1].free_pages(), PAGES_PER_SEGMENT as i32);
+        verify_page(&mut h, 0, 0x11);
+        h.write_byte(20, 0x33).expect("post-recovery write");
+        verify_page(&mut h, 20, 0x33);
+        h.close();
+
+        let mut h = Harness::open_expect(state.clone());
+        verify_page(&mut h, 0, 0x11);
+        (1..4).for_each(|lpn| verify_page(&mut h, lpn, 0x00));
+        verify_page(&mut h, 20, 0x33);
+        h.close();
+        assert_eq!(state.lock().expect("state lock").double_programs, 0);
+    }
+
+    #[test]
     fn crash_during_batched_write_recovers_claim_without_commit_as_unmapped() {
-        let cases = [(CrashMode::Dropped, 8), (CrashMode::Partial, 7)];
+        let cases = [(CrashMode::Dropped, 8), (CrashMode::Partial, 8)];
         for (mode, last_crash) in cases {
             for crash_at in 1..=last_crash {
                 let state = fresh_state();
@@ -770,8 +1009,36 @@ mod tests {
                 for lpn in 8..12 {
                     verify_page(&mut h, lpn, 0x77);
                 }
+                let first_page = h.read_page(0);
+                let new_batch = first_page.iter().all(|&byte| byte == 0x11);
+                let old_batch = first_page.iter().all(|&byte| byte == 0x00);
+                assert!(
+                    old_batch || new_batch,
+                    "crash_at {crash_at} mode {mode:?} tore the batch"
+                );
+                if crash_at < 8 {
+                    assert!(old_batch, "crash_at {crash_at} mode {mode:?} committed");
+                }
+                let expected_batch = if new_batch { 0x11 } else { 0x00 };
                 for lpn in 0..4 {
-                    verify_page(&mut h, lpn, 0x00);
+                    verify_page(&mut h, lpn, expected_batch);
+                }
+                let free_pages = h.pgftl.segments[1].free_pages();
+                assert!(
+                    free_pages == 0 || free_pages == PAGES_PER_SEGMENT as i32,
+                    "crash_at {crash_at} mode {mode:?} claimed pages: {free_pages}"
+                );
+                if old_batch && free_pages == 0 {
+                    assert!(
+                        h.pgftl.gc_list.contains(&1),
+                        "crash_at {crash_at} mode {mode:?} queued"
+                    );
+                    assert!(crate::bits::get_bit(&h.pgftl.gc_seg_bits, 1));
+                    h.do_gc().expect("reclaim the claimed segment");
+                    assert_eq!(h.pgftl.segments[1].free_pages(), PAGES_PER_SEGMENT as i32);
+                }
+                if new_batch {
+                    assert!(!h.pgftl.gc_list.contains(&1));
                 }
                 h.write_byte(20, 0x33).expect("post-recovery write");
                 verify_page(&mut h, 20, 0x33);
@@ -782,7 +1049,7 @@ mod tests {
                     verify_page(&mut h, lpn, 0x77);
                 }
                 for lpn in 0..4 {
-                    verify_page(&mut h, lpn, 0x00);
+                    verify_page(&mut h, lpn, expected_batch);
                 }
                 verify_page(&mut h, 20, 0x33);
                 h.close();
@@ -793,6 +1060,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn torn_commit_batch_is_discarded_and_claimed_segments_are_queued() {
+        let user_segments = 61;
+        let pages_per_segment = 34;
+        let state = state_with(user_segments, pages_per_segment);
+        let mut h = Harness::open_expect(state.clone());
+        let page_count = batch_capacity(DEVICE_PAGE_SIZE);
+        let mut data = vec![0x5au8; page_count * DEVICE_PAGE_SIZE];
+        {
+            let mut inner = state.lock().expect("state lock");
+            inner.ops = 0;
+            inner.fault = Some(Fault {
+                crash_at: page_count + 4,
+                mode: CrashMode::Partial,
+            });
+        }
+        assert_eq!(h.write_buffer(0, &mut data), 0);
+        h.abandon();
+        restore_power(&state);
+
+        let mut h = Harness::open_expect(state.clone());
+        verify_page(&mut h, 0, 0x00);
+        let free_before = user_segments * pages_per_segment - page_count;
+        assert_eq!(h.pgftl.free_pages(), free_before);
+        assert_eq!(h.pgftl.gc_list.len(), page_count / pages_per_segment);
+        h.do_gc().expect("gc reclaims a claimed segment");
+        assert_eq!(h.pgftl.free_pages(), free_before + pages_per_segment);
+        h.write_byte(0, 0x33).expect("post-recovery write");
+        verify_page(&mut h, 0, 0x33);
+        h.close();
+
+        let mut h = Harness::open_expect(state.clone());
+        verify_page(&mut h, 0, 0x33);
+        verify_page(&mut h, 1, 0x00);
+        h.close();
+        assert_eq!(state.lock().expect("state lock").double_programs, 0);
+    }
+
+    #[test]
+    fn commit_flush_crash_keeps_one_complete_batch_state() {
+        let state = fresh_state();
+        let mut h = Harness::open_expect(state.clone());
+        let mut baseline = vec![0x77u8; 4 * DEVICE_PAGE_SIZE];
+        assert_eq!(
+            h.write_buffer(8 * DEVICE_PAGE_SIZE, &mut baseline),
+            (4 * DEVICE_PAGE_SIZE) as isize
+        );
+        {
+            let mut inner = state.lock().expect("state lock");
+            inner.ops = 0;
+            inner.fault = Some(Fault {
+                crash_at: 9,
+                mode: CrashMode::Dropped,
+            });
+        }
+        let mut update = vec![0x11u8; 4 * DEVICE_PAGE_SIZE];
+        assert_eq!(h.write_buffer(0, &mut update), 0);
+        h.abandon();
+        restore_power(&state);
+
+        let mut h = Harness::open_expect(state.clone());
+        for lpn in 8..12 {
+            verify_page(&mut h, lpn, 0x77);
+        }
+        let pages: Vec<Vec<u8>> = (0..4).map(|lpn| h.read_page(lpn)).collect();
+        let committed = pages
+            .iter()
+            .all(|page| page.iter().all(|&byte| byte == 0x11));
+        let old = pages
+            .iter()
+            .all(|page| page.iter().all(|&byte| byte == 0x00));
+        assert!(
+            old || committed,
+            "commit flush crash must keep one batch state"
+        );
+        h.write_byte(20, 0x33).expect("post-recovery write");
+        verify_page(&mut h, 20, 0x33);
+        h.close();
+
+        let mut h = Harness::open_expect(state.clone());
+        for lpn in 8..12 {
+            verify_page(&mut h, lpn, 0x77);
+        }
+        (0..4).for_each(|lpn| {
+            let page = h.read_page(lpn);
+            let expected = if committed { 0x11 } else { 0x00 };
+            assert!(
+                page.iter().all(|&byte| byte == expected),
+                "lpn {lpn} after second reopen"
+            );
+        });
+        verify_page(&mut h, 20, 0x33);
+        h.close();
+        assert_eq!(state.lock().expect("state lock").double_programs, 0);
     }
 
     #[cfg(feature = "file")]
