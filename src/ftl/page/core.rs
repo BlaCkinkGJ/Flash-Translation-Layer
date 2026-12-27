@@ -206,27 +206,26 @@ pub(crate) fn spawn_collector(
 /// C's `page_ftl_gc_thread` (`ftl/page/page-core.c:33`): wait for a wakeup,
 /// then run bounded passes until free pages recover or the GC list empties.
 fn gc_thread_main(state: Arc<Mutex<PageFtl>>, stop: Arc<AtomicBool>) {
-    loop {
+    std::iter::repeat_with(|| {
         if stop.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
-        let keep_going = {
-            let mut pgftl = crate::ftl::lock_recover(&state);
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            if collector_work_pending(&pgftl) {
-                gc_thread_iteration(&mut pgftl)
-            } else {
-                drop(pgftl);
-                std::thread::park();
-                true
-            }
-        };
-        if !keep_going {
-            return;
+        let mut pgftl = crate::ftl::lock_recover(&state);
+        if stop.load(Ordering::SeqCst) {
+            return false;
         }
-    }
+        if collector_work_pending(&pgftl) {
+            gc_thread_iteration(&mut pgftl)
+        } else {
+            #[cfg(test)]
+            pgftl.collector_parks.fetch_add(1, Ordering::SeqCst);
+            drop(pgftl);
+            std::thread::park();
+            true
+        }
+    })
+    .take_while(|&keep_going| keep_going)
+    .for_each(drop);
 }
 /// C's `page_ftl_open` setup without a collector thread.
 ///
@@ -244,6 +243,8 @@ pub fn open_without_collector(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c
 /// The part of open that runs before the collector exists. Returns 0 or the
 /// negated errno that open reports through its exception path.
 fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
+    #[cfg(test)]
+    pgftl.collector_parks.store(0, Ordering::SeqCst);
     if !pgftl.has_device() {
         pr_err!("page FTL has no device");
         return -libc::EINVAL;
@@ -605,7 +606,9 @@ mod tests {
 
     #[test]
     fn erase_dispatch_collects_a_queued_segment() {
-        let mut f = opened_fixture();
+        // The extra segment keeps the overwrite above the relocation reserve.
+        let mut f = CoreFixture::new(NR_SEGMENTS + 1, PAGES_PER_SEGMENT);
+        assert_eq!(open_without_collector(f.pgftl.as_mut(), None, FLAGS), 0);
         let pgftl = f.pgftl.as_mut();
 
         // Fill the first segment, then overwrite its first page: the copy lands
@@ -729,7 +732,8 @@ mod tests {
         // A segment queued for collection when the FTL is closed: C frees the
         // list (`page-core.c:442-445`) and each segment's LPN list
         // (`:431-435`, `:386-395`).
-        let mut f = opened_fixture();
+        let mut f = CoreFixture::new(NR_SEGMENTS + 1, PAGES_PER_SEGMENT);
+        assert_eq!(open_without_collector(f.pgftl.as_mut(), None, FLAGS), 0);
         let pgftl = f.pgftl.as_mut();
         for lpn in 0..PAGES_PER_SEGMENT {
             let mut payload = vec![0x40 + lpn as u8; LEN];
@@ -771,19 +775,58 @@ mod tests {
         assert_eq!(handle.close(), 0);
     }
 
+    /// Wait until the collector has parked `expected` times.
+    fn wait_for_collector_parks(handle: &PageFtlHandle, expected: usize) -> bool {
+        let parked = || {
+            crate::ftl::lock_recover(&handle.state)
+                .collector_parks
+                .load(Ordering::SeqCst)
+                >= expected
+        };
+        #[cfg(miri)]
+        {
+            (0..10_000).any(|_| {
+                parked() || {
+                    std::thread::yield_now();
+                    false
+                }
+            })
+        }
+        #[cfg(not(miri))]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            std::iter::repeat_with(|| {
+                if parked() {
+                    Some(true)
+                } else if std::time::Instant::now() >= deadline {
+                    Some(false)
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    None
+                }
+            })
+            .find_map(|decision| decision)
+            .unwrap_or(false)
+        }
+    }
+
     #[test]
-    #[cfg_attr(miri, ignore = "wall-clock collector wakeup deadline")]
     fn collector_wakes_and_restores_free_pages_above_the_threshold() {
-        const SEGMENTS: usize = 12;
-        const PAGES: usize = 4;
+        const SEGMENTS: usize = 8;
+        const PAGES: usize = 2;
+        const FILL: usize = 12;
 
         let fixture = CoreFixture::new(SEGMENTS, PAGES);
         let (mut handle, _faults) = into_handle(fixture);
         assert_eq!(handle.open(None, FLAGS), 0);
+        assert!(
+            wait_for_collector_parks(&handle, 1),
+            "the idle collector did not park"
+        );
 
         {
             let mut pgftl = crate::ftl::lock_recover(&handle.state);
-            for lpn in 0..SEGMENTS * PAGES - 3 * PAGES {
+            for lpn in 0..FILL {
                 let mut payload = vec![0x11u8; LEN];
                 let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
                 assert_eq!(
@@ -803,25 +846,13 @@ mod tests {
             assert!(!pgftl.gc_list.is_empty());
         }
 
-        // The old collector slept a full second before its first turn. A
-        // wakeable collector restores the watermark well inside that window.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
-        let restored = loop {
-            {
-                let pgftl = crate::ftl::lock_recover(&handle.state);
-                if !page::gc::threshold_reached(&pgftl, pgftl.free_pages()) {
-                    break true;
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                break false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
-        assert!(restored, "the collector did not restore free pages");
-
+        assert!(
+            wait_for_collector_parks(&handle, 2),
+            "the collector did not run and park again"
+        );
         {
             let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
             assert!(pgftl.gc_list.is_empty());
             assert_eq!(pgftl.segments[0].free_pages(), PAGES as i32);
         }
@@ -829,10 +860,128 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "wall-clock sustained write workload")]
+    fn threshold_crossing_write_wakes_the_parked_collector() {
+        const SEGMENTS: usize = 8;
+        const PAGES: usize = 2;
+
+        let fixture = CoreFixture::new(SEGMENTS, PAGES);
+        let (mut handle, _faults) = into_handle(fixture);
+        assert_eq!(handle.open(None, FLAGS), 0);
+        assert!(
+            wait_for_collector_parks(&handle, 1),
+            "the idle collector did not park"
+        );
+
+        // Queue segment 0 while free pages stay above the threshold, then let
+        // the wake from that queue drain so the collector parks again.
+        {
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
+            for lpn in 0..PAGES {
+                let mut payload = vec![0x11u8; LEN];
+                let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
+                assert_eq!(
+                    page::write::write_page_no_collect(&mut pgftl, &mut rq).unwrap(),
+                    LEN
+                );
+            }
+            let mut payload = vec![0x22u8; LEN];
+            let mut rq = request(DeviceDirection::Write, 0, &mut payload);
+            assert_eq!(page::write::write_page(&mut pgftl, &mut rq).unwrap(), LEN);
+            assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+            assert_eq!(pgftl.gc_list.len(), 1);
+        }
+        assert!(
+            wait_for_collector_parks(&handle, 2),
+            "the collector did not park with the queued segment"
+        );
+
+        // Fresh unmapped writes invalidate nothing. The crossing write is the
+        // only signal the parked collector receives.
+        {
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
+            let mut lpn = PAGES;
+            while !page::gc::threshold_reached(&pgftl, pgftl.free_pages()) {
+                let mut payload = vec![0x33u8; LEN];
+                let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
+                assert_eq!(page::write::write_page(&mut pgftl, &mut rq).unwrap(), LEN);
+                lpn += 1;
+            }
+            assert!(
+                pgftl.free_pages() > page::gc::relocation_reserve_pages(&pgftl),
+                "the crossing write reached the relocation reserve"
+            );
+            assert_eq!(pgftl.gc_list.len(), 1);
+        }
+
+        assert!(
+            wait_for_collector_parks(&handle, 3),
+            "the threshold crossing did not wake the collector"
+        );
+        {
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+            assert!(pgftl.gc_list.is_empty());
+            assert_eq!(pgftl.segments[0].free_pages(), PAGES as i32);
+        }
+        assert_eq!(handle.close(), 0);
+    }
+
+    #[test]
+    fn failed_write_still_wakes_the_collector_after_threshold_crossing() {
+        const SEGMENTS: usize = 8;
+        const PAGES: usize = 2;
+
+        let fixture = CoreFixture::new(SEGMENTS, PAGES);
+        let (mut handle, faults) = into_handle(fixture);
+        assert_eq!(handle.open(None, FLAGS), 0);
+        assert!(
+            wait_for_collector_parks(&handle, 1),
+            "the idle collector did not park"
+        );
+
+        {
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            for (segnum, segment) in pgftl.segments.iter().enumerate() {
+                let free = match segnum {
+                    0 | 1 => PAGES as i32,
+                    _ => 0,
+                };
+                segment.nr_free_pages.store(free, Ordering::SeqCst);
+            }
+            assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+        }
+
+        faults.short_write.store(true, Ordering::SeqCst);
+        let mut payload = vec![0x5au8; LEN];
+        let written = Ftl::write(&mut handle, &mut payload, 0);
+        assert_eq!(written, 0, "the injected short write must fail");
+        {
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+        }
+        assert!(
+            wait_for_collector_parks(&handle, 2),
+            "the failed write did not wake the collector"
+        );
+
+        faults.short_write.store(false, Ordering::SeqCst);
+        assert_eq!(handle.close(), 0);
+    }
+
+    #[test]
     fn sustained_writes_cross_the_gc_threshold_without_efault() {
+        #[cfg(miri)]
+        const SEGMENTS: usize = 6;
+        #[cfg(miri)]
+        const PAGES: usize = 2;
+        #[cfg(miri)]
+        const RUN_FOR: std::time::Duration = std::time::Duration::ZERO;
+        #[cfg(not(miri))]
         const SEGMENTS: usize = 12;
+        #[cfg(not(miri))]
         const PAGES: usize = 8;
+        #[cfg(not(miri))]
+        const RUN_FOR: std::time::Duration = std::time::Duration::from_millis(1050);
         const WORKING_SET: usize = (SEGMENTS / 2) * PAGES;
 
         let fixture = CoreFixture::new(SEGMENTS, PAGES);
@@ -842,8 +991,7 @@ mod tests {
         let mut payload = vec![0u8; DEVICE_PAGE_SIZE];
         let started = std::time::Instant::now();
         let mut writes = 0usize;
-        while started.elapsed() < std::time::Duration::from_millis(1050) || writes < WORKING_SET * 2
-        {
+        while writes < WORKING_SET * 2 || started.elapsed() < RUN_FOR {
             let lpn = writes % WORKING_SET;
             payload[0] = (writes & 0xff) as u8;
             let ret = Ftl::write(&mut handle, &mut payload, lpn * DEVICE_PAGE_SIZE);
@@ -854,7 +1002,7 @@ mod tests {
             writes += 1;
         }
         assert!(
-            writes > WORKING_SET * 2,
+            writes >= WORKING_SET * 2,
             "the workload did not recycle pages across the threshold"
         );
         assert_eq!(handle.close(), 0);

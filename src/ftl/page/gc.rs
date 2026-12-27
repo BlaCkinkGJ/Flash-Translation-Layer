@@ -12,19 +12,29 @@ use crate::bits;
 use crate::device::{device_address, DeviceDirection};
 use crate::ftl::page;
 use crate::ftl::page::journal;
-use crate::ftl::page::{PageFtl, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+use crate::ftl::page::{
+    PageFtl, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_RESERVE_SEGMENTS, PAGE_FTL_GC_THRESHOLD,
+};
 use crate::{pr_debug, pr_err};
 
 /// Free pages kept for relocation when no other segment can donate space.
 ///
-/// One segment is enough for the largest live-page copy: a victim has at most
-/// one segment of live pages. Collection starts before this reserve is crossed
-/// so the copy always has somewhere to write.
+/// [`PAGE_FTL_GC_RESERVE_SEGMENTS`] segments hold the largest live-page copy:
+/// a victim has at most one segment of live pages. Collection starts before
+/// this reserve is crossed so the copy always has somewhere to write.
+///
+/// # Panics
+/// When the FTL has no backing device.
+#[must_use]
 pub(crate) fn relocation_reserve_pages(pgftl: &PageFtl) -> usize {
-    pgftl.dev().pages_per_segment()
+    PAGE_FTL_GC_RESERVE_SEGMENTS * pgftl.dev().pages_per_segment()
 }
 
 /// Whether `free_pages` is at or below the GC trigger watermark.
+///
+/// # Panics
+/// When the FTL has no backing device.
+#[must_use]
 pub(crate) fn threshold_reached(pgftl: &PageFtl, free_pages: usize) -> bool {
     let total_pages = pgftl.user_segments() * pgftl.dev().pages_per_segment();
     free_pages as f64 <= total_pages as f64 * PAGE_FTL_GC_THRESHOLD
@@ -34,6 +44,10 @@ pub(crate) fn threshold_reached(pgftl: &PageFtl, free_pages: usize) -> bool {
 ///
 /// A small geometry still makes progress: a positive ratio always collects at
 /// least one segment, so the collector cannot spin on a non-empty list.
+///
+/// # Panics
+/// When the FTL has no backing device.
+#[must_use]
 pub(crate) fn pass_ratio(pgftl: &PageFtl) -> f64 {
     let nr_segments = pgftl.user_segments().max(1);
     PAGE_FTL_GC_RATIO.max(1.0 / nr_segments as f64)
@@ -41,6 +55,10 @@ pub(crate) fn pass_ratio(pgftl: &PageFtl) -> f64 {
 
 /// Whether the least valid queued victim has enough free pages elsewhere for
 /// its live pages to be relocated before the erase.
+///
+/// # Panics
+/// When the FTL has no backing device.
+#[must_use]
 pub(crate) fn can_collect(pgftl: &PageFtl) -> bool {
     let Some(segnum) = pgftl
         .gc_list
@@ -62,6 +80,9 @@ pub(crate) fn can_collect(pgftl: &PageFtl) -> bool {
 ///
 /// # Errors
 /// The dispatch error, unchanged.
+///
+/// # Panics
+/// When the FTL has no backing device.
 pub(crate) fn run_gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
     let mut request = PageRequest::erase();
     gc_from_list(pgftl, &mut request, pass_ratio(pgftl))

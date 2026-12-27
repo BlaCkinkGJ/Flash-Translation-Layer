@@ -30,6 +30,8 @@ pub const PAGE_FTL_GC_ALL: f64 = 1.0;
 /// GC triggers once the free-page fraction drops below this.
 /// Mirrors C's `PAGE_FTL_GC_THRESHOLD`.
 pub const PAGE_FTL_GC_THRESHOLD: f64 = 0.2;
+/// Free segments kept for GC live-page relocation.
+pub const PAGE_FTL_GC_RESERVE_SEGMENTS: usize = 1;
 
 // File backend options.
 /// Whether the file backend uses direct I/O on Linux and macOS.

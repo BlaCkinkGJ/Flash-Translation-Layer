@@ -26,7 +26,13 @@ BIT_FIELDS = ("bus_bits", "chip_bits", "page_bits", "block_bits")
 GEOMETRY_FIELDS = BIT_FIELDS + ("page_size",)
 TOP_LEVEL_FIELDS = ("tuning", "backend")
 TUNING_SECTION_FIELDS = ("page",)
-TUNING_FIELDS = ("cache_pages", "gc_ratio", "gc_all", "gc_threshold")
+TUNING_FIELDS = (
+    "cache_pages",
+    "gc_ratio",
+    "gc_all",
+    "gc_threshold",
+    "gc_reserve_segments",
+)
 BACKEND_SECTION_FIELDS = ("geometry",)
 FILE_BACKEND_FIELDS = ("direct", "geometry")
 
@@ -71,6 +77,9 @@ TUNING_DOCS = {
     "gc_threshold": (
         "/// GC triggers once the free-page fraction drops below this.\n"
         "/// Mirrors C's `PAGE_FTL_GC_THRESHOLD`."
+    ),
+    "gc_reserve_segments": (
+        "/// Free segments kept for GC live-page relocation."
     ),
 }
 
@@ -235,6 +244,18 @@ def validate(data, where, path=SOURCE.name):
             _line_of(where, "tuning.page.cache_pages"),
             f"tuning.page.cache_pages must be a non-negative integer, got {cache_pages}",
         )
+    reserve_segments = page["gc_reserve_segments"]
+    if (
+        isinstance(reserve_segments, dict)
+        or not isinstance(reserve_segments, int)
+        or isinstance(reserve_segments, bool)
+        or reserve_segments < 1
+    ):
+        raise ConfigError(
+            path,
+            _line_of(where, "tuning.page.gc_reserve_segments"),
+            f"tuning.page.gc_reserve_segments must be a positive integer, got {reserve_segments}",
+        )
 
     backend = data["backend"]
     if not isinstance(backend, dict):
@@ -376,6 +397,11 @@ def render_rust(config):
         lines.append(
             f"pub const {name}: f64 = {_rust_float(tuning[key])};"
         )
+    lines.append(TUNING_DOCS["gc_reserve_segments"])
+    lines.append(
+        "pub const PAGE_FTL_GC_RESERVE_SEGMENTS: usize = "
+        f"{tuning['gc_reserve_segments']};"
+    )
 
     lines += ["", "// File backend options."]
     lines.append("/// Whether the file backend uses direct I/O on Linux and macOS.")

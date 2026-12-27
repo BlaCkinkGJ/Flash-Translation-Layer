@@ -231,9 +231,10 @@ observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
 `Board::badseg_bitmap_len` in `src/device/mod.rs`, the `RESERVED_SEGMENTS`
-constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`, and
+constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`,
 `total_segments_for_user` in `src/ftl/block/journal/engine.rs` and
-`src/ftl/block/journal/noop.rs` for the block fixture.
+`src/ftl/block/journal/noop.rs` for the block fixture, and
+`PageFtl::collector_parks` in `src/ftl/page/mod.rs`.
 
 `page::core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then
