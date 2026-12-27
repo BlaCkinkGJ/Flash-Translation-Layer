@@ -1,3 +1,10 @@
+//! Persistent block journal records, checkpoints and recovery.
+//!
+//! [`layout_for`] places the reserved checkpoint and journal segments,
+//! [`recover`] rebuilds block state, [`compact`] writes a checkpoint, and
+//! [`flush_device`] plus the append functions make writes durable. The
+//! `journal` facade exposes these entry points to the block FTL.
+
 use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -20,6 +27,7 @@ const RECORD_VERSION: u32 = 1;
 const RECORD_HEADER_BYTES: usize = 28;
 const CRC32_INIT: u32 = 0xffff_ffff;
 const LOG_BLOCK_FIXED_BYTES: usize = 20;
+const MAX_RECORD_PAYLOAD_BYTES: usize = 12;
 
 const KIND_LOG_ACTIVATE: u32 = 1;
 const KIND_LOG_CLAIM: u32 = 2;
@@ -28,14 +36,6 @@ const KIND_MERGE_BEGIN: u32 = 4;
 const KIND_MERGE_COMMIT: u32 = 5;
 const KIND_ERASE_DONE: u32 = 6;
 const KIND_QUARANTINE: u32 = 7;
-
-fn block_geometry(user: usize) -> Option<(usize, usize)> {
-    let max_log_blocks = (user / 8).max(1);
-    if user <= max_log_blocks.checked_add(1)? {
-        return None;
-    }
-    Some((user - max_log_blocks - 1, max_log_blocks))
-}
 
 fn log_block_bytes(pages: usize) -> Option<usize> {
     pages.checked_mul(4)?.checked_add(LOG_BLOCK_FIXED_BYTES)
@@ -61,7 +61,7 @@ fn slot_fits(
     let Some(user) = total_segments.checked_sub(reserved) else {
         return false;
     };
-    let Some((logical, max_log_blocks)) = block_geometry(user) else {
+    let Some((max_log_blocks, logical)) = block::split_geometry(user) else {
         return false;
     };
     let Some(body) = body_bytes(user, logical, max_log_blocks, pages_per_segment) else {
@@ -81,7 +81,10 @@ pub(crate) fn layout_for(
     pages_per_segment: usize,
     page_size: usize,
 ) -> Option<Layout> {
-    if total_segments < 4 || pages_per_segment == 0 || page_size == 0 {
+    if total_segments < 4
+        || pages_per_segment == 0
+        || page_size < CHECKPOINT_HEADER_BYTES.max(RECORD_HEADER_BYTES + MAX_RECORD_PAYLOAD_BYTES)
+    {
         return None;
     }
     let high = (total_segments - 2) / 2;
@@ -710,7 +713,7 @@ fn read_checkpoint_body(
     Ok((body.len() == body_len).then_some(body))
 }
 
-fn read_checkpoint(ftl: &mut BlockFtl, layout: &Layout, slot: usize) -> Result<SlotCheck> {
+fn read_checkpoint(ftl: &BlockFtl, layout: &Layout, slot: usize) -> Result<SlotCheck> {
     let pages = ftl.pages_per_segment();
     let page_size = ftl.page_size();
     let slot_start = layout.checkpoint_slots[slot];
@@ -763,7 +766,7 @@ struct CheckpointSelection {
     invalid: Option<anyhow::Error>,
 }
 
-fn load_checkpoints(ftl: &mut BlockFtl, layout: &Layout) -> Result<CheckpointSelection> {
+fn load_checkpoints(ftl: &BlockFtl, layout: &Layout) -> Result<CheckpointSelection> {
     layout.checkpoint_slots.iter().enumerate().try_fold(
         CheckpointSelection {
             selected: None,
@@ -1348,14 +1351,28 @@ pub(crate) fn recover(ftl: &mut BlockFtl) -> Result<()> {
         .enumerate()
         .filter_map(|(segment, &kind)| (kind == SegmentKind::Pending).then_some(segment as u32))
         .collect();
-    pending.into_iter().try_for_each(|segment| -> Result<()> {
-        storage_erase(ftl, segment as usize)?;
-        storage_flush(ftl)?;
-        append_erase_done(ftl, segment)?;
-        ftl.segments[segment as usize] = SegmentKind::Free;
-        ftl.free_segments.push_back(segment);
-        Ok(())
-    })?;
+    pending
+        .into_iter()
+        .try_for_each(|segment| resolve_pending(ftl, segment))?;
+    Ok(())
+}
+
+fn resolve_pending(ftl: &mut BlockFtl, segment: u32) -> Result<()> {
+    if let Err(err) = storage_erase(ftl, segment as usize) {
+        pr_err!(
+            "pending segment {} cannot be erased during recovery ({:#})",
+            segment,
+            err
+        );
+        let journal_result = append_quarantine(ftl, segment);
+        block::map::quarantine_segment(ftl, segment);
+        block::map::warn_quarantined(segment);
+        return journal_result;
+    }
+    storage_flush(ftl)?;
+    append_erase_done(ftl, segment)?;
+    ftl.segments[segment as usize] = SegmentKind::Free;
+    ftl.free_segments.push_back(segment);
     Ok(())
 }
 

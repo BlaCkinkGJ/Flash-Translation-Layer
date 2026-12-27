@@ -48,11 +48,9 @@ pub(crate) struct BackendState {
     pub(crate) writes: usize,
     pub(crate) meta_writes: usize,
     pub(crate) erases: usize,
-    pub(crate) meta_erases: usize,
     pub(crate) fail_write_in: Option<usize>,
     pub(crate) fail_meta_write_in: Option<usize>,
     pub(crate) fail_erase_in: Option<usize>,
-    pub(crate) fail_meta_erase_in: Option<usize>,
     pub(crate) fail_flush_in: Option<usize>,
 }
 
@@ -172,12 +170,7 @@ impl DeviceBackend for TestBackend {
         }
         let mut state = self.state.lock().unwrap();
         let user = (segment as usize) < self.user_segments;
-        let failed = if user {
-            consume_failure(&mut state.fail_erase_in)
-        } else {
-            consume_failure(&mut state.fail_meta_erase_in)
-        };
-        if failed {
+        if user && consume_failure(&mut state.fail_erase_in) {
             return -libc::EIO;
         }
         state
@@ -186,8 +179,6 @@ impl DeviceBackend for TestBackend {
         state.next_page[segment as usize] = 0;
         if user {
             state.erases += 1;
-        } else {
-            state.meta_erases += 1;
         }
         0
     }
@@ -238,11 +229,9 @@ impl BlockFixture {
             writes: 0,
             meta_writes: 0,
             erases: 0,
-            meta_erases: 0,
             fail_write_in: None,
             fail_meta_write_in: None,
             fail_erase_in: None,
-            fail_meta_erase_in: None,
             fail_flush_in: None,
         }));
         let backend = TestBackend {

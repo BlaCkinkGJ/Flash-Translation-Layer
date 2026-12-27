@@ -30,7 +30,7 @@ pub(crate) fn mark_pending(ftl: &mut BlockFtl, segment: u32) {
         pr_err!("cannot mark out-of-range segment {} pending", segment);
         return;
     };
-    *kind = crate::ftl::block::SegmentKind::Pending;
+    *kind = SegmentKind::Pending;
 }
 
 /// Return an erased segment to the free list.

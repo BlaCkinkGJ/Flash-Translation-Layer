@@ -109,6 +109,18 @@ fn open_rejects_small_geometry_and_bad_segments_reduce_usable_space() {
     assert_eq!(with_bad.close(), 0);
 }
 
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn open_rejects_pages_smaller_than_journal_headers() {
+    let mut fixture = BlockFixture::with_config(TestConfig {
+        nr_segments: 4,
+        pages_per_segment: 2,
+        page_size: 32,
+        bad_segments: Vec::new(),
+    });
+    assert_eq!(fixture.open(None), -libc::EINVAL);
+}
+
 #[test]
 fn unmapped_reads_zero_and_cross_block_transfers_match_a_reference_model() {
     let mut fixture = BlockFixture::new(4, 2);
@@ -603,8 +615,7 @@ fn corrupt_checkpoint_fails_open_instead_of_starting_empty() {
     let page_size = fixture.ftl.page_size();
     let layout = crate::ftl::block::journal::layout_for(total, pages, page_size).unwrap();
     let user = layout.user_segments;
-    let max_log_blocks = (user / 8).max(1);
-    let logical = user - max_log_blocks - 1;
+    let (max_log_blocks, logical) = block::split_geometry(user).unwrap();
     let body_len = user + logical * 4 + max_log_blocks * (20 + pages * 4);
     let header_page = body_len.div_ceil(page_size);
     assert_eq!(fixture.close(), 0);

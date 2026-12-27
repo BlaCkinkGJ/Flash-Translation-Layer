@@ -151,7 +151,7 @@ between layers.
   collector locks the same mutex for one pass. `Ftl::close` sets the flag, takes
   and joins the collector handle, then runs `page::core::close_with_status`.
 - `BlockFtl` owns `Device` directly and has no collector. Its `open` recovers
-  the on-device checkpoint and journal; its `close` compacts a dirty journal.
+  the on-device checkpoint and journal. Its `close` compacts a dirty journal.
 - The BlueDBM backend keeps its erase counters in a never-freed allocation
   because libmemio can report an erase completion after close. Page I/O uses a
   `ThreadCompletion` owned by the request and the waiting caller.
@@ -171,7 +171,7 @@ under `src/`.
 | Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `ffi_flash.rs` |
 | Flash layouts | `flash_device`, `flash_operations` | `ffi_flash.rs` |
 | Page command | `PAGE_FTL_IOCTL_TRIM` | `include/page.h` |
-| Block command | `BLOCK_FTL_IOCTL_TRIM` | `include/module.h` |
+| Block command | `BLOCK_FTL_IOCTL_TRIM` | `include/block.h` |
 
 `include/device.h`, `include/file.h`, the backend headers, the utility headers,
 `include/ftl-config.h`, `include/page.h` module entry points and the old
@@ -300,8 +300,9 @@ data segment page at `offset`. Unmapped reads zero fill. A partial write
 reads the newest logical page through the same lookup into a reusable worker
 buffer, splices the new bytes and programs the whole page into the LBN's log
 block. A whole-page write programs the caller's bytes directly. Each log
-append advances `next_page` after the program attempt and updates
-`page_map[offset]` only on success.
+append records and flushes a page claim, advances `next_page`, programs the
+page, flushes the device and appends a commit record before updating
+`page_map[offset]`.
 
 `merge::merge_lbn` reserves a free segment, copies offsets `0..P` in increasing
 order into the target, then switches `block_map`, clears the log block and

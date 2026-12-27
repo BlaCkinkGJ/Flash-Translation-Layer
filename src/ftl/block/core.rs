@@ -145,16 +145,13 @@ fn derive_geometry(
         bail!(block::os_error(libc::EINVAL));
     }
 
-    let max_log_blocks = (usable_segments / crate::ftl::block::LOG_BLOCKS_DIVISOR).max(1);
-    if usable_segments <= max_log_blocks.saturating_add(crate::ftl::block::RESERVED_SEGMENTS) {
+    let Some((max_log_blocks, logical_blocks)) = block::split_geometry(usable_segments) else {
         pr_err!(
-            "not enough usable segments for block FTL (usable: {}, log blocks: {})",
-            usable_segments,
-            max_log_blocks
+            "not enough usable segments for block FTL (usable: {})",
+            usable_segments
         );
         bail!(block::os_error(libc::EINVAL));
-    }
-    let logical_blocks = usable_segments - max_log_blocks - crate::ftl::block::RESERVED_SEGMENTS;
+    };
     let segment_size = pages_per_segment.checked_mul(page_size).ok_or_else(|| {
         pr_err!("block FTL segment size overflows");
         block::os_error(libc::EINVAL)

@@ -53,6 +53,18 @@ pub const LOG_BLOCKS_DIVISOR: usize = 8;
 /// One physical segment is one data block or one log block.
 pub const RESERVED_SEGMENTS: usize = 1;
 
+/// Split usable segments into `(max_log_blocks, logical_blocks)`.
+pub(crate) fn split_geometry(usable_segments: usize) -> Option<(usize, usize)> {
+    let max_log_blocks = (usable_segments / LOG_BLOCKS_DIVISOR).max(1);
+    if usable_segments <= max_log_blocks.checked_add(RESERVED_SEGMENTS)? {
+        return None;
+    }
+    let logical_blocks = usable_segments
+        .checked_sub(max_log_blocks)?
+        .checked_sub(RESERVED_SEGMENTS)?;
+    Some((max_log_blocks, logical_blocks))
+}
+
 /// State of one physical segment in the block FTL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentKind {

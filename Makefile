@@ -254,6 +254,7 @@ consumer-check: $(RUST_LIB)
 		'#include "module.h"' \
 		'#include "flash.h"' \
 		'#include "page.h"' \
+		'#include "block.h"' \
 		'' \
 		'#define BUFFER_SIZE (4096)' \
 		'' \
@@ -273,6 +274,12 @@ consumer-check: $(RUST_LIB)
 		'	assert(flash->f_op->read(flash, buffer, sizeof(buffer), 0)' \
 		'	       == (ssize_t)sizeof(buffer));' \
 		'	assert(0 == memcmp(buffer, &value, sizeof(value)));' \
+		'	assert(0 == flash->f_op->close(flash));' \
+		'	assert(0 == ffi_module_exit(flash));' \
+		'	assert(0 == ffi_module_init(BLOCK_FTL_MODULE, &flash, RAMDISK_MODULE));' \
+		'	assert(NULL != flash);' \
+		'	assert(0 == flash->f_op->open(flash, NULL, O_CREAT | O_RDWR));' \
+		'	assert(0 == flash->f_op->ioctl(flash, BLOCK_FTL_IOCTL_TRIM));' \
 		'	assert(0 == flash->f_op->close(flash));' \
 		'	assert(0 == ffi_module_exit(flash));' \
 		'	return 0;' \

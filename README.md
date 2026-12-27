@@ -30,7 +30,6 @@ flowchart TB
         crc["crc32, completion"]
 
         module --> flash
-        module --> ftl
         page -->|"implements Ftl"| flash
         block -->|"implements Ftl"| flash
         page --> device

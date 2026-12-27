@@ -76,9 +76,9 @@ Implement it in `src/device/<name>.rs` as a `DeviceBackend`. Add a
 `USE_<NAME>_DEVICE` switch, a backend section with geometry in `ftl.yaml`
 (whose rules are `tools/AGENTS.md`, then run `make config`), a `DEVICE_LIBS`
 entry and a cargo feature mirroring the existing ones. Add the `DeviceModule`
-arm and the matching factory arm in `src/ftl/page/interface.rs::init_module`,
-and add a Rust test beside the backend. Backends export no C symbols and need
-no header.
+variant and `from_modnum` arm in `src/device/mod.rs`, the matching build arm in
+`src/ftl/page/interface.rs::device_from_flags`, and a Rust test beside the
+backend. Backends export no C symbols and need no header.
 
 ## Adding a new FTL policy
 

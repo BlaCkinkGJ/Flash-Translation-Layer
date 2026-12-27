@@ -7,7 +7,7 @@ re-run it.
 
 ## Header guards
 
-Each of the three headers wraps its declarations in `#ifndef FOO_H`. The guard
+Each of the four headers wraps its declarations in `#ifndef FOO_H`. The guard
 keeps a second include in the same translation unit from redefining a struct,
 prototype or macro.
 
@@ -16,8 +16,9 @@ prototype or macro.
 | `FLASH_H` | `include/flash.h` | `make consumer-check` |
 | `MODULE_H` | `include/module.h` | `make consumer-check` |
 | `PAGE_H` | `include/page.h` | `make consumer-check` |
+| `BLOCK_H` | `include/block.h` | `make consumer-check` |
 
-`make consumer-check` compiles all three headers with gcc at `-Werror`.
+`make consumer-check` compiles all four headers with gcc at `-Werror`.
 
 ## C++ wrappers
 
@@ -37,7 +38,7 @@ $ echo $?
 0
 ```
 
-with `all.cpp` including all three headers. It compiles, which exercises
+with `all.cpp` including all four headers. It compiles, which exercises
 the C++ half of every wrapper and every `static_assert` macro, and a probe
 that calls `ffi_module_init` leaves `U _ffi_module_init` in the object file,
 the unmangled name the archive exports.
@@ -229,8 +230,10 @@ the NBD server's `BlockDevice` trait so flush commands and failures can be
 observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
-`Board::badseg_bitmap_len` in `src/device/mod.rs`, and the `RESERVED_SEGMENTS`
-constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`.
+`Board::badseg_bitmap_len` in `src/device/mod.rs`, the `RESERVED_SEGMENTS`
+constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`, and
+`total_segments_for_user` in `src/ftl/block/journal/engine.rs` and
+`src/ftl/block/journal/noop.rs` for the block fixture.
 
 `page::core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then

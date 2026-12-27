@@ -26,10 +26,6 @@ enum {
 	FILE_MODULE /**< select the file-backed module */,
 };
 
-enum {
-	BLOCK_FTL_IOCTL_TRIM = 0 /**< merge every active block FTL log block */,
-};
-
 /*
  * Task 16: `src/ffi_module.rs` owns the C entry points and `src/module.rs`
  * holds the native submodule table. The pair below is the whole C surface of
