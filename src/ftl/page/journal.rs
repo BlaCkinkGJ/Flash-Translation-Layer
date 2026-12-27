@@ -12,8 +12,9 @@
 //! after it, discards an incomplete or corrupt tail, resolves an interrupted
 //! erase and validates the rebuilt mapping before [`crate::ftl::page::core`]
 //! returns from open. [`append`] writes one record with a device flush after
-//! it. [`compact`] writes a new checkpoint to the inactive slot, flushes it,
-//! then erases and resets the journal.
+//! it. Multi-page writes and GC copies use claim and commit batch records so one
+//! record page can carry many entries. [`compact`] writes a new checkpoint to
+//! the inactive slot, flushes it, then erases and resets the journal.
 //!
 //! With the `no-journal` feature, the module keeps the same entry points and
 //! returns success without reserving segments, reading state or writing
@@ -37,13 +38,15 @@ pub(crate) const RESERVED_SEGMENTS: usize = 3;
 
 const CRC32_INIT: u32 = 0xFFFF_FFFF;
 const RECORD_MAGIC: u32 = 0x5046_4a31;
-const RECORD_VERSION: u32 = 1;
+const RECORD_VERSION: u32 = 2;
 const RECORD_HEADER_BYTES: usize = 28;
 
 const KIND_CLAIM: u32 = 1;
 const KIND_COMMIT: u32 = 2;
 const KIND_ERASE_BEGIN: u32 = 3;
 const KIND_ERASE_DONE: u32 = 4;
+const KIND_CLAIM_BATCH: u32 = 5;
+const KIND_COMMIT_BATCH: u32 = 6;
 
 const CHECKPOINT_MAGIC: u32 = 0x5046_434b;
 const CHECKPOINT_VERSION: u32 = 1;
@@ -65,6 +68,8 @@ pub(crate) struct JournalState {
     /// A journal or checkpoint write failed, so no further mutation may use
     /// this in-memory state.
     pub(crate) broken: bool,
+    /// Reusable page buffer for encoding and writing one journal record.
+    pub(crate) scratch: Vec<u8>,
 }
 
 /// Mark the attached journal unusable for further mutation.
@@ -123,14 +128,68 @@ pub(crate) fn compact(pgftl: &mut PageFtl) -> io::Result<()> {
 /// so an in-memory state with an unknown durable tail is not used again. A
 /// directly built test FTL without a journal treats this as a no-op.
 pub(crate) fn append(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io::Result<()> {
+    append_with(pgftl, kind, |area| {
+        if payload.len() > area.len() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        area[..payload.len()].copy_from_slice(payload);
+        Ok(payload.len())
+    })
+}
+
+/// Append a record whose payload `fill_payload` writes into the page buffer
+/// and returns as a byte count. A failure marks the journal broken. A
+/// directly built test FTL without a journal treats this as a no-op.
+fn append_with(
+    pgftl: &mut PageFtl,
+    kind: u32,
+    fill_payload: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<()> {
     if pgftl.journal.is_none() {
         return Ok(());
     }
-    let result = write::append_inner(pgftl, kind, payload);
+    let mut scratch = pgftl
+        .journal
+        .as_mut()
+        .map(|journal| core::mem::take(&mut journal.scratch))
+        .unwrap_or_default();
+    let result = write::append_inner(pgftl, kind, &mut scratch, fill_payload);
+    if let Some(journal) = pgftl.journal.as_mut() {
+        journal.scratch = scratch;
+    }
     if result.is_err() {
         mark_broken(pgftl);
     }
     result
+}
+
+/// Maximum pages one claim and commit batch pair can carry for `page_size`.
+#[must_use]
+pub(crate) fn batch_capacity(page_size: usize) -> usize {
+    codec::commit_batch_capacity(page_size).min(codec::claim_batch_capacity(page_size))
+}
+
+/// Append one claim batch for `paddrs` and flush it.
+///
+/// # Errors
+/// Returns `EINVAL` when the batch is empty or exceeds one page, or a journal
+/// append or checkpoint error.
+pub(crate) fn append_claim_batch(pgftl: &mut PageFtl, paddrs: &[u32]) -> io::Result<()> {
+    write::append_claim_batch(pgftl, paddrs)
+}
+
+/// Append one commit batch mapping each `lpns` entry to the matching `paddrs`
+/// entry and flush it.
+///
+/// # Errors
+/// Returns `EINVAL` when the slices differ in length, are empty or exceed one
+/// page, when an LPN does not fit `u32`, or a journal append error.
+pub(crate) fn append_commit_batch(
+    pgftl: &mut PageFtl,
+    lpns: &[usize],
+    paddrs: &[u32],
+) -> io::Result<()> {
+    write::append_commit_batch(pgftl, lpns, paddrs)
 }
 
 /// Append a claim record before programming `paddr`.
@@ -174,11 +233,13 @@ pub(crate) fn append_erase_done(pgftl: &mut PageFtl, segnum: usize) -> io::Resul
 
 #[cfg(test)]
 mod tests {
+    use super::codec::{ParseRecordError, RecordPayload};
     use super::*;
     use crate::device::test_flash::{CrashMode, Fault, TestFlash, TestFlashState};
     use crate::device::{Device, DeviceDirection, DEVICE_PAGE_SIZE};
     use crate::ftl::page;
     use crate::ftl::page::PageRequest;
+    use crate::ftl::Ftl;
     use core::ffi::c_int;
     use std::sync::{Arc, Mutex};
 
@@ -210,6 +271,10 @@ mod tests {
             page::write::write_page(&mut self.pgftl, &mut request).map(|_| ())
         }
 
+        fn write_buffer(&mut self, offset: usize, data: &mut [u8]) -> isize {
+            Ftl::write(self.pgftl.as_mut(), data, offset)
+        }
+
         fn read_page(&mut self, lpn: usize) -> Vec<u8> {
             let mut data = vec![0u8; DEVICE_PAGE_SIZE];
             let mut request =
@@ -233,11 +298,15 @@ mod tests {
         }
     }
 
-    fn fresh_state() -> Arc<Mutex<TestFlashState>> {
+    fn state_with(user_segments: usize, pages_per_segment: usize) -> Arc<Mutex<TestFlashState>> {
         Arc::new(Mutex::new(TestFlashState::new(
-            NR_SEGMENTS,
-            PAGES_PER_SEGMENT,
+            user_segments + RESERVED_SEGMENTS,
+            pages_per_segment,
         )))
+    }
+
+    fn fresh_state() -> Arc<Mutex<TestFlashState>> {
+        state_with(NR_USER_SEGMENTS, PAGES_PER_SEGMENT)
     }
 
     fn clone_state(state: &Arc<Mutex<TestFlashState>>) -> Arc<Mutex<TestFlashState>> {
@@ -569,6 +638,160 @@ mod tests {
                 0,
                 "recovery crash_at {crash_at}"
             );
+        }
+    }
+
+    #[test]
+    fn multi_page_write_batches_claim_and_commit_with_three_flushes() {
+        let state = state_with(32, PAGES_PER_SEGMENT);
+        let mut h = Harness::open_expect(state.clone());
+        let mut data = vec![0x5au8; 128 * DEVICE_PAGE_SIZE];
+        assert_eq!(
+            h.write_buffer(0, &mut data),
+            (128 * DEVICE_PAGE_SIZE) as isize
+        );
+
+        {
+            let state = state.lock().expect("state lock");
+            assert_eq!(state.writes, 128 + 2, "data pages and two batch records");
+            assert_eq!(state.flushes, 3, "claim, data and commit phases");
+            let journal_segment = state.nr_segments - 1;
+            let claim =
+                codec::parse_record(state.page(journal_segment, 0)).expect("claim batch record");
+            assert_eq!(claim.seq, 1);
+            let paddrs = match claim.payload().expect("claim batch payload") {
+                RecordPayload::ClaimBatch { paddrs } => paddrs,
+                _ => panic!("expected a claim batch"),
+            };
+            assert_eq!(paddrs.len(), 128);
+
+            let commit =
+                codec::parse_record(state.page(journal_segment, 1)).expect("commit batch record");
+            assert_eq!(commit.seq, 2);
+            let entries = match commit.payload().expect("commit batch payload") {
+                RecordPayload::CommitBatch { entries } => entries,
+                _ => panic!("expected a commit batch"),
+            };
+            assert_eq!(entries.len(), 128);
+            assert!(entries
+                .iter()
+                .enumerate()
+                .all(|(lpn, &(entry_lpn, paddr))| entry_lpn == lpn && paddr == paddrs[lpn]));
+            assert!(matches!(
+                codec::parse_record(state.page(journal_segment, 2)),
+                Err(ParseRecordError::Blank)
+            ));
+        }
+        h.abandon();
+    }
+
+    #[test]
+    fn gc_copy_batches_claim_and_commit_with_three_flushes() {
+        let state = state_with(12, 8);
+        let mut h = Harness::open_expect(state.clone());
+        let mut data = vec![0x5au8; 8 * DEVICE_PAGE_SIZE];
+        assert_eq!(
+            h.write_buffer(0, &mut data),
+            (8 * DEVICE_PAGE_SIZE) as isize
+        );
+        h.write_byte(0, 0xaa).expect("overwrite queues the segment");
+        {
+            let mut inner = state.lock().expect("state lock");
+            inner.ops = 0;
+            inner.writes = 0;
+            inner.flushes = 0;
+        }
+
+        h.do_gc().expect("garbage collect");
+        {
+            let state = state.lock().expect("state lock");
+            assert_eq!(state.flushes, 6, "three copy phases and three erase phases");
+            assert_eq!(state.writes, 7 + 4, "seven data copies and four records");
+            let journal_segment = state.nr_segments - 1;
+            let claim =
+                codec::parse_record(state.page(journal_segment, 4)).expect("claim batch record");
+            let paddrs = match claim.payload().expect("claim batch payload") {
+                RecordPayload::ClaimBatch { paddrs } => paddrs,
+                _ => panic!("expected a claim batch"),
+            };
+            assert_eq!(paddrs.len(), 7);
+
+            let commit =
+                codec::parse_record(state.page(journal_segment, 5)).expect("commit batch record");
+            let entries = match commit.payload().expect("commit batch payload") {
+                RecordPayload::CommitBatch { entries } => entries,
+                _ => panic!("expected a commit batch"),
+            };
+            assert_eq!(entries.len(), 7);
+            assert!(entries
+                .iter()
+                .enumerate()
+                .all(|(index, &(lpn, paddr))| lpn == 7 - index && paddr == paddrs[index]));
+
+            let erase_begin =
+                codec::parse_record(state.page(journal_segment, 6)).expect("erase begin record");
+            assert!(matches!(
+                erase_begin.payload().expect("erase begin payload"),
+                RecordPayload::EraseBegin { segnum: 0 }
+            ));
+            let erase_done =
+                codec::parse_record(state.page(journal_segment, 7)).expect("erase done record");
+            assert!(matches!(
+                erase_done.payload().expect("erase done payload"),
+                RecordPayload::EraseDone { segnum: 0 }
+            ));
+        }
+        h.abandon();
+    }
+
+    #[test]
+    fn crash_during_batched_write_recovers_claim_without_commit_as_unmapped() {
+        let cases = [(CrashMode::Dropped, 8), (CrashMode::Partial, 7)];
+        for (mode, last_crash) in cases {
+            for crash_at in 1..=last_crash {
+                let state = fresh_state();
+                let mut h = Harness::open_expect(state.clone());
+                let mut baseline = vec![0x77u8; 4 * DEVICE_PAGE_SIZE];
+                assert_eq!(
+                    h.write_buffer(8 * DEVICE_PAGE_SIZE, &mut baseline),
+                    (4 * DEVICE_PAGE_SIZE) as isize
+                );
+                {
+                    let mut inner = state.lock().expect("state lock");
+                    inner.ops = 0;
+                    inner.fault = Some(Fault { crash_at, mode });
+                }
+                let mut update = vec![0x11u8; 4 * DEVICE_PAGE_SIZE];
+                let _ = h.write_buffer(0, &mut update);
+                h.abandon();
+                restore_power(&state);
+
+                let mut h = Harness::open_expect(state.clone());
+                for lpn in 8..12 {
+                    verify_page(&mut h, lpn, 0x77);
+                }
+                for lpn in 0..4 {
+                    verify_page(&mut h, lpn, 0x00);
+                }
+                h.write_byte(20, 0x33).expect("post-recovery write");
+                verify_page(&mut h, 20, 0x33);
+                h.close();
+
+                let mut h = Harness::open_expect(state.clone());
+                for lpn in 8..12 {
+                    verify_page(&mut h, lpn, 0x77);
+                }
+                for lpn in 0..4 {
+                    verify_page(&mut h, lpn, 0x00);
+                }
+                verify_page(&mut h, 20, 0x33);
+                h.close();
+                assert_eq!(
+                    state.lock().expect("state lock").double_programs,
+                    0,
+                    "crash_at {crash_at} mode {mode:?}"
+                );
+            }
         }
     }
 

@@ -69,19 +69,20 @@ segment's `used` count as `pages_per_segment - free_pages`.
 ## Journal record format
 
 Each journal record occupies one page. The header is 28 bytes. The remaining
-bytes after the payload are zero.
+bytes after the payload are zero. The current record format version is `2`.
+Recovery treats any other version as an unsupported format.
 
 | Offset | Size | Record field |
 | ---: | ---: | --- |
 | 0 | 4 | magic (`0x50464a31`) |
-| 4 | 4 | format version (`1`) |
+| 4 | 4 | format version (`2`) |
 | 8 | 8 | sequence number |
 | 16 | 4 | record kind |
 | 20 | 4 | payload length |
 | 24 | 4 | CRC32 over header prefix and payload |
 | 28 | variable | payload |
 
-The four record kinds are:
+The six record kinds are:
 
 | Value | Kind | Payload | Replay effect |
 | ---: | --- | --- | --- |
@@ -89,6 +90,8 @@ The four record kinds are:
 | 2 | `Commit` | LPN `u32`, physical address `u32` | Set the L2P mapping |
 | 3 | `EraseBegin` | segment `u32` | Mark the segment pending erase |
 | 4 | `EraseDone` | segment `u32` | Clear pending and reset the used count |
+| 5 | `ClaimBatch` | count `u32`, count physical addresses `u32` | Advance used count and alloc cursor per entry |
+| 6 | `CommitBatch` | count `u32`, count pairs of LPN `u32` and physical address `u32` | Set each L2P mapping |
 
 `Claim` runs before the data page program. It records that a page was taken
 from the allocator, even if the data program never completes. `Commit` runs
@@ -96,28 +99,49 @@ after the data page and its flush. It is the only record that creates an L2P
 mapping. A claimed page without a commit is left used and unmapped until its
 segment is erased.
 
+A batch payload starts with its entry count and then carries the packed
+entries. With the default 8192 byte page and 28 byte header, one claim batch
+holds 2040 entries and one commit batch holds 1020 entries. A batch record is
+valid only when the whole page decodes and checksums, so a torn or partly
+programmed page is discarded as an incomplete tail. Recovery rejects a zero
+count, a count that overflows the payload length and a payload length that
+does not match the count before indexing any entry.
+
 ## Write and erase ordering
 
-Every journal append writes one record page and flushes the device. A data
-page write follows this path.
+Every journal append writes one record page and flushes the device. A
+multi-page write allocates its pages, journals one claim batch, programs the
+data pages, then journals one commit batch. Each phase ends with one device
+flush.
 
 ```mermaid
 sequenceDiagram
-    participant W as write_page
+    participant W as write_pages
     participant J as journal
     participant D as device
-    W->>W: get_free_page()
-    W->>J: append_claim(paddr)
-    J->>D: write record page, then flush
-    W->>D: program data page
+    W->>W: allocate all pages
+    W->>J: append_claim_batch(paddrs)
+    J->>D: write claim batch page, then flush
+    W->>D: program all data pages
     W->>J: flush_journal()
     J->>D: flush
-    W->>J: append_commit(lpn, paddr)
-    J->>D: write record page, then flush
+    W->>J: append_commit_batch(lpns, paddrs)
+    J->>D: write commit batch page, then flush
 ```
 
-GC records the erase intent before issuing the erase and records completion
-after resetting the segment metadata.
+A write larger than one batch splits into commit-batch-sized chunks. Each
+chunk keeps the same phase order and costs three flushes. A single-page write
+uses one claim record and one commit record with the same ordering, so its
+floor is two record pages and three flushes until group commit exists.
+
+A failure during the data phase commits the pages already programmed as one
+commit batch and returns that prefix as partial progress. Pages claimed but
+not programmed or committed stay allocated and unmapped, and recovery
+validates them as used pages until a later GC erases them.
+
+GC copies its live pages through the same batched path. It records the erase
+intent before issuing the erase and records completion after resetting the
+segment metadata.
 
 ```mermaid
 sequenceDiagram
@@ -138,9 +162,9 @@ The flush boundaries mean a crash can leave work at one of these points:
 
 | Crash point | Recovered state |
 | --- | --- |
-| Before the claim record is durable | Page is not claimed |
-| After claim, before commit | Page is used and unmapped |
-| After commit | L2P mapping points to the page |
+| Before the claim record or claim batch is durable | Page is not claimed |
+| After claim batch, during the data pages or before commit batch | Page is used and unmapped |
+| After commit record or commit batch | L2P mapping points to the page |
 | After erase begin, before erase done | Recovery erases the segment again |
 | After erase done | Segment is reset and reusable |
 
@@ -160,8 +184,8 @@ flowchart TD
     newest --> scan["scan journal pages from 0"]
     empty --> scan
     scan --> page{"record page"}
-    page -- "claim" --> claim["advance used count and alloc"]
-    page -- "commit" --> commit["set trans_map entry"]
+    page -- "claim or claim batch" --> claim["advance used count and alloc per entry"]
+    page -- "commit or commit batch" --> commit["set trans_map entries"]
     page -- "erase begin" --> begin["mark segment pending erase"]
     page -- "erase done" --> done["clear pending and used"]
     page -- "blank or bad tail" --> stop["stop replay"]
@@ -185,6 +209,8 @@ Replay rules:
 - A blank or invalid record ends the valid prefix. A later valid record above
   `base_seq` makes the state corrupt and fails open.
 - An unsupported journal format version or invalid record payload fails open.
+  A batch record with a zero count, a mismatched length or a physical address
+  field equal to `PADDR_EMPTY` is an invalid payload.
 - A pending erase is repeated only when the segment has no live mapping. A
   live mapping on a pending segment fails open as corrupt.
 - The rebuilt mapping must be unique and fit the segment used counts.

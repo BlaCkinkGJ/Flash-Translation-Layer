@@ -218,31 +218,39 @@ count, and zero disables the cache.
 
 ## 6. Write path
 
-1. `PageFtl::write` splits the slice, builds `PageRequest`s and calls
-   `page::core::submit_request`.
+1. `PageFtl::write` sends a single-page transfer through
+   `page::core::submit_request` and `page::write::write_page`. A multi-page
+   transfer splits the slice into one `PageRequest` per page and calls
+   `page::write::write_pages`.
 2. `page::write::write_page` validates the LPN and page bounds, allocates a free
-   physical page through `page::map::get_free_page`, and for an already mapped
-   LPN reads the old page into a reusable buffer.
-3. The new bytes are spliced into the whole-page buffer. A whole-page request
-   uses the caller's slice directly.
-4. `Device::write_page` calls the backend and maps a short write to `EIO`.
-5. `update_metadata` invalidates the old mapping, appends the LPN to the new
+   physical page through `page::map::get_free_page`, appends a claim record and
+   flushes, programs the page, flushes, appends a commit record and updates
+   metadata.
+3. `page::write::write_pages` validates the request prefix, allocates its
+   physical pages, appends one claim batch and flushes, programs every page,
+   flushes once, appends one commit batch and flushes, then updates every
+   mapping. A data failure commits the programmed prefix. A transfer larger
+   than one commit batch repeats the phases per chunk.
+4. The new bytes are spliced into a whole-page buffer. A whole-page request
+   uses the caller's slice directly. A partial write reuses a worker-local page
+   buffer.
+5. `Device::write_page` calls the backend and maps a short write to `EIO`.
+6. `update_metadata` invalidates the old mapping, appends the LPN to the new
    segment list and updates the L2P table through `page::map::update_map`, which
    also drops any clean cache entry for the LPN.
-6. The write path appends a claim record before programming the page, flushes
-   the journal after the device write, then appends a commit record before
-   updating metadata. Recovery treats a claimed page without a commit as
-   allocated but unmapped.
-7. Invalidation queues a segment for GC once its free page count reaches zero.
+7. Recovery treats a claimed page without a commit as allocated but unmapped.
+   Single-page writes still cost two record pages and three flushes. Invalidation
+   queues a segment for GC once its free page count reaches zero.
 
 ## 7. Garbage collection
 
 `page::gc::do_gc` sorts the GC queue by valid page count, takes the victim,
-pins its free page count, copies each valid page through the read and write
-paths, records erase begin, erases the segment through
+pins its free page count, copies each valid page through the read path and the
+batched write path, records erase begin, erases the segment through
 `Device::erase_segment`, flushes the journal, resets segment metadata and the
-GC bit, then records erase done. Recovery repeats an interrupted erase before
-installing the mapping.
+GC bit, then records erase done. The batched copy uses one claim batch, one
+data flush and one commit batch per journal-sized chunk. Recovery repeats an
+interrupted erase before installing the mapping.
 
 The collector thread sleeps for one-second intervals, checks the per-handle
 stop flag, locks the shared `PageFtl` state mutex, and calls `gc_pass` while

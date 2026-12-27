@@ -204,40 +204,36 @@ impl Ftl for PageFtl {
         let buffer_start = buffer.as_ptr() as usize;
         let buffer_len = buffer.len();
         let first_len = (page_size - self.page_offset(offset)).min(buffer_len);
+        if first_len == buffer_len {
+            pr_debug!(
+                "{} (length: {}, buffer: 0, remain:{})",
+                offset,
+                buffer_len,
+                buffer_len
+            );
+            let mut request = PageRequest::new(DeviceDirection::Write, offset, buffer);
+            return page::core::submit_request(self, &mut request).unwrap_or(0) as isize;
+        }
+
         let (first, rest) = buffer.split_at_mut(first_len);
-        std::iter::once(first)
-            .chain(rest.chunks_mut(page_size))
-            .try_fold(
-                (0usize, offset, buffer_len),
-                |(size, sector, remaining), data| -> Result<(usize, usize, usize), usize> {
-                    let submit_size = data.len();
-                    let buffer_offset = data.as_ptr() as usize - buffer_start;
-                    let write_size = {
-                        let mut request = PageRequest::new(DeviceDirection::Write, sector, data);
-                        pr_debug!(
-                            "{} (length: {}, buffer: {}, remain:{})",
-                            request.sector(),
-                            request.data_len(),
-                            buffer_offset,
-                            remaining
-                        );
-                        page::core::submit_request(self, &mut request).map_err(|_| size)?
-                    };
-                    if write_size as usize != submit_size {
-                        pr_err!(
-                            "page FTL submit request failed (write size: {})",
-                            write_size
-                        );
-                        return Err(size);
-                    }
-                    Ok((
-                        size + write_size as usize,
-                        sector + write_size as usize,
-                        remaining - submit_size,
-                    ))
-                },
-            )
-            .map_or_else(|size| size, |(size, _, _)| size) as isize
+        let mut requests = Vec::with_capacity(1 + rest.len().div_ceil(page_size));
+        let mut sector = offset;
+        let mut remaining = buffer_len;
+        for data in std::iter::once(first).chain(rest.chunks_mut(page_size)) {
+            let submit_size = data.len();
+            let buffer_offset = data.as_ptr() as usize - buffer_start;
+            pr_debug!(
+                "{} (length: {}, buffer: {}, remain:{})",
+                sector,
+                submit_size,
+                buffer_offset,
+                remaining
+            );
+            requests.push(PageRequest::new(DeviceDirection::Write, sector, data));
+            sector += submit_size;
+            remaining -= submit_size;
+        }
+        page::write::write_pages(self, &mut requests) as isize
     }
 
     fn read(&self, buffer: &mut [u8], offset: usize) -> isize {

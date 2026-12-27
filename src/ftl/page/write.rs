@@ -6,6 +6,10 @@
 //! mapping and spliced with the caller's bytes for a partial write. It then
 //! updates the L2P table and invalidates the old mapping.
 //!
+//! `write_pages` writes a multi-page transfer as one claim batch, one data
+//! flush, one commit batch and one metadata update pass. `write_batch` uses the
+//! same phase ordering for garbage collection's page copies.
+//!
 //! A partial write reuses one page buffer per worker thread. The write still
 //! programs a whole physical page because NAND cannot rewrite part of a page.
 
@@ -84,6 +88,140 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
     );
 }
 
+/// Prepare the full page for `request` and program it at `paddr`.
+fn write_request_page(
+    pgftl: &mut PageFtl,
+    request: &mut PageRequest,
+    paddr: device_address,
+) -> io::Result<()> {
+    let page_size = pgftl.dev().page_size();
+    let sector = request.sector();
+    let lpn = pgftl.lpn(sector);
+    let offset = pgftl.page_offset(sector);
+    let write_size = request.data_len();
+    let uses_page_buffer = !(offset == 0 && write_size == page_size && request.has_data());
+    let mut buffer = if uses_page_buffer {
+        take_page_buffer(page_size)
+    } else {
+        Vec::new()
+    };
+    if uses_page_buffer {
+        if pgftl.trans_map[lpn] != PADDR_EMPTY {
+            if let Err(err) = read_for_overwrite(pgftl, lpn, &mut buffer) {
+                return_page_buffer(buffer);
+                return Err(err);
+            }
+        } else {
+            buffer.fill(0);
+        }
+    }
+
+    let Some(src) = request.data_mut() else {
+        if uses_page_buffer {
+            return_page_buffer(buffer);
+        }
+        pr_err!("write data pointer is NULL");
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    };
+    if uses_page_buffer {
+        buffer[offset..offset + write_size].copy_from_slice(&src[..write_size]);
+    }
+    let payload: &[u8] = if uses_page_buffer { &buffer } else { src };
+    let result = pgftl
+        .dev_mut()
+        .write_page(paddr, payload)
+        .inspect_err(|_| pr_err!("device write failed (ppn: {})", paddr));
+    if uses_page_buffer {
+        return_page_buffer(buffer);
+    }
+    result
+}
+
+/// Validate one request for a batched write and return its LPN.
+fn validate_write_request(
+    pgftl: &PageFtl,
+    request: &PageRequest,
+    entries: usize,
+    page_size: usize,
+) -> Option<usize> {
+    let lpn = pgftl.lpn(request.sector());
+    let offset = pgftl.page_offset(request.sector());
+    if lpn >= entries {
+        pr_err!("invalid lpn detected (lpn: {}, max: {})", lpn, entries);
+        return None;
+    }
+    if offset.saturating_add(request.data_len()) > page_size {
+        pr_err!(
+            "overflow the write data (offset: {}, length: {})",
+            offset,
+            request.data_len()
+        );
+        return None;
+    }
+    if !request.has_data() {
+        pr_err!("write data pointer is null");
+        return None;
+    }
+    if u32::try_from(lpn).is_err() {
+        pr_err!("invalid lpn detected (lpn: {}, max: {})", lpn, entries);
+        return None;
+    }
+    Some(lpn)
+}
+
+/// Apply the committed mapping updates for one batch.
+fn commit_metadata(pgftl: &mut PageFtl, lpns: &[usize], paddrs: &[u32]) {
+    let page_size = pgftl.dev().page_size();
+    lpns.iter().zip(paddrs).for_each(|(&lpn, &paddr)| {
+        update_metadata(pgftl, device_address::from(paddr), lpn * page_size);
+    });
+}
+
+/// Flush the data phase, append the commit batch and update metadata.
+fn commit_batch(pgftl: &mut PageFtl, lpns: &[usize], paddrs: &[u32]) -> io::Result<()> {
+    journal::flush_journal(pgftl)?;
+    journal::append_commit_batch(pgftl, lpns, paddrs)
+        .inspect_err(|_| pr_err!("journal commit failed"))?;
+    commit_metadata(pgftl, lpns, paddrs);
+    Ok(())
+}
+
+/// Write one batch chunk, returning the number of committed pages.
+fn write_batch_chunk<F>(pgftl: &mut PageFtl, lpns: &[usize], program: &mut F) -> usize
+where
+    F: FnMut(&mut PageFtl, usize, device_address) -> io::Result<()>,
+{
+    let paddrs: Vec<u32> = lpns
+        .iter()
+        .map_while(|_| page::map::get_free_page(pgftl).map(|paddr| paddr.lpn))
+        .collect();
+    if paddrs.is_empty() {
+        return 0;
+    }
+    let lpns = &lpns[..paddrs.len()];
+    if journal::append_claim_batch(pgftl, &paddrs)
+        .inspect_err(|_| pr_err!("journal claim failed"))
+        .is_err()
+    {
+        return 0;
+    }
+    let programmed = paddrs
+        .iter()
+        .enumerate()
+        .position(|(index, &paddr)| {
+            program(pgftl, lpns[index], device_address::from(paddr)).is_err()
+        })
+        .unwrap_or(lpns.len());
+    if programmed < lpns.len() {
+        if programmed == 0 {
+            return 0;
+        }
+        return commit_batch(pgftl, &lpns[..programmed], &paddrs[..programmed])
+            .map_or(0, |()| programmed);
+    }
+    commit_batch(pgftl, lpns, &paddrs).map_or(0, |()| lpns.len())
+}
+
 /// Write `request.data_len` bytes at `request.sector`.
 ///
 /// # Errors
@@ -122,49 +260,70 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<
 
     journal::append_claim(pgftl, paddr).inspect_err(|_| pr_err!("journal claim failed"))?;
 
-    let uses_page_buffer = !(offset == 0 && write_size == page_size && request.has_data());
-    let mut buffer = if uses_page_buffer {
-        take_page_buffer(page_size)
-    } else {
-        Vec::new()
-    };
-    if uses_page_buffer {
-        if pgftl.trans_map[lpn] != PADDR_EMPTY {
-            if let Err(err) = read_for_overwrite(pgftl, lpn, &mut buffer) {
-                return_page_buffer(buffer);
-                return Err(err);
-            }
-        } else {
-            buffer.fill(0);
-        }
-    }
-
-    let Some(src) = request.data_mut() else {
-        if uses_page_buffer {
-            return_page_buffer(buffer);
-        }
-        pr_err!("write data pointer is NULL");
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    };
-    if uses_page_buffer {
-        buffer[offset..offset + write_size].copy_from_slice(&src[..write_size]);
-    }
-    let payload: &[u8] = if uses_page_buffer { &buffer } else { src };
-
-    let result = pgftl.dev_mut().write_page(paddr, payload);
-    if uses_page_buffer {
-        return_page_buffer(buffer);
-    }
-    if let Err(err) = result {
-        pr_err!("device write failed (ppn: {})", paddr);
-        return Err(err);
-    }
-
+    write_request_page(pgftl, request, paddr)?;
     journal::flush_journal(pgftl)?;
     journal::append_commit(pgftl, lpn, paddr).inspect_err(|_| pr_err!("journal commit failed"))?;
 
     update_metadata(pgftl, paddr, sector);
     Ok(write_size)
+}
+
+/// Write `requests` as one batched sequence and return the bytes committed.
+///
+/// An invalid request stops at the valid prefix. A failed allocation, journal
+/// append or device write also returns only the committed prefix, with the
+/// remaining claimed pages left allocated and unmapped.
+pub(crate) fn write_pages(pgftl: &mut PageFtl, requests: &mut [PageRequest<'_>]) -> usize {
+    if requests.is_empty() {
+        return 0;
+    }
+    let page_size = pgftl.dev().page_size();
+    let entries = pgftl.map_entries();
+    let lpns: Vec<usize> = requests
+        .iter()
+        .map_while(|request| validate_write_request(pgftl, request, entries, page_size))
+        .collect();
+    let mut next = 0usize;
+    let committed = match lpns.len() {
+        0 => 0,
+        1 => usize::from(write_page(pgftl, &mut requests[0]).is_ok()),
+        _ => write_batch(pgftl, &lpns, |pgftl, _lpn, paddr| {
+            let index = next;
+            next += 1;
+            write_request_page(pgftl, &mut requests[index], paddr)
+        }),
+    };
+    requests[..committed]
+        .iter()
+        .map(|request| request.data_len())
+        .sum()
+}
+
+/// Write `lpns` in journal-sized chunks through `program`, returning the
+/// number of committed pages.
+///
+/// Each chunk allocates its pages, appends one claim batch, programs the data
+/// pages, flushes once, appends one commit batch and updates metadata. A data
+/// failure commits the successfully programmed prefix.
+pub(crate) fn write_batch<F>(pgftl: &mut PageFtl, lpns: &[usize], mut program: F) -> usize
+where
+    F: FnMut(&mut PageFtl, usize, device_address) -> io::Result<()>,
+{
+    let page_size = pgftl.dev().page_size();
+    let limit = journal::batch_capacity(page_size);
+    if limit == 0 {
+        pr_err!("journal batch capacity is zero (page size: {})", page_size);
+        return 0;
+    }
+    let mut committed = 0;
+    for chunk in lpns.chunks(limit) {
+        let written = write_batch_chunk(pgftl, chunk, &mut program);
+        committed += written;
+        if written < chunk.len() {
+            break;
+        }
+    }
+    committed
 }
 
 #[cfg(test)]

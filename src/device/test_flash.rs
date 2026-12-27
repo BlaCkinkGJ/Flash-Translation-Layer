@@ -49,6 +49,10 @@ pub struct TestFlashState {
     pub double_programs: usize,
     /// Mutating operations attempted so far, including a faulting one.
     pub ops: usize,
+    /// Page writes attempted so far, including journal record pages.
+    pub writes: usize,
+    /// Device flushes attempted so far.
+    pub flushes: usize,
     /// Injected fault, or `None` for a clean run.
     pub fault: Option<Fault>,
     /// Whether a fault already stopped the device.
@@ -73,6 +77,8 @@ impl TestFlashState {
             programmed: vec![false; pages],
             double_programs: 0,
             ops: 0,
+            writes: 0,
+            flushes: 0,
             fault: None,
             crashed: false,
             reads: 0,
@@ -167,6 +173,7 @@ impl DeviceBackend for TestFlash {
         let Ok((segment, page)) = locate(&state, paddr) else {
             return -(libc::EINVAL as isize);
         };
+        state.writes += 1;
         let page_size = state.page_size;
         if let Some(mode) = fault_fires(&mut state) {
             if mode == CrashMode::Partial {
@@ -242,6 +249,7 @@ impl DeviceBackend for TestFlash {
 
     fn flush(&mut self, _board: &Board) -> c_int {
         let mut state = self.state.lock().expect("test flash state lock");
+        state.flushes += 1;
         if fault_fires(&mut state).is_some() {
             return -libc::EIO;
         }

@@ -6,9 +6,14 @@ use crate::device::{device_address, PADDR_EMPTY};
 use crate::ftl::page::PageFtl;
 
 use super::{
-    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CRC32_INIT, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN,
-    KIND_ERASE_DONE, RECORD_HEADER_BYTES, RECORD_MAGIC, RECORD_VERSION,
+    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CRC32_INIT, KIND_CLAIM, KIND_CLAIM_BATCH, KIND_COMMIT,
+    KIND_COMMIT_BATCH, KIND_ERASE_BEGIN, KIND_ERASE_DONE, RECORD_HEADER_BYTES, RECORD_MAGIC,
+    RECORD_VERSION,
 };
+
+const BATCH_COUNT_BYTES: usize = 4;
+const CLAIM_BATCH_ENTRY_BYTES: usize = 4;
+const COMMIT_BATCH_ENTRY_BYTES: usize = 8;
 
 /// Parsed journal record borrowed from a page buffer.
 pub(super) struct RecordRef<'a> {
@@ -17,6 +22,7 @@ pub(super) struct RecordRef<'a> {
     payload: &'a [u8],
 }
 
+#[derive(Debug)]
 pub(super) enum ParseRecordError {
     Blank,
     Invalid,
@@ -46,6 +52,8 @@ pub(super) struct CheckpointBody {
 pub(super) enum RecordPayload {
     Claim { paddr: u32 },
     Commit { lpn: usize, paddr: u32 },
+    ClaimBatch { paddrs: Vec<u32> },
+    CommitBatch { entries: Vec<(usize, u32)> },
     EraseBegin { segnum: usize },
     EraseDone { segnum: usize },
 }
@@ -72,6 +80,41 @@ impl RecordRef<'_> {
                 }
                 Ok(RecordPayload::Commit { lpn, paddr })
             }
+            KIND_CLAIM_BATCH => {
+                let body = batch_body(payload, CLAIM_BATCH_ENTRY_BYTES)?;
+                let paddrs = body
+                    .as_chunks::<CLAIM_BATCH_ENTRY_BYTES>()
+                    .0
+                    .iter()
+                    .map(|entry| {
+                        let paddr = read_u32(entry, 0);
+                        if paddr == PADDR_EMPTY {
+                            Err(corrupted())
+                        } else {
+                            Ok(paddr)
+                        }
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                Ok(RecordPayload::ClaimBatch { paddrs })
+            }
+            KIND_COMMIT_BATCH => {
+                let body = batch_body(payload, COMMIT_BATCH_ENTRY_BYTES)?;
+                let entries = body
+                    .as_chunks::<COMMIT_BATCH_ENTRY_BYTES>()
+                    .0
+                    .iter()
+                    .map(|entry| {
+                        let lpn = read_u32(entry, 0) as usize;
+                        let paddr = read_u32(entry, 4);
+                        if paddr == PADDR_EMPTY {
+                            Err(corrupted())
+                        } else {
+                            Ok((lpn, paddr))
+                        }
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                Ok(RecordPayload::CommitBatch { entries })
+            }
             KIND_ERASE_BEGIN => Ok(RecordPayload::EraseBegin {
                 segnum: payload_u32(payload)? as usize,
             }),
@@ -88,6 +131,25 @@ fn payload_u32(payload: &[u8]) -> io::Result<u32> {
         return Err(corrupted());
     }
     Ok(read_u32(payload, 0))
+}
+
+/// Validate the batch count and return the packed entries.
+fn batch_body(payload: &[u8], entry_bytes: usize) -> io::Result<&[u8]> {
+    if payload.len() < BATCH_COUNT_BYTES {
+        return Err(corrupted());
+    }
+    let count = read_u32(payload, 0) as usize;
+    if count == 0 {
+        return Err(corrupted());
+    }
+    let body_len = count
+        .checked_mul(entry_bytes)
+        .and_then(|len| len.checked_add(BATCH_COUNT_BYTES))
+        .ok_or_else(corrupted)?;
+    if body_len != payload.len() {
+        return Err(corrupted());
+    }
+    Ok(&payload[BATCH_COUNT_BYTES..])
 }
 
 impl CheckpointHeader {
@@ -242,23 +304,104 @@ fn blank(page: &[u8]) -> bool {
     page.iter().all(|&byte| byte == 0) || page.iter().all(|&byte| byte == 0xff)
 }
 
-pub(super) fn encode_record(seq: u64, kind: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-    let payload_len =
-        u32::try_from(payload.len()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let prefix: Vec<u8> = RECORD_MAGIC
-        .to_le_bytes()
-        .into_iter()
-        .chain(RECORD_VERSION.to_le_bytes())
-        .chain(seq.to_le_bytes())
-        .chain(kind.to_le_bytes())
-        .chain(payload_len.to_le_bytes())
-        .collect();
-    let crc = checksum_parts(&prefix, payload);
-    Ok(prefix
-        .into_iter()
-        .chain(crc.to_le_bytes())
-        .chain(payload.iter().copied())
-        .collect())
+/// Maximum claim batch entries that fit in `page_size` bytes.
+#[must_use]
+pub(super) fn claim_batch_capacity(page_size: usize) -> usize {
+    batch_capacity(
+        page_size.saturating_sub(RECORD_HEADER_BYTES),
+        CLAIM_BATCH_ENTRY_BYTES,
+    )
+}
+
+/// Maximum commit batch entries that fit in `page_size` bytes.
+#[must_use]
+pub(super) fn commit_batch_capacity(page_size: usize) -> usize {
+    batch_capacity(
+        page_size.saturating_sub(RECORD_HEADER_BYTES),
+        COMMIT_BATCH_ENTRY_BYTES,
+    )
+}
+
+#[must_use]
+fn batch_capacity(payload_space: usize, entry_bytes: usize) -> usize {
+    payload_space.saturating_sub(BATCH_COUNT_BYTES) / entry_bytes
+}
+
+fn batch_count(payload_space: usize, entry_bytes: usize, count: usize) -> io::Result<u32> {
+    if count == 0 || count > batch_capacity(payload_space, entry_bytes) {
+        return Err(invalid_format());
+    }
+    u32::try_from(count).map_err(|_| invalid_format())
+}
+
+/// Encode a claim batch payload into `payload` and return its length.
+///
+/// # Errors
+/// Returns `EINVAL` for an empty batch or one that exceeds the payload area.
+pub(super) fn encode_claim_batch_payload(payload: &mut [u8], paddrs: &[u32]) -> io::Result<usize> {
+    let count = batch_count(payload.len(), CLAIM_BATCH_ENTRY_BYTES, paddrs.len())?;
+    payload[..BATCH_COUNT_BYTES].copy_from_slice(&count.to_le_bytes());
+    paddrs.iter().enumerate().for_each(|(index, &paddr)| {
+        let start = BATCH_COUNT_BYTES + index * CLAIM_BATCH_ENTRY_BYTES;
+        payload[start..start + CLAIM_BATCH_ENTRY_BYTES].copy_from_slice(&paddr.to_le_bytes());
+    });
+    Ok(BATCH_COUNT_BYTES + paddrs.len() * CLAIM_BATCH_ENTRY_BYTES)
+}
+
+/// Encode a commit batch payload into `payload` and return its length.
+///
+/// # Errors
+/// Returns `EINVAL` when the slices differ in length, are empty, exceed the
+/// payload area, or when an LPN does not fit `u32`.
+pub(super) fn encode_commit_batch_payload(
+    payload: &mut [u8],
+    lpns: &[usize],
+    paddrs: &[u32],
+) -> io::Result<usize> {
+    if lpns.len() != paddrs.len() {
+        return Err(invalid_format());
+    }
+    let count = batch_count(payload.len(), COMMIT_BATCH_ENTRY_BYTES, lpns.len())?;
+    payload[..BATCH_COUNT_BYTES].copy_from_slice(&count.to_le_bytes());
+    lpns.iter().zip(paddrs).enumerate().try_for_each(
+        |(index, (&lpn, &paddr))| -> io::Result<()> {
+            let lpn = u32::try_from(lpn).map_err(|_| invalid_format())?;
+            let start = BATCH_COUNT_BYTES + index * COMMIT_BATCH_ENTRY_BYTES;
+            payload[start..start + 4].copy_from_slice(&lpn.to_le_bytes());
+            payload[start + 4..start + COMMIT_BATCH_ENTRY_BYTES]
+                .copy_from_slice(&paddr.to_le_bytes());
+            Ok(())
+        },
+    )?;
+    Ok(BATCH_COUNT_BYTES + lpns.len() * COMMIT_BATCH_ENTRY_BYTES)
+}
+
+/// Write the record header and CRC into `page` for a payload already placed at
+/// `page[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + payload_len]`. The bytes
+/// after the payload are cleared.
+///
+/// # Errors
+/// Returns `EINVAL` when the payload does not fit the page.
+pub(super) fn finish_record(
+    page: &mut [u8],
+    seq: u64,
+    kind: u32,
+    payload_len: usize,
+) -> io::Result<()> {
+    let payload_end = RECORD_HEADER_BYTES
+        .checked_add(payload_len)
+        .filter(|&end| end <= page.len())
+        .ok_or_else(invalid_format)?;
+    let payload_len = u32::try_from(payload_len).map_err(|_| invalid_format())?;
+    page[payload_end..].fill(0);
+    page[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+    page[4..8].copy_from_slice(&RECORD_VERSION.to_le_bytes());
+    page[8..16].copy_from_slice(&seq.to_le_bytes());
+    page[16..20].copy_from_slice(&kind.to_le_bytes());
+    page[20..24].copy_from_slice(&payload_len.to_le_bytes());
+    let crc = checksum_parts(&page[..24], &page[RECORD_HEADER_BYTES..payload_end]);
+    page[24..28].copy_from_slice(&crc.to_le_bytes());
+    Ok(())
 }
 
 pub(super) fn parse_record(page: &[u8]) -> Result<RecordRef<'_>, ParseRecordError> {
@@ -292,4 +435,176 @@ pub(super) fn corrupted() -> io::Error {
 
 pub(super) fn invalid_format() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE_SIZE: usize = 8192;
+
+    fn encode_page(kind: u32, build: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> Vec<u8> {
+        let mut page = vec![0u8; PAGE_SIZE];
+        let payload_len = build(&mut page[RECORD_HEADER_BYTES..]).expect("payload fits");
+        finish_record(&mut page, 1, kind, payload_len).expect("record fits");
+        page
+    }
+
+    fn payload_error(page: &[u8]) -> i32 {
+        let record = parse_record(page).expect("record framing");
+        match record.payload() {
+            Ok(_) => panic!("expected corrupt payload"),
+            Err(err) => err.raw_os_error().expect("errno"),
+        }
+    }
+
+    #[test]
+    fn claim_batch_round_trips() {
+        let paddrs = [1u32, 0x1234, 0x00ff_00aa];
+        let page = encode_page(KIND_CLAIM_BATCH, |area| {
+            encode_claim_batch_payload(area, &paddrs)
+        });
+        let record = parse_record(&page).expect("claim batch record");
+        assert_eq!(record.seq, 1);
+        match record.payload().expect("claim batch payload") {
+            RecordPayload::ClaimBatch { paddrs: decoded } => assert_eq!(decoded, paddrs),
+            _ => panic!("expected a claim batch"),
+        }
+    }
+
+    #[test]
+    fn commit_batch_round_trips() {
+        let lpns = [3usize, 7, 0x20];
+        let paddrs = [9u32, 10, 0x0abc];
+        let page = encode_page(KIND_COMMIT_BATCH, |area| {
+            encode_commit_batch_payload(area, &lpns, &paddrs)
+        });
+        let record = parse_record(&page).expect("commit batch record");
+        assert_eq!(record.seq, 1);
+        match record.payload().expect("commit batch payload") {
+            RecordPayload::CommitBatch { entries } => {
+                assert_eq!(entries, vec![(3, 9), (7, 10), (0x20, 0x0abc)])
+            }
+            _ => panic!("expected a commit batch"),
+        }
+    }
+
+    #[test]
+    fn batch_capacity_matches_page_and_entry_sizes() {
+        assert_eq!(claim_batch_capacity(8192), 2040);
+        assert_eq!(commit_batch_capacity(8192), 1020);
+        assert_eq!(claim_batch_capacity(2048), 504);
+        assert_eq!(commit_batch_capacity(2048), 252);
+
+        let mut page = vec![0u8; PAGE_SIZE];
+        let area = &mut page[RECORD_HEADER_BYTES..];
+        let paddrs = vec![7u32; claim_batch_capacity(PAGE_SIZE)];
+        let claim_len = encode_claim_batch_payload(area, &paddrs).expect("full claim page");
+        assert_eq!(claim_len, area.len());
+
+        let lpns = vec![1usize; commit_batch_capacity(PAGE_SIZE)];
+        let commit_len = encode_commit_batch_payload(area, &lpns, &paddrs[..lpns.len()])
+            .expect("full commit page");
+        assert_eq!(commit_len, area.len());
+    }
+
+    #[test]
+    fn malformed_batch_counts_and_lengths_are_rejected() {
+        let mut page = vec![0u8; PAGE_SIZE];
+        let area = &mut page[RECORD_HEADER_BYTES..];
+        area[..4].copy_from_slice(&2u32.to_le_bytes());
+        area[4..8].copy_from_slice(&7u32.to_le_bytes());
+        finish_record(&mut page, 1, KIND_CLAIM_BATCH, 8).expect("short claim batch");
+        assert_eq!(payload_error(&page), libc::EIO);
+
+        let mut page = vec![0u8; PAGE_SIZE];
+        let area = &mut page[RECORD_HEADER_BYTES..];
+        area[..4].copy_from_slice(&0u32.to_le_bytes());
+        finish_record(&mut page, 1, KIND_CLAIM_BATCH, 4).expect("empty claim batch");
+        assert_eq!(payload_error(&page), libc::EIO);
+
+        let mut page = vec![0u8; PAGE_SIZE];
+        let area = &mut page[RECORD_HEADER_BYTES..];
+        area[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        finish_record(&mut page, 1, KIND_CLAIM_BATCH, 4).expect("overflowing claim batch");
+        assert_eq!(payload_error(&page), libc::EIO);
+
+        let mut page = vec![0u8; PAGE_SIZE];
+        let area = &mut page[RECORD_HEADER_BYTES..];
+        area[..4].copy_from_slice(&1u32.to_le_bytes());
+        finish_record(&mut page, 1, KIND_COMMIT_BATCH, 8).expect("short commit batch");
+        assert_eq!(payload_error(&page), libc::EIO);
+
+        let page = encode_page(KIND_CLAIM_BATCH, |area| {
+            encode_claim_batch_payload(area, &[PADDR_EMPTY])
+        });
+        assert_eq!(payload_error(&page), libc::EIO);
+
+        let page = encode_page(KIND_COMMIT_BATCH, |area| {
+            encode_commit_batch_payload(area, &[1], &[PADDR_EMPTY])
+        });
+        assert_eq!(payload_error(&page), libc::EIO);
+    }
+
+    #[test]
+    fn payloads_that_exceed_one_page_are_rejected() {
+        let mut page = vec![0u8; PAGE_SIZE];
+        let area = &mut page[RECORD_HEADER_BYTES..];
+        let too_many_claims = vec![1u32; claim_batch_capacity(PAGE_SIZE) + 1];
+        assert_eq!(
+            encode_claim_batch_payload(area, &too_many_claims)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+
+        let too_many_lpns = vec![0usize; commit_batch_capacity(PAGE_SIZE) + 1];
+        let paddrs = vec![1u32; too_many_lpns.len()];
+        assert_eq!(
+            encode_commit_batch_payload(area, &too_many_lpns, &paddrs)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+
+        assert_eq!(
+            encode_claim_batch_payload(area, &[])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            encode_commit_batch_payload(area, &[0, 1], &[1])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            finish_record(&mut page, 1, KIND_CLAIM_BATCH, PAGE_SIZE)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+
+        let mut page = vec![0u8; PAGE_SIZE];
+        page[..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+        page[4..8].copy_from_slice(&RECORD_VERSION.to_le_bytes());
+        page[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            parse_record(&page),
+            Err(ParseRecordError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn old_record_version_is_rejected() {
+        let mut page = encode_page(KIND_CLAIM_BATCH, |area| {
+            encode_claim_batch_payload(area, &[5])
+        });
+        page[4..8].copy_from_slice(&(RECORD_VERSION - 1).to_le_bytes());
+        assert!(matches!(
+            parse_record(&page),
+            Err(ParseRecordError::UnsupportedVersion)
+        ));
+    }
 }

@@ -47,6 +47,22 @@ pub(crate) fn append_commit(
     Ok(())
 }
 
+pub(crate) fn batch_capacity(page_size: usize) -> usize {
+    page_size.saturating_sub(32) / 8
+}
+
+pub(crate) fn append_claim_batch(_pgftl: &mut PageFtl, _paddrs: &[u32]) -> io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn append_commit_batch(
+    _pgftl: &mut PageFtl,
+    _lpns: &[usize],
+    _paddrs: &[u32],
+) -> io::Result<()> {
+    Ok(())
+}
+
 pub(crate) fn append_erase_begin(_pgftl: &mut PageFtl, _segnum: usize) -> io::Result<()> {
     Ok(())
 }
