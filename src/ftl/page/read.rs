@@ -7,29 +7,11 @@
 //! into the cache page buffer when `fill_cache` is true, or into the caller's
 //! buffer or a per-worker scratch page when it is not.
 
-use core::cell::Cell;
 use std::io;
 
 use crate::device::{device_address, PADDR_EMPTY};
 use crate::ftl::page::{PageFtl, PageRequest};
 use crate::{pr_err, pr_warn};
-
-std::thread_local! {
-    /// One page sized scratch buffer per worker for partial reads that do not
-    /// fill the cache.
-    static WORKER_PAGE_BUFFER: Cell<Option<Vec<u8>>> = const { Cell::new(None) };
-}
-
-fn take_page_buffer(page_size: usize) -> Vec<u8> {
-    WORKER_PAGE_BUFFER.with(|cell| match cell.take() {
-        Some(buffer) if buffer.len() == page_size => buffer,
-        _ => vec![0u8; page_size],
-    })
-}
-
-fn return_page_buffer(buffer: Vec<u8>) {
-    WORKER_PAGE_BUFFER.with(|cell| cell.set(Some(buffer)));
-}
 
 /// Read `request.data_len` bytes at `request.sector`.
 ///
@@ -112,14 +94,14 @@ pub fn read_page(
         return Ok(data_len);
     }
 
-    let mut page_buffer = take_page_buffer(page_size);
+    let mut page_buffer = super::take_page_buffer(page_size);
     if let Err(err) = pgftl.dev().read_page(paddr, &mut page_buffer) {
-        return_page_buffer(page_buffer);
+        super::return_page_buffer(page_buffer);
         pr_err!("device read failed (ppn: {})", paddr);
         return Err(err);
     }
     write_subrange(request, &page_buffer, offset, data_len);
-    return_page_buffer(page_buffer);
+    super::return_page_buffer(page_buffer);
     Ok(data_len)
 }
 

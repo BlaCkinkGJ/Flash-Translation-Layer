@@ -33,19 +33,6 @@ pub struct PageCache {
     hand: usize,
 }
 
-#[derive(Debug)]
-struct CacheEntry {
-    paddr: u32,
-    buffer_index: usize,
-    referenced: bool,
-}
-
-#[derive(Debug)]
-struct CacheBuffer {
-    lpn: Option<usize>,
-    bytes: Vec<u8>,
-}
-
 /// A page buffer reserved for a read miss on one LPN.
 ///
 /// The entry stays invisible until [`Fill::commit`]. Dropping the guard
@@ -86,6 +73,19 @@ impl Drop for Fill<'_> {
             self.cache.free_buffers.push(self.buffer_index);
         }
     }
+}
+
+#[derive(Debug)]
+struct CacheEntry {
+    paddr: u32,
+    buffer_index: usize,
+    referenced: bool,
+}
+
+#[derive(Debug)]
+struct CacheBuffer {
+    lpn: Option<usize>,
+    bytes: Vec<u8>,
 }
 
 impl PageCache {
@@ -153,15 +153,18 @@ impl PageCache {
     /// is dropped.
     #[must_use]
     pub fn get(&mut self, lpn: usize, paddr: u32) -> Option<&[u8]> {
-        let stale = self.entries.get(&lpn)?.paddr != paddr;
+        let (buffer_index, stale) = match self.entries.get_mut(&lpn) {
+            None => return None,
+            Some(entry) if entry.paddr == paddr => {
+                entry.referenced = true;
+                (entry.buffer_index, false)
+            }
+            Some(entry) => (entry.buffer_index, true),
+        };
         if stale {
             self.invalidate(lpn);
             return None;
         }
-
-        let entry = self.entries.get_mut(&lpn)?;
-        entry.referenced = true;
-        let buffer_index = entry.buffer_index;
         Some(self.buffers[buffer_index].bytes.as_slice())
     }
 
@@ -174,6 +177,7 @@ impl PageCache {
         if let Some(entry) = self.entries.get_mut(&lpn) {
             self.buffers[entry.buffer_index].bytes.copy_from_slice(page);
             entry.paddr = paddr;
+            entry.referenced = true;
         }
     }
 
@@ -231,23 +235,24 @@ impl PageCache {
     /// as the hand advances. The caller reuses the returned buffer.
     fn evict_clock(&mut self) -> usize {
         let len = self.buffers.len();
-        for _ in 0..2 * len {
-            let index = self.hand;
-            self.hand = (index + 1) % len;
-            let Some(lpn) = self.buffers[index].lpn else {
-                continue;
-            };
-            if let Some(entry) = self.entries.get_mut(&lpn) {
-                if entry.referenced {
+        (0..2 * len)
+            .find_map(|_| {
+                let index = self.hand;
+                self.hand = (index + 1) % len;
+                let lpn = self.buffers[index].lpn?;
+                let referenced = self.entries.get_mut(&lpn).is_some_and(|entry| {
+                    let referenced = entry.referenced;
                     entry.referenced = false;
-                    continue;
+                    referenced
+                });
+                if referenced {
+                    return None;
                 }
-            }
-            self.entries.remove(&lpn);
-            self.buffers[index].lpn = None;
-            return index;
-        }
-        unreachable!("the clock hand clears every reference bit in one pass")
+                self.entries.remove(&lpn);
+                self.buffers[index].lpn = None;
+                Some(index)
+            })
+            .expect("the clock hand clears every reference bit in one pass")
     }
 }
 
@@ -397,6 +402,21 @@ mod tests {
         cache.update(5, 51, &page(2, 8));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.get(5, 51), Some(page(2, 8).as_slice()));
+    }
+
+    #[test]
+    fn update_marks_the_entry_referenced() {
+        let mut cache = cache(2);
+        cache.insert(0, 10, &page(1, 8));
+        cache.insert(1, 11, &page(2, 8));
+
+        cache.update(0, 12, &page(3, 8));
+        cache.insert(2, 13, &page(4, 8));
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(0, 12), Some(page(3, 8).as_slice()));
+        assert!(cache.get(1, 11).is_none());
+        assert_eq!(cache.get(2, 13), Some(page(4, 8).as_slice()));
     }
 
     #[test]

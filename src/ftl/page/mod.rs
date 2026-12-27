@@ -61,9 +61,10 @@
 //!   reused request cannot return early on the previous completion's flag. C
 //!   frees the request on its zero-fill and success paths and never sets the
 //!   flag on error, so it can never observe a stale one.
-//! - A failed read drops its scratch `Vec` instead of leaking it.
-//! - The read path's scratch buffer is a `vec!`, which aborts on out of memory
-//!   like the rest of the port.
+//! - The read path's uncached partial-read scratch page is a per-worker
+//!   thread-local buffer, matching the write path. The read path returns it on
+//!   success and failure, so a partial read allocates no buffer after the first
+//!   call.
 //! - The write path borrows a native [`PageRequest`] and the device layer
 //!   consumes whole-page slices, so no request allocation or C completion
 //!   callback exists between the FTL and the backend.
@@ -204,10 +205,10 @@
 //! - The page sized staging buffer is gone. C allocates it in
 //!   `page_ftl_read_interface` (`page-interface.c:200-205`) and copies each chunk
 //!   out of it (`:241`). `read_page` hands a whole-page request to the device
-//!   directly and stages only a partial one in its own scratch page, so C's
-//!   `-ENOMEM` from that `malloc` has no equivalent. The per chunk request keeps
-//!   `-ENOMEM` (`page-interface.c:222-227`), and the read interface reports
-//!   `-EINVAL` for every other failure as C does (`:236-239`).
+//!   directly and stages only a partial one in the shared per-worker scratch
+//!   page, so C's `-ENOMEM` from that `malloc` has no equivalent. The per chunk
+//!   request keeps `-ENOMEM` (`page-interface.c:222-227`), and the read
+//!   interface reports `-EINVAL` for every other failure as C does (`:236-239`).
 //! - A whole-page overwrite does not read the page it replaces. C always runs
 //!   `page_ftl_read_for_overwrite` (`page-write.c:93-103`), so a device read
 //!   failure fails the write with `-EFAULT`. Nothing of the old page survives a
@@ -230,7 +231,7 @@
 
 use ::core::ffi::c_int;
 use ::core::sync::atomic::{AtomicI32, Ordering};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::thread::JoinHandle;
 
 use crate::device::Device;
@@ -494,6 +495,26 @@ impl Default for PageFtl {
     fn default() -> Self {
         Self::new()
     }
+}
+
+std::thread_local! {
+    /// One page sized buffer per worker, reused by partial writes and uncached
+    /// partial reads.
+    static WORKER_PAGE_BUFFER: Cell<Option<Vec<u8>>> = const { Cell::new(None) };
+}
+
+/// Take the per-worker page buffer, allocating one only when no matching
+/// buffer is cached.
+fn take_page_buffer(page_size: usize) -> Vec<u8> {
+    WORKER_PAGE_BUFFER.with(|cell| match cell.take() {
+        Some(buffer) if buffer.len() == page_size => buffer,
+        _ => vec![0u8; page_size],
+    })
+}
+
+/// Return the per-worker page buffer for reuse by the next call.
+fn return_page_buffer(buffer: Vec<u8>) {
+    WORKER_PAGE_BUFFER.with(|cell| cell.set(Some(buffer)));
 }
 
 #[cfg(test)]
