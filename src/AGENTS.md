@@ -13,8 +13,9 @@ Build and test details live in
 
 - `src/lib.rs` is the crate root, built as `staticlib` (what C links) and
   `rlib` (what `tests/` link). Edition 2021. Dependencies: `log`, `env_logger`
-  (wrapped by `src/log.rs`), `anyhow` for internal error context and `libc`
-  for the C ABI types. `RUST_LOG` filters.
+  (wrapped by `src/log.rs`), `anyhow` for internal error context, `libc` for
+  the C ABI types and `roaring` for the optional `file` backend. `RUST_LOG`
+  filters.
 - `cargo clippy --all-targets -- -D warnings` is a build blocker and is the
   `-Werror` policy now that no C source is compiled here.
 - Every C-visible symbol sits in an `extern "C"` function beside the native code
