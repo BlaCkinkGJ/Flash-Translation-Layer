@@ -79,9 +79,10 @@ lock.
 
 ### 2.2 FTL layer
 
-`src/ftl/mod.rs` defines the `PageFtl` structure. Its fields are the L2P table,
-segments, allocation cursor, collector queue, reserved segment count, journal
-state and the `OnceCell<Device>` installed once during construction.
+`src/ftl/page/mod.rs` defines the `PageFtl` structure, constants and
+`PageRequest`. Its fields are the L2P table, segments, allocation cursor,
+collector queue, reserved segment count, journal state and the `OnceCell<Device>`
+installed once during construction.
 
 `src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
 owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`

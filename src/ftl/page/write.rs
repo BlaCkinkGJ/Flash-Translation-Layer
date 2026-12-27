@@ -15,9 +15,9 @@ use std::io;
 
 use crate::bits;
 use crate::device::{device_address, DeviceDirection, PADDR_EMPTY};
-use crate::ftl::journal;
 use crate::ftl::page;
-use crate::ftl::{PageFtl, PageRequest};
+use crate::ftl::page::journal;
+use crate::ftl::page::{PageFtl, PageRequest};
 use crate::{pr_debug, pr_err};
 
 std::thread_local! {
@@ -171,7 +171,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<
 mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
-    use crate::ftl::test_support::{self, Fixture};
+    use crate::ftl::page::test_support::{self, Fixture};
 
     const NR_SEGMENTS: usize = 2;
     const PAGES_PER_SEGMENT: usize = 4;

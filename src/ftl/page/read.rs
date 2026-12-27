@@ -11,7 +11,7 @@
 use std::io;
 
 use crate::device::{device_address, PADDR_EMPTY};
-use crate::ftl::{PageFtl, PageRequest};
+use crate::ftl::page::{PageFtl, PageRequest};
 use crate::{pr_err, pr_warn};
 
 /// Read `request.data_len` bytes at `request.sector`.
@@ -115,7 +115,7 @@ mod tests {
     };
     use crate::ftl::page;
     use crate::ftl::page::cache::PageCache;
-    use crate::ftl::test_support;
+    use crate::ftl::page::test_support;
     use core::ffi::c_int;
     use core::sync::atomic::Ordering;
     use std::ffi::CStr;

@@ -3,7 +3,7 @@ use std::io;
 
 use crate::crc32;
 use crate::device::{device_address, PADDR_EMPTY};
-use crate::ftl::PageFtl;
+use crate::ftl::page::PageFtl;
 
 use super::{
     CHECKPOINT_MAGIC, CHECKPOINT_VERSION, CRC32_INIT, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN,

@@ -5,7 +5,7 @@
 //! device read and its request setup. The cache holds no dirty data, so a
 //! cached page is always identical to the programmed page `trans_map` maps.
 //!
-//! The cache is owned by [`crate::ftl::PageFtl`] and reached through interior
+//! The cache is owned by [`crate::ftl::page::PageFtl`] and reached through interior
 //! mutability while the flash handle holds its state mutex. A write that changes
 //! `trans_map` invalidates the LPN through [`PageCache::invalidate`].
 //!

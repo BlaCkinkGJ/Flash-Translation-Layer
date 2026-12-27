@@ -24,7 +24,8 @@ use crate::device::raspberry;
 use crate::device::zone;
 use crate::device::{ramdisk, Device, DeviceBackend, DeviceDirection, DeviceModule};
 use crate::ftl::page;
-use crate::ftl::{Ftl, PageFtl, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
+use crate::ftl::page::{PageFtl, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
+use crate::ftl::Ftl;
 use crate::{pr_debug, pr_err};
 
 /// Shared page FTL ownership used by the production flash handle.
@@ -302,7 +303,7 @@ impl Ftl for PageFtl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ftl::test_support::Fixture;
+    use crate::ftl::page::test_support::Fixture;
 
     const FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
 

@@ -214,7 +214,7 @@ real dependency cannot run on every machine.
 | `NandApi` | `src/device/raspberry.rs` | the libnand entry points |
 | `MemioApi` | `src/device/bluedbm.rs` | the libmemio entry points |
 | libmemio symbols | `src/device/bluedbm.rs` | the library in a test build |
-| `TestBackend` and `TestFaults` | `src/ftl/test_support.rs` | failing backend |
+| `TestBackend` and `TestFaults` | `src/ftl/page/test_support.rs` | failing backend |
 | `TestFlash` | `src/device/test_flash.rs` | persistent fault backend |
 | `BlockDevice` and `MockFtl` | `nbd-ftl.rs` | NBD FTL flush seam |
 
@@ -228,7 +228,7 @@ observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
 `Board::badseg_bitmap_len` in `src/device/mod.rs`, and the `RESERVED_SEGMENTS`
-constants in `src/ftl/journal.rs` and `src/ftl/journal/noop.rs`.
+constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`.
 
 `page::core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then

@@ -22,7 +22,7 @@
 use std::io;
 
 use crate::device::device_address;
-use crate::ftl::PageFtl;
+use crate::ftl::page::PageFtl;
 use crate::pr_err;
 
 mod codec;
@@ -178,7 +178,7 @@ mod tests {
     use crate::device::test_flash::{CrashMode, Fault, TestFlash, TestFlashState};
     use crate::device::{Device, DeviceDirection, DEVICE_PAGE_SIZE};
     use crate::ftl::page;
-    use crate::ftl::PageRequest;
+    use crate::ftl::page::PageRequest;
     use core::ffi::c_int;
     use std::sync::{Arc, Mutex};
 
@@ -577,7 +577,7 @@ mod tests {
         use super::*;
         use crate::device::file::FileDevice;
         use crate::device::{Device, DeviceDirection, DEVICE_PAGE_SIZE};
-        use crate::ftl::{page, PageFtl, PageRequest};
+        use crate::ftl::page::{self, PageFtl, PageRequest};
         use std::ffi::CString;
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicUsize, Ordering};

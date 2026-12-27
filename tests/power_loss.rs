@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use ftl_rust::device::{
     device_address, Board, Device, DeviceBackend, Geometry, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
-use ftl_rust::ftl::{page, PageFtl, PageRequest};
+use ftl_rust::ftl::page::{self, PageFtl, PageRequest};
 
 const NR_USER_SEGMENTS: usize = 12;
 const NR_SEGMENTS: usize = NR_USER_SEGMENTS + 3;

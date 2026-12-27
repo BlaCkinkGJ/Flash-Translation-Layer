@@ -1,7 +1,7 @@
 use std::io;
 
 use crate::device::device_address;
-use crate::ftl::PageFtl;
+use crate::ftl::page::PageFtl;
 
 fn page_address(segment: usize, page: usize) -> device_address {
     device_address::from_segment_page(segment as u16, page as u32)
