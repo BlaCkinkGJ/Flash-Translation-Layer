@@ -4,24 +4,43 @@
 //! physical address up in the L2P table, serves an unmapped page with zeros and
 //! rejects a read running past the page. A clean cached page is served without
 //! a device read. A miss reads the whole page through the safe device layer
-//! into the caller's buffer, or into a separate page buffer for a partial page
-//! and then copies the requested subrange out. The miss fills the cache when
-//! `fill_cache` is true.
+//! into the cache slot buffer when `fill_cache` is true, or into the caller's
+//! buffer or a per-worker scratch page when it is not.
 
+use core::cell::Cell;
 use std::io;
 
 use crate::device::{device_address, PADDR_EMPTY};
 use crate::ftl::page::{PageFtl, PageRequest};
 use crate::{pr_err, pr_warn};
 
+std::thread_local! {
+    /// One page sized scratch buffer per worker for partial reads that do not
+    /// fill the cache.
+    static WORKER_PAGE_BUFFER: Cell<Option<Vec<u8>>> = const { Cell::new(None) };
+}
+
+fn take_page_buffer(page_size: usize) -> Vec<u8> {
+    WORKER_PAGE_BUFFER.with(|cell| match cell.take() {
+        Some(buffer) if buffer.len() == page_size => buffer,
+        _ => vec![0u8; page_size],
+    })
+}
+
+fn return_page_buffer(buffer: Vec<u8>) {
+    WORKER_PAGE_BUFFER.with(|cell| cell.set(Some(buffer)));
+}
+
 /// Read `request.data_len` bytes at `request.sector`.
 ///
 /// An unmapped logical page is zero filled and never cached. A matched cache
 /// entry serves the requested subrange without a device read. A miss reads the
-/// whole page, and fills the cache when `fill_cache` is true. The overwrite
-/// preparation and GC copy pass false so a page about to lose its mapping does
-/// not allocate a cache entry. A whole-page miss lets the backend fill the
-/// caller's buffer directly, so no separate page buffer is allocated.
+/// whole page. When `fill_cache` is true and the cache is enabled, the device
+/// read fills a cache slot buffer that is committed only on success. The
+/// overwrite preparation and GC copy pass false so a page about to lose its
+/// mapping does not allocate a cache entry. An uncached whole-page miss lets
+/// the backend fill the caller's buffer directly, and an uncached partial miss
+/// reuses a per-worker scratch page.
 ///
 /// # Errors
 /// Returns `EINVAL` when the logical page is past the L2P table or the read
@@ -71,31 +90,36 @@ pub fn read_page(
         return Ok(data_len);
     }
 
+    if fill_cache {
+        let mut cache = pgftl.cache.borrow_mut();
+        if let Some(mut fill) = cache.begin_fill(lpn, paddr_word) {
+            pgftl
+                .dev()
+                .read_page(paddr, fill.buffer())
+                .inspect_err(|_| pr_err!("device read failed (ppn: {})", paddr))?;
+            write_subrange(request, fill.buffer(), offset, data_len);
+            fill.commit();
+            return Ok(data_len);
+        };
+    }
+
     if offset == 0 && data_len == page_size && request.has_data() {
         let buffer = request.data_mut().expect("whole page has a payload");
         pgftl
             .dev()
             .read_page(paddr, buffer)
             .inspect_err(|_| pr_err!("device read failed (ppn: {})", paddr))?;
-        if fill_cache {
-            let page = request.data_mut().expect("whole page has a payload");
-            pgftl.cache.borrow_mut().insert(lpn, paddr_word, page);
-        }
         return Ok(data_len);
     }
 
-    let mut page_buffer = vec![0u8; page_size];
-    pgftl
-        .dev()
-        .read_page(paddr, &mut page_buffer)
-        .inspect_err(|_| pr_err!("device read failed (ppn: {})", paddr))?;
-    write_subrange(request, &page_buffer, offset, data_len);
-    if fill_cache {
-        pgftl
-            .cache
-            .borrow_mut()
-            .insert(lpn, paddr_word, &page_buffer);
+    let mut page_buffer = take_page_buffer(page_size);
+    if let Err(err) = pgftl.dev().read_page(paddr, &mut page_buffer) {
+        return_page_buffer(page_buffer);
+        pr_err!("device read failed (ppn: {})", paddr);
+        return Err(err);
     }
+    write_subrange(request, &page_buffer, offset, data_len);
+    return_page_buffer(page_buffer);
     Ok(data_len)
 }
 
@@ -365,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn update_map_invalidates_the_cached_page() {
+    fn update_map_leaves_the_cached_entry_until_the_paddr_mismatch() {
         let mut f = test_support::Fixture::new(1, 4);
         *f.pgftl.cache.borrow_mut() = PageCache::new(4, DEVICE_PAGE_SIZE);
         let mut page = vec![0x66u8; DEVICE_PAGE_SIZE];
@@ -376,6 +400,90 @@ mod tests {
         assert_eq!(f.pgftl.cache.borrow().len(), 1);
 
         page::map::update_map(&mut f.pgftl, 0, 11).unwrap();
+        assert_eq!(f.pgftl.cache.borrow().len(), 1);
+
+        let mut buf = vec![0u8; 8];
+        let err = f
+            .with_failing_read(|f| test_support::read_at(f, 0, &mut buf))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(f.pgftl.cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn partial_miss_reads_directly_into_the_cache_buffer() {
+        let mut f = test_support::Fixture::new(1, 4);
+        *f.pgftl.cache.borrow_mut() = PageCache::new(4, DEVICE_PAGE_SIZE);
+        let mut page = vec![0x5au8; DEVICE_PAGE_SIZE];
+        test_support::write_physical_page(&mut f, 10, &mut page);
+        page::map::update_map(&mut f.pgftl, 0, 10).unwrap();
+
+        let mut part = vec![0u8; 16];
+        test_support::read_at(&mut f, 32, &mut part).unwrap();
+        assert!(part.iter().all(|byte| *byte == 0x5a));
+        let cached = f.pgftl.cache.borrow().buffer_ptr(0).expect("cached page");
+        assert_eq!(
+            f.faults.last_read_ptr.load(Ordering::SeqCst),
+            cached as usize,
+            "the device read fills the committed cache buffer"
+        );
+    }
+
+    #[test]
+    fn partial_miss_after_eviction_reuses_the_evicted_buffer() {
+        let mut f = test_support::Fixture::new(1, 4);
+        *f.pgftl.cache.borrow_mut() = PageCache::new(1, DEVICE_PAGE_SIZE);
+        let mut first_page = vec![0x11u8; DEVICE_PAGE_SIZE];
+        test_support::write_physical_page(&mut f, 10, &mut first_page);
+        page::map::update_map(&mut f.pgftl, 0, 10).unwrap();
+        let mut second_page = vec![0x22u8; DEVICE_PAGE_SIZE];
+        test_support::write_physical_page(&mut f, 11, &mut second_page);
+        page::map::update_map(&mut f.pgftl, DEVICE_PAGE_SIZE, 11).unwrap();
+
+        let mut part = vec![0u8; 8];
+        test_support::read_at(&mut f, 16, &mut part).unwrap();
+        let first_ptr = f.pgftl.cache.borrow().buffer_ptr(0).expect("cached page");
+        let mut other = vec![0u8; 8];
+        test_support::read_at(&mut f, DEVICE_PAGE_SIZE + 16, &mut other).unwrap();
+        let second_ptr = f.pgftl.cache.borrow().buffer_ptr(1).expect("cached page");
+        assert_eq!(first_ptr, second_ptr);
+        assert_eq!(part, vec![0x11u8; 8]);
+        assert_eq!(other, vec![0x22u8; 8]);
+    }
+
+    #[test]
+    fn partial_read_without_caching_reuses_a_worker_buffer() {
+        let mut f = test_support::Fixture::new(1, 4);
+        let mut page = vec![0x33u8; DEVICE_PAGE_SIZE];
+        test_support::write_physical_page(&mut f, 10, &mut page);
+        page::map::update_map(&mut f.pgftl, 0, 10).unwrap();
+
+        let mut first = vec![0u8; 8];
+        let mut request = PageRequest::new(DeviceDirection::Read, 16, &mut first);
+        read_page(&f.pgftl, &mut request, false).unwrap();
+        let first_ptr = f.faults.last_read_ptr.load(Ordering::SeqCst);
+        let mut second = vec![0u8; 8];
+        let mut request = PageRequest::new(DeviceDirection::Read, 64, &mut second);
+        read_page(&f.pgftl, &mut request, false).unwrap();
+        let second_ptr = f.faults.last_read_ptr.load(Ordering::SeqCst);
+        assert_eq!(first_ptr, second_ptr);
+        assert_eq!(first, vec![0x33u8; 8]);
+        assert_eq!(second, vec![0x33u8; 8]);
+    }
+
+    #[test]
+    fn failed_read_miss_leaves_no_cache_entry() {
+        let mut f = test_support::Fixture::new(1, 4);
+        *f.pgftl.cache.borrow_mut() = PageCache::new(4, DEVICE_PAGE_SIZE);
+        let mut page = vec![0x44u8; DEVICE_PAGE_SIZE];
+        test_support::write_physical_page(&mut f, 10, &mut page);
+        page::map::update_map(&mut f.pgftl, 0, 10).unwrap();
+
+        let mut part = vec![0u8; 8];
+        let err = f
+            .with_failing_read(|f| test_support::read_at(f, 0, &mut part))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
         assert!(f.pgftl.cache.borrow().is_empty());
     }
 

@@ -6,7 +6,7 @@
 //! enough for every narrowed address.
 
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::ffi::CStr;
 use std::io;
 use std::sync::Arc;
@@ -39,6 +39,8 @@ pub struct TestFaults {
     pub short_write: AtomicBool,
     /// Keep the board geometry installed before open.
     pub keep_geometry: AtomicBool,
+    /// Address of the buffer most recently passed to a device read.
+    pub last_read_ptr: AtomicUsize,
 }
 
 impl TestFaults {
@@ -84,6 +86,9 @@ impl DeviceBackend for TestBackend {
     }
 
     fn read(&self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+        self.faults
+            .last_read_ptr
+            .store(data.as_ptr() as usize, Ordering::SeqCst);
         if TestFaults::enabled(&self.faults.fail_read) {
             return -(libc::EIO as isize);
         }

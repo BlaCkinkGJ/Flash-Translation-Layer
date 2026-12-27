@@ -2,7 +2,8 @@
 //!
 //! [`get_free_page`] hands out a physical page for the next write using the
 //! round-robin cursor and first-zero-bit scan. [`update_map`] writes one L2P
-//! entry. Both work on [`PageFtl`] and the safe [`crate::device`] layer.
+//! entry. Both work on [`PageFtl`] and the safe [`crate::device`] layer. The
+//! write path refreshes any cached copy after the new page is durable.
 
 use core::sync::atomic::Ordering;
 use std::io;
@@ -86,7 +87,6 @@ pub fn update_map(pgftl: &mut PageFtl, sector: usize, ppn: u32) -> io::Result<()
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     pgftl.trans_map[lpn as usize] = ppn;
-    pgftl.cache.borrow_mut().invalidate(lpn as usize);
     Ok(())
 }
 
