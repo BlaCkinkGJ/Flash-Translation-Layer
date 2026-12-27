@@ -224,9 +224,9 @@ count, and zero disables the cache.
    `page::core::submit_request`.
 2. `page::write::write_page` validates the LPN and page bounds, allocates a free
    physical page through `page::map::get_free_page`, and for an already mapped
-   LPN reads the old page into a reusable buffer. `get_free_page` tries the
-   segment's next-free cursor first and falls back to the `use_bits` scan for
-   holes.
+   LPN reads the old page into a reusable buffer. `get_free_page` derives the
+   next sequential page from `nr_free_pages` and falls back to the `use_bits`
+   scan, wrapping once, when that page is already used.
 3. The new bytes are spliced into the whole-page buffer. A whole-page request
    uses the caller's slice directly.
 4. `Device::write_page` calls the backend and maps a short write to `EIO`.

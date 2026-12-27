@@ -8,17 +8,41 @@ use std::io;
 
 use crate::bits;
 use crate::device::device_address;
-use crate::ftl::page::PageFtl;
+use crate::ftl::page::{PageFtl, PageFtlSegment};
 use crate::{pr_err, pr_warn};
+
+/// Find a free page in `segment`, preferring the page after the programmed
+/// prefix implied by `nr_free_pages` before scanning `use_bits`.
+fn find_free_page_in_segment(
+    segment: &PageFtlSegment,
+    pages_per_segment: usize,
+    nr_free_pages: i32,
+) -> u64 {
+    let cursor =
+        usize::try_from(nr_free_pages).map_or(0, |free| pages_per_segment.saturating_sub(free));
+    let scan = |from: usize| {
+        bits::find_first_zero_bit(&segment.use_bits, pages_per_segment as u64, from as u64)
+    };
+    if cursor < pages_per_segment && !segment.use_bit(cursor as u64) {
+        return cursor as u64;
+    }
+    let tail = scan(cursor);
+    if tail == bits::BITS_NOT_FOUND && cursor > 0 {
+        scan(0)
+    } else {
+        tail
+    }
+}
 
 /// Pick the next free physical page.
 ///
 /// Starts at `pgftl.alloc_segnum`, walks every segment once skipping bad
-/// segments and segments with no free pages. In the chosen segment it tries
-/// the cached `next_free_page` first without touching the bitmap, then falls
-/// back to `find_first_zero_bit` from the cursor and wraps once to find a hole
-/// below it. It marks the page used, decrements `nr_free_pages`, increments
-/// `nr_valid_pages`, advances the segment cursor and advances `alloc_segnum`.
+/// segments and segments with no free pages. In the chosen segment it derives
+/// the next sequential page from `nr_free_pages` and uses it without touching
+/// the bitmap. When that page is already used, it scans `use_bits` from there
+/// with `find_first_zero_bit` and wraps once to find a hole below it. It marks
+/// the page used, decrements `nr_free_pages`, increments `nr_valid_pages` and
+/// advances `alloc_segnum`.
 pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
     if pgftl.segments.is_empty() {
         pr_err!("fatal error detected: segment array is NULL");
@@ -42,30 +66,7 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
             pgftl.alloc_segnum = segnum as u64;
 
             let segment = &mut pgftl.segments[segnum];
-            let cursor = segment.next_free_page;
-            let page = if cursor < pages_per_segment && !segment.use_bit(cursor as u64) {
-                cursor as u64
-            } else {
-                let start = if cursor < pages_per_segment {
-                    cursor as u64
-                } else {
-                    0
-                };
-                let found = bits::find_first_zero_bit(
-                    &segment.use_bits,
-                    pages_per_segment as u64,
-                    start,
-                );
-                if found != bits::BITS_NOT_FOUND || start == 0 {
-                    found
-                } else {
-                    bits::find_first_zero_bit(
-                        &segment.use_bits,
-                        pages_per_segment as u64,
-                        0,
-                    )
-                }
-            };
+            let page = find_free_page_in_segment(segment, pages_per_segment, nr_free_pages);
             if page == bits::BITS_NOT_FOUND {
                 pr_warn!(
                     "nr_free_pages and use_bits bitmap are not synchronized(nr_free_pages: {}, page: {})",
@@ -79,8 +80,6 @@ pub fn get_free_page(pgftl: &mut PageFtl) -> Option<device_address> {
             segment.set_use_bit(page);
             segment.nr_free_pages -= 1;
             segment.nr_valid_pages += 1;
-            let next = page as usize + 1;
-            segment.next_free_page = if next < pages_per_segment { next } else { 0 };
             Some(paddr)
         })
         .or_else(|| {
@@ -158,12 +157,16 @@ mod tests {
     #[test]
     fn round_robin_walks_segments_in_order() {
         let mut f = Fixture::new();
+        let last_page = PAGES_PER_SEGMENT as u32 - 1;
         for segnum in 0..NR_SEGMENTS {
             f.set_free(segnum, 1);
+            for bit in 0..last_page as u64 {
+                bits::set_bit(&mut f.pgftl.segments[segnum].use_bits, bit);
+            }
         }
 
         let first = get_free_page(&mut f.pgftl).expect("segment 0 has one free page");
-        assert_eq!(first, device_address::new(0, 0, 0, 0));
+        assert_eq!(first, device_address::from_segment_page(0, last_page));
         assert_eq!(f.pgftl.alloc_segnum, 0);
         assert_eq!(f.free(0), 0);
 
@@ -171,12 +174,12 @@ mod tests {
         assert_eq!(second.block(), 1);
         assert_eq!(
             second.lpn,
-            1 << (DEVICE_NR_BUS_BITS + DEVICE_NR_CHIPS_BITS + DEVICE_NR_PAGES_BITS)
+            (1 << (DEVICE_NR_BUS_BITS + DEVICE_NR_CHIPS_BITS + DEVICE_NR_PAGES_BITS)) | last_page
         );
         assert_eq!(f.pgftl.alloc_segnum, 1);
 
         let third = get_free_page(&mut f.pgftl).expect("segment 2 has one free page");
-        assert_eq!(third.block(), 2);
+        assert_eq!(third, device_address::from_segment_page(2, last_page));
         assert_eq!(f.pgftl.alloc_segnum, 2);
         assert_eq!(get_free_page(&mut f.pgftl), None);
     }
@@ -184,7 +187,7 @@ mod tests {
     #[test]
     fn first_zero_bit_picks_lowest_free_page() {
         let mut f = Fixture::new();
-        f.set_free(0, 2);
+        f.set_free(0, PAGES_PER_SEGMENT as i32 - 2);
         for segnum in 1..NR_SEGMENTS {
             f.set_free(segnum, 0);
         }
@@ -194,7 +197,7 @@ mod tests {
         let addr = get_free_page(&mut f.pgftl).expect("segment 0 has a free page");
         assert_eq!(addr.block(), 0);
         assert_eq!(addr.segment_page(), 2);
-        assert_eq!(f.free(0), 1);
+        assert_eq!(f.free(0), PAGES_PER_SEGMENT as i32 - 3);
         assert_eq!(f.pgftl.segments[0].nr_valid_pages, 1);
         assert!(f.pgftl.segments[0].use_bit(2));
     }
@@ -205,16 +208,14 @@ mod tests {
         for segnum in 1..NR_SEGMENTS {
             f.set_free(segnum, 0);
         }
-        f.set_free(0, 2);
+        f.set_free(0, PAGES_PER_SEGMENT as i32 - 2);
         bits::set_bit(&mut f.pgftl.segments[0].use_bits, 1);
         bits::set_bit(&mut f.pgftl.segments[0].use_bits, 3);
-        f.pgftl.segments[0].next_free_page = 2;
 
         let addr = get_free_page(&mut f.pgftl).expect("cursor page is free");
         assert_eq!(addr.block(), 0);
         assert_eq!(addr.segment_page(), 2);
-        assert_eq!(f.pgftl.segments[0].next_free_page, 3);
-        assert_eq!(f.free(0), 1);
+        assert_eq!(f.free(0), PAGES_PER_SEGMENT as i32 - 3);
         assert!(
             !f.pgftl.segments[0].use_bit(0),
             "the lower hole stays free when the cursor page is available"
@@ -232,14 +233,12 @@ mod tests {
         }
         bits::reset_bit(&mut f.pgftl.segments[0].use_bits, 1);
         f.pgftl.segments[0].nr_free_pages = 1;
-        f.pgftl.segments[0].next_free_page = 3;
 
         let addr = get_free_page(&mut f.pgftl).expect("the hole is allocatable");
         assert_eq!(addr.block(), 0);
         assert_eq!(addr.segment_page(), 1);
         assert!(f.pgftl.segments[0].use_bit(1));
         assert_eq!(f.free(0), 0);
-        assert_eq!(f.pgftl.segments[0].next_free_page, 2);
     }
 
     #[test]
@@ -248,13 +247,15 @@ mod tests {
         for segnum in 1..NR_SEGMENTS {
             f.set_free(segnum, 0);
         }
+        let used = PAGES_PER_SEGMENT - 3;
+        for bit in 0..used as u64 {
+            bits::set_bit(&mut f.pgftl.segments[0].use_bits, bit);
+        }
         f.set_free(0, 3);
-        let first = get_free_page(&mut f.pgftl).expect("first page");
-        assert_eq!(first.segment_page(), 0);
-        assert_eq!(f.pgftl.segments[0].next_free_page, 1);
+        let first = get_free_page(&mut f.pgftl).expect("next prefix page");
+        assert_eq!(first.segment_page(), used as u32);
 
         crate::ftl::page::core::segment_data_init(&mut f.pgftl, 0);
-        assert_eq!(f.pgftl.segments[0].next_free_page, 0);
         assert_eq!(f.free(0), PAGES_PER_SEGMENT as i32);
         let after = get_free_page(&mut f.pgftl).expect("reset segment allocates page 0");
         assert_eq!(after.segment_page(), 0);

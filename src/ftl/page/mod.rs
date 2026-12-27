@@ -44,8 +44,9 @@
 //!   offset 16 and nothing read it, so it is gone.
 //! - The GC copy reuses one page buffer and one victim LPN snapshot held on
 //!   `PageFtl` for the FTL's lifetime instead of allocating per live page. The
-//!   `use_bits` allocator keeps a per-segment next-free cursor and falls back
-//!   to the bitmap scan when the cursor is used or holds a hole.
+//!   `use_bits` allocator derives the next sequential page from the segment's
+//!   free count and falls back to a bitmap scan from that page, wrapping once,
+//!   when it is already used.
 //! - When a segment's `nr_free_pages` and its `use_bits` disagree, the port
 //!   refuses the out-of-range page C hands out. C's `find_first_zero_bit`
 //!   (called from `page-map.c:71`) checks only
@@ -102,16 +103,17 @@
 //! - `submit_request` is C's `page_ftl_submit_request` (`page-core.c:329`),
 //!   replacing C's `gc_mutex` hold around the erase case (`:360-369`) with the
 //!   `&mut PageFtl` borrow.
-//! - `read_valid_page` returns an owned `Vec<u8>` and `write_valid_page` a
-//!   `Result`, instead of C's buffer out-parameter plus length, so the buffer
-//!   and request are reclaimed on every path. C leaks both on a short read or
-//!   write (`page-gc.c:148-152`, `:198-202`) and the buffer on a failed write
-//!   (`page-write.c:220-224`), and hands the request to `page_ftl_read` /
-//!   `page_ftl_write`, which free it themselves.
-//! - The GC copy's scratch page is a `vec!`, which aborts on out of memory, so
-//!   C's `-ENOMEM` from the page `malloc` (`page-gc.c:127-132`) has no
-//!   equivalent. The request allocations keep `-ENOMEM` (`:135-140`, `:186-190`,
-//!   `:88-92`).
+//! - `read_valid_page` writes into the caller's reused `GcScratch` slice and
+//!   both helpers return a `Result` instead of C's buffer out-parameter plus
+//!   length, so only the request is local and it is reclaimed on every path.
+//!   C allocates a page buffer per call, leaks the buffer and request on a
+//!   short read or write (`page-gc.c:148-152`, `:198-202`), and leaks the
+//!   buffer on a failed write (`page-write.c:220-224`). C hands the request to
+//!   `page_ftl_read` / `page_ftl_write`, which free it themselves.
+//! - The GC copy's scratch page is a `Vec` retained on `PageFtl` and resized on
+//!   first use, which aborts on out of memory, so C's `-ENOMEM` from the page
+//!   `malloc` (`page-gc.c:127-132`) has no equivalent. The request allocations
+//!   keep `-ENOMEM` (`:135-140`, `:186-190`, `:88-92`).
 //! - `read_valid_page` and `write_valid_page` keep C's collapse of every read
 //!   or write failure, device errors included, to `-EFAULT` (`page-gc.c:148-152`,
 //!   `:198-202`).
@@ -285,10 +287,8 @@ pub const PAGE_FTL_IOCTL_TRIM: c_int = 0;
 /// `PageFtlHandle` state mutex, or by the exclusive `&mut PageFtl` borrow in
 /// direct tests. The collector thread and client calls take the same lock.
 /// Restore an atomic if a future shared read touches a counter without the
-/// exclusive guard.
-///
-/// `next_free_page` is the sequential allocation cursor, checked before
-/// `use_bits` and reset to zero when the segment is erased.
+/// exclusive guard. The allocator derives the next sequential page from
+/// `nr_free_pages` before falling back to `use_bits`.
 #[derive(Debug)]
 pub struct PageFtlSegment {
     /// Pages not yet programmed in this segment.
@@ -299,8 +299,6 @@ pub struct PageFtlSegment {
     pub use_bits: Vec<u64>,
     /// LPNs currently mapped into this segment, oldest first.
     pub lpn_list: Vec<usize>,
-    /// Next candidate page for sequential allocation.
-    pub next_free_page: usize,
 }
 
 impl PageFtlSegment {
@@ -314,7 +312,6 @@ impl PageFtlSegment {
             nr_valid_pages: 0,
             use_bits,
             lpn_list: Vec::new(),
-            next_free_page: 0,
         }
     }
 

@@ -58,7 +58,7 @@ fn alloc_bitmap(bits: usize) -> Option<Vec<u64>> {
 
 /// C's `page_ftl_segment_data_init` (`ftl/page/page-core.c:110`): reset a
 /// segment to empty: restore the free page count, clear the valid count and
-/// `use_bits`, drop the LPN list and rewind the allocation cursor.
+/// `use_bits`, and drop the LPN list.
 pub fn segment_data_init(pgftl: &mut PageFtl, segnum: usize) {
     let pages_per_segment = pgftl.dev().pages_per_segment();
     let segment = &mut pgftl.segments[segnum];
@@ -67,7 +67,6 @@ pub fn segment_data_init(pgftl: &mut PageFtl, segnum: usize) {
     segment.nr_valid_pages = 0;
     segment.use_bits.fill(0);
     segment.lpn_list.clear();
-    segment.next_free_page = 0;
 }
 
 /// C's `page_ftl_init_segment` (`ftl/page/page-core.c:134`): build the segment
@@ -414,7 +413,7 @@ mod tests {
         let (mut handle, _faults) = opened_handle();
 
         {
-            let pgftl = crate::ftl::lock_recover(&handle.state);
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
             // The device is open: its backend filled the store, bad segment
             // bitmap and geometry the FTL then read.
             assert_eq!(pgftl.dev().board().badseg_bitmap_len(), 1);
@@ -439,6 +438,10 @@ mod tests {
             );
             assert!(pgftl.cache.borrow().is_empty());
             assert!(pgftl.gc_thread.is_some(), "the GC thread is running");
+            pgftl.gc_scratch.page = vec![0u8; DEVICE_PAGE_SIZE];
+            pgftl.gc_scratch.lpns = vec![0usize; PAGES_PER_SEGMENT];
+            assert!(!pgftl.gc_scratch.page.is_empty());
+            assert!(!pgftl.gc_scratch.lpns.is_empty());
         }
         assert!(!handle.stop.load(Ordering::SeqCst));
 
@@ -453,8 +456,8 @@ mod tests {
             assert!(pgftl.gc_list.is_empty());
             assert!(pgftl.cache.borrow().is_empty());
             assert_eq!(pgftl.cache.borrow().capacity(), 0);
-            assert!(pgftl.gc_scratch.page.is_empty());
-            assert!(pgftl.gc_scratch.lpns.is_empty());
+            assert_eq!(pgftl.gc_scratch.page.capacity(), 0);
+            assert_eq!(pgftl.gc_scratch.lpns.capacity(), 0);
             assert!(pgftl.gc_thread.is_none());
 
             // The device is closed too: the ramdisk released its bitmap.
@@ -533,7 +536,6 @@ mod tests {
         let segment = &pgftl.segments[0];
         assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32);
         assert_eq!(segment.nr_valid_pages, 0);
-        assert_eq!(segment.next_free_page, 0);
         assert!(use_bits_clear(segment));
         assert!(segment.lpn_list.is_empty());
     }

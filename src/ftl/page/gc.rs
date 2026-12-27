@@ -4,7 +4,7 @@
 //! live pages elsewhere, erases it, reinitializes its metadata and clears its
 //! GC bit. [`gc_from_list`] runs up to `gc_ratio * nr_segments` passes.
 //!
-//! [`GcScratch`] holds the reusable page buffer and victim LPN snapshot on the
+//! `GcScratch` holds the reusable page buffer and victim LPN snapshot on the
 //! collector for the FTL's lifetime. Each relocated page still journals through
 //! `write_page`, and batching those claim and commit records belongs to issue
 //! #188.
@@ -24,7 +24,7 @@ use crate::{pr_debug, pr_err};
 /// `page` holds one device page and `lpns` holds the victim's live logical
 /// pages while a copy invalidates entries in the victim's `lpn_list`. Both
 /// stay allocated across collector passes and are released when the FTL
-/// closes, where a page cache is much larger.
+/// closes.
 #[derive(Debug, Default)]
 pub(crate) struct GcScratch {
     /// One page-sized read and write buffer reused per relocated page.
@@ -481,6 +481,7 @@ mod tests {
         assert_eq!(f.gc_list_len(), 1);
 
         f.faults.write_data_ptrs.lock().unwrap().clear();
+        f.faults.read_data_ptrs.lock().unwrap().clear();
         assert!(do_gc(&mut f.pgftl).is_ok());
 
         let buffer_ptr = f.pgftl.gc_scratch.page.as_ptr() as usize;
@@ -489,6 +490,12 @@ mod tests {
         assert!(
             written.iter().all(|&ptr| ptr == buffer_ptr),
             "every relocated page used the collector's page buffer"
+        );
+        let read: Vec<usize> = f.faults.read_data_ptrs.lock().unwrap().clone();
+        assert_eq!(read.len(), 3, "one backend read per relocated page");
+        assert!(
+            read.iter().all(|&ptr| ptr == buffer_ptr),
+            "every relocated page read into the collector's page buffer"
         );
         assert_eq!(f.pgftl.gc_scratch.page.len(), DEVICE_PAGE_SIZE);
         assert_eq!(f.pgftl.gc_scratch.lpns.len(), 3);
@@ -501,11 +508,15 @@ mod tests {
         );
         assert_eq!(f.gc_list_len(), 1);
         f.faults.write_data_ptrs.lock().unwrap().clear();
+        f.faults.read_data_ptrs.lock().unwrap().clear();
         assert!(do_gc(&mut f.pgftl).is_ok());
         assert_eq!(f.pgftl.gc_scratch.lpns.as_ptr(), snapshot_ptr);
         let written: Vec<usize> = f.faults.write_data_ptrs.lock().unwrap().clone();
         assert_eq!(written.len(), 3);
         assert!(written.iter().all(|&ptr| ptr == buffer_ptr));
+        let read: Vec<usize> = f.faults.read_data_ptrs.lock().unwrap().clone();
+        assert_eq!(read.len(), 3);
+        assert!(read.iter().all(|&ptr| ptr == buffer_ptr));
     }
 
     #[test]

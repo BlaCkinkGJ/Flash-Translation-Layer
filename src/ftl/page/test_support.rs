@@ -41,6 +41,8 @@ pub struct TestFaults {
     pub keep_geometry: AtomicBool,
     /// Payload addresses observed by backend writes, oldest first.
     pub write_data_ptrs: Mutex<Vec<usize>>,
+    /// Payload addresses observed by backend reads, oldest first.
+    pub read_data_ptrs: Mutex<Vec<usize>>,
 }
 
 impl TestFaults {
@@ -91,6 +93,11 @@ impl DeviceBackend for TestBackend {
     }
 
     fn read(&self, board: &Board, paddr: device_address, data: &mut [u8]) -> isize {
+        self.faults
+            .read_data_ptrs
+            .lock()
+            .expect("read pointer log lock")
+            .push(data.as_ptr() as usize);
         if TestFaults::enabled(&self.faults.fail_read) {
             return -(libc::EIO as isize);
         }

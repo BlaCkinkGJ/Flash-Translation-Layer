@@ -361,7 +361,6 @@ impl RecoveryState {
                 page::core::segment_data_init(pgftl, segnum);
                 let segment = &mut pgftl.segments[segnum];
                 segment.nr_free_pages = (pages - used_slots) as i32;
-                segment.next_free_page = if used_slots < pages { used_slots } else { 0 };
                 (0..used_slots).for_each(|page| {
                     bits::set_bit(&mut segment.use_bits, page as u64);
                 });

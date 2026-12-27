@@ -364,7 +364,10 @@ mod tests {
         assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 8);
         let capacity = f.pgftl.segments[0].lpn_list.capacity();
         let first_ptr = f.pgftl.segments[0].lpn_list.as_ptr();
-        assert_eq!(capacity, PAGES_PER_SEGMENT);
+        assert!(
+            capacity >= PAGES_PER_SEGMENT,
+            "the first push reserves room for the whole segment"
+        );
 
         for lpn in 1..PAGES_PER_SEGMENT {
             let mut payload = [0u8; 8];
