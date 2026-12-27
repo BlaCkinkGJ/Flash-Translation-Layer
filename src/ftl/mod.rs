@@ -2,8 +2,9 @@
 //!
 //! `Ftl` is the trait the flash handle, module registry and tests use to
 //! reach an FTL policy. The page-mapping policy lives in [`page`], including
-//! its lifecycle, journal and mapping types. A later policy adds its module
-//! under this directory and registers a factory in [`crate::module`].
+//! its lifecycle, journal and mapping types. The block-mapping policy lives
+//! in [`block`], with its own log blocks, merge path and on-device journal.
+//! Both register a factory in [`crate::module`].
 //!
 //! `lock_recover` is the lock policy shared by the flash handle and page FTL
 //! state mutex.
@@ -14,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use crate::pr_warn;
 
+pub mod block;
 pub mod page;
 
 /// Native interface from the flash layer to an FTL implementation.
