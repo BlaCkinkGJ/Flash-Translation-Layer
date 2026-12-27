@@ -2,12 +2,12 @@
 //!
 //! [`PageFtl`] owns a [`crate::device::Device`] over one
 //! [`crate::device::DeviceBackend`] and implements the flash-level `Ftl` trait
-//! in [`page_interface`]. C reaches it only through the flash handle, whose
+//! in [`page::interface`]. C reaches it only through the flash handle, whose
 //! callback shims convert raw arguments before calling the trait.
 //!
-//! The safe accessors on [`PageFtl`] and the address mapping in [`page_map`]
+//! The safe accessors on [`PageFtl`] and the address mapping in [`page::map`]
 //! are the native layer. Read, write, garbage collection and lifecycle live in
-//! [`page_read`], [`page_write`], [`page_gc`] and [`page_core`].
+//! [`page::read`], [`page::write`], [`page::gc`] and [`page::core`].
 //!
 //! Deliberate deviations from the C original:
 //!
@@ -30,7 +30,7 @@
 //! - A poisoned guard is recovered, not propagated. `lock_recover` logs and
 //!   takes the guarded state back, matching C, where a thread that died mid
 //!   operation left the mutex free. Only the collector can poison a lock here,
-//!   so `page_core::close` logs its join panic and skips compaction. The next
+//!   so `page::core::close` logs its join panic and skips compaction. The next
 //!   `open` replays the durable journal instead of trusting state a panicked
 //!   pass may have torn.
 //! - `nr_free_pages` and `nr_valid_pages` are `AtomicI32` because the GC thread
@@ -312,12 +312,7 @@ pub(crate) mod journal;
 #[cfg(feature = "no-journal")]
 #[path = "journal/noop.rs"]
 pub(crate) mod journal;
-pub mod page_core;
-pub mod page_gc;
-pub mod page_interface;
-pub mod page_map;
-pub mod page_read;
-pub mod page_write;
+pub mod page;
 pub mod request;
 
 pub use request::PageRequest;
@@ -337,7 +332,7 @@ pub const PAGE_FTL_IOCTL_TRIM: core::ffi::c_int = 0;
 /// `use_bits` is a bitmap of `pages_per_segment` bits. `lpn_list` holds the
 /// logical pages mapped into the segment, oldest first. Both are owned `Vec`s
 /// where C used `malloc` (see `page_ftl_segment_data_init`, now
-/// [`page_core::segment_data_init`]). The last element of `lpn_list` is C's
+/// [`page::core::segment_data_init`]). The last element of `lpn_list` is C's
 /// list head, the most recent page, which the GC walk reads first.
 ///
 /// The counters are `AtomicI32` because the GC thread and callers both reach
@@ -394,7 +389,7 @@ impl PageFtlSegment {
 /// for collection, most recently queued first, its first element being C's
 /// list head, and `gc_seg_bits` marks which are already queued. All four are
 /// owned where C used `malloc` and freed them in `page_ftl_close`
-/// (`page_core::close`).
+/// (`page::core::close`).
 ///
 /// `gc_thread` is the collector's [`JoinHandle`]. See the deviations in
 /// [`crate::ftl`] for C's `gc_mutex` and rwlocks. The journal and checkpoint
@@ -422,13 +417,13 @@ pub struct PageFtl {
     /// and for a build with the `no-journal` feature.
     pub(crate) reserved_segments: usize,
     /// On-device journal and checkpoint state, set by
-    /// [`page_core::open_without_collector`].
+    /// [`page::core::open_without_collector`].
     pub(crate) journal: Option<journal::JournalState>,
 }
 
 impl PageFtl {
     /// An FTL with no buffers and no device.
-    /// [`page_core::open_without_collector`] and the test fixtures build from
+    /// [`page::core::open_without_collector`] and the test fixtures build from
     /// here.
     #[must_use]
     pub fn new() -> PageFtl {
@@ -511,7 +506,7 @@ impl PageFtl {
         dev.nr_segments().saturating_sub(self.reserved_segments)
     }
 
-    /// Number of `uint32_t` slots in the L2P table, the unit [`page_map`]
+    /// Number of `uint32_t` slots in the L2P table, the unit [`page::map`]
     /// indexes with. C divides `page_ftl_get_map_size` by `sizeof(uint32_t)`
     /// at each call site.
     ///
@@ -569,11 +564,11 @@ const SPIN_ATTEMPTS: usize = 1024;
 /// no poisoning concept, so a thread that died mid operation left the mutex
 /// free and the next caller carried on. Recovering keeps that behaviour instead
 /// of turning one panic into a panic in every later caller. A poisoned guard is
-/// logged and recovered, and `page_core::close` skips compaction after a
+/// logged and recovered, and `page::core::close` skips compaction after a
 /// panicked pass, so the next `open` replays the durable journal.
 ///
 /// A panic unwinding through an `extern "C"` entry point aborts, so only the
-/// collector can poison a lock here. `page_core::close` logs that thread's
+/// collector can poison a lock here. `page::core::close` logs that thread's
 /// result and leaves the journal for recovery.
 pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     for _ in 0..SPIN_ATTEMPTS {

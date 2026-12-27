@@ -34,23 +34,23 @@ pub const FILE_DIRECT: bool = true;
 // The device geometry selected by cargo feature.
 
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
-/// `file` section.
+/// `backend.file.geometry` section.
 #[cfg(feature = "file")]
 pub const DEVICE_NR_BUS_BITS: u32 = 2;
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
-/// `zone` section.
+/// `backend.zone.geometry` section.
 #[cfg(feature = "zone")]
 pub const DEVICE_NR_BUS_BITS: u32 = 3;
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
-/// `bluedbm` section.
+/// `backend.bluedbm.geometry` section.
 #[cfg(feature = "bluedbm")]
 pub const DEVICE_NR_BUS_BITS: u32 = 3;
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
-/// `raspberry` section.
+/// `backend.raspberry.geometry` section.
 #[cfg(feature = "raspberry")]
 pub const DEVICE_NR_BUS_BITS: u32 = 1;
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
-/// `ramdisk` section.
+/// `backend.ramdisk.geometry` section.
 #[cfg(not(any(
     feature = "file",
     feature = "zone",
@@ -60,23 +60,23 @@ pub const DEVICE_NR_BUS_BITS: u32 = 1;
 pub const DEVICE_NR_BUS_BITS: u32 = 2;
 
 /// `DEVICE_NR_CHIPS_BITS`: chip (way) address bits, from `ftl.yaml`'s
-/// `file` section.
+/// `backend.file.geometry` section.
 #[cfg(feature = "file")]
 pub const DEVICE_NR_CHIPS_BITS: u32 = 2;
 /// `DEVICE_NR_CHIPS_BITS`: chip (way) address bits, from `ftl.yaml`'s
-/// `zone` section.
+/// `backend.zone.geometry` section.
 #[cfg(feature = "zone")]
 pub const DEVICE_NR_CHIPS_BITS: u32 = 3;
 /// `DEVICE_NR_CHIPS_BITS`: chip (way) address bits, from `ftl.yaml`'s
-/// `bluedbm` section.
+/// `backend.bluedbm.geometry` section.
 #[cfg(feature = "bluedbm")]
 pub const DEVICE_NR_CHIPS_BITS: u32 = 3;
 /// `DEVICE_NR_CHIPS_BITS`: chip (way) address bits, from `ftl.yaml`'s
-/// `raspberry` section.
+/// `backend.raspberry.geometry` section.
 #[cfg(feature = "raspberry")]
 pub const DEVICE_NR_CHIPS_BITS: u32 = 1;
 /// `DEVICE_NR_CHIPS_BITS`: chip (way) address bits, from `ftl.yaml`'s
-/// `ramdisk` section.
+/// `backend.ramdisk.geometry` section.
 #[cfg(not(any(
     feature = "file",
     feature = "zone",
@@ -86,23 +86,23 @@ pub const DEVICE_NR_CHIPS_BITS: u32 = 1;
 pub const DEVICE_NR_CHIPS_BITS: u32 = 2;
 
 /// `DEVICE_NR_PAGES_BITS`: page address bits, from `ftl.yaml`'s
-/// `file` section.
+/// `backend.file.geometry` section.
 #[cfg(feature = "file")]
 pub const DEVICE_NR_PAGES_BITS: u32 = 7;
 /// `DEVICE_NR_PAGES_BITS`: page address bits, from `ftl.yaml`'s
-/// `zone` section.
+/// `backend.zone.geometry` section.
 #[cfg(feature = "zone")]
 pub const DEVICE_NR_PAGES_BITS: u32 = 5;
 /// `DEVICE_NR_PAGES_BITS`: page address bits, from `ftl.yaml`'s
-/// `bluedbm` section.
+/// `backend.bluedbm.geometry` section.
 #[cfg(feature = "bluedbm")]
 pub const DEVICE_NR_PAGES_BITS: u32 = 7;
 /// `DEVICE_NR_PAGES_BITS`: page address bits, from `ftl.yaml`'s
-/// `raspberry` section.
+/// `backend.raspberry.geometry` section.
 #[cfg(feature = "raspberry")]
 pub const DEVICE_NR_PAGES_BITS: u32 = 4;
 /// `DEVICE_NR_PAGES_BITS`: page address bits, from `ftl.yaml`'s
-/// `ramdisk` section.
+/// `backend.ramdisk.geometry` section.
 #[cfg(not(any(
     feature = "file",
     feature = "zone",
@@ -112,23 +112,23 @@ pub const DEVICE_NR_PAGES_BITS: u32 = 4;
 pub const DEVICE_NR_PAGES_BITS: u32 = 7;
 
 /// `DEVICE_NR_BLOCKS_BITS`: block address bits, from `ftl.yaml`'s
-/// `file` section.
+/// `backend.file.geometry` section.
 #[cfg(feature = "file")]
 pub const DEVICE_NR_BLOCKS_BITS: u32 = 6;
 /// `DEVICE_NR_BLOCKS_BITS`: block address bits, from `ftl.yaml`'s
-/// `zone` section.
+/// `backend.zone.geometry` section.
 #[cfg(feature = "zone")]
 pub const DEVICE_NR_BLOCKS_BITS: u32 = 21;
 /// `DEVICE_NR_BLOCKS_BITS`: block address bits, from `ftl.yaml`'s
-/// `bluedbm` section.
+/// `backend.bluedbm.geometry` section.
 #[cfg(feature = "bluedbm")]
 pub const DEVICE_NR_BLOCKS_BITS: u32 = 19;
 /// `DEVICE_NR_BLOCKS_BITS`: block address bits, from `ftl.yaml`'s
-/// `raspberry` section.
+/// `backend.raspberry.geometry` section.
 #[cfg(feature = "raspberry")]
 pub const DEVICE_NR_BLOCKS_BITS: u32 = 24;
 /// `DEVICE_NR_BLOCKS_BITS`: block address bits, from `ftl.yaml`'s
-/// `ramdisk` section.
+/// `backend.ramdisk.geometry` section.
 #[cfg(not(any(
     feature = "file",
     feature = "zone",
@@ -138,23 +138,23 @@ pub const DEVICE_NR_BLOCKS_BITS: u32 = 24;
 pub const DEVICE_NR_BLOCKS_BITS: u32 = 19;
 
 /// `DEVICE_PAGE_SIZE`: device page size in bytes, from `ftl.yaml`'s
-/// `file` section.
+/// `backend.file.geometry` section.
 #[cfg(feature = "file")]
 pub const DEVICE_PAGE_SIZE: usize = 8192;
 /// `DEVICE_PAGE_SIZE`: device page size in bytes, from `ftl.yaml`'s
-/// `zone` section.
+/// `backend.zone.geometry` section.
 #[cfg(feature = "zone")]
 pub const DEVICE_PAGE_SIZE: usize = 8192;
 /// `DEVICE_PAGE_SIZE`: device page size in bytes, from `ftl.yaml`'s
-/// `bluedbm` section.
+/// `backend.bluedbm.geometry` section.
 #[cfg(feature = "bluedbm")]
 pub const DEVICE_PAGE_SIZE: usize = 8192;
 /// `DEVICE_PAGE_SIZE`: device page size in bytes, from `ftl.yaml`'s
-/// `raspberry` section.
+/// `backend.raspberry.geometry` section.
 #[cfg(feature = "raspberry")]
 pub const DEVICE_PAGE_SIZE: usize = 2048;
 /// `DEVICE_PAGE_SIZE`: device page size in bytes, from `ftl.yaml`'s
-/// `ramdisk` section.
+/// `backend.ramdisk.geometry` section.
 #[cfg(not(any(
     feature = "file",
     feature = "zone",
