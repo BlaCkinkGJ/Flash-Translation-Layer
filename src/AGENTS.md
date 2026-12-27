@@ -50,7 +50,7 @@ Structure](https://kentcdodds.com/blog/newspaper-code-structure).
   beside their caller when moving them would break the port's order.
 - Import types and traits unqualified and import their module
   (`use crate::bits`). Qualify calls to free functions with the module name
-  (`bits::set_bit`, `page_map::get_free_page`, `module::ffi_module_init`). Keep
+  (`bits::set_bit`, `page::map::get_free_page`, `module::ffi_module_init`). Keep
   one module per `use` statement. Glob imports are limited to `use super::*` in
   inline test modules.
 - Document every public item. Add `# Errors`, `# Panics` and `# Safety`
@@ -70,11 +70,12 @@ Structure](https://kentcdodds.com/blog/newspaper-code-structure).
 ## Adding a new device backend
 
 Implement it in `src/device/<name>.rs` as a `DeviceBackend`. Add a
-`USE_<NAME>_DEVICE` switch, a geometry section in `ftl.yaml` (whose rules are
-`tools/AGENTS.md`, then run `make config`), a `DEVICE_LIBS` entry and a cargo
-feature mirroring the existing ones. Add the `DeviceModule` arm and the
-matching factory arm in `src/ftl/page_interface.rs::init_module`, and add a
-Rust test beside the backend. Backends export no C symbols and need no header.
+`USE_<NAME>_DEVICE` switch, a backend section with geometry in `ftl.yaml`
+(whose rules are `tools/AGENTS.md`, then run `make config`), a `DEVICE_LIBS`
+entry and a cargo feature mirroring the existing ones. Add the `DeviceModule`
+arm and the matching factory arm in `src/ftl/page/interface.rs::init_module`,
+and add a Rust test beside the backend. Backends export no C symbols and need
+no header.
 
 ## Adding a new FTL policy
 

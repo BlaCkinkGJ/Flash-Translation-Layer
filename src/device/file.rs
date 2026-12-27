@@ -1,7 +1,8 @@
 //! File-backed persistent flash device.
 //!
 //! [`FileDevice`] keeps the flash contents in a file named by the `name`
-//! argument of `open`, with the geometry from `ftl.yaml`'s `file` section.
+//! argument of `open`, with the geometry from `ftl.yaml`'s
+//! `backend.file.geometry` section.
 //! Writes and erases change an in-memory view and are persisted to the file by
 //! `flush`, which calls `sync_data`. Reopening the same file restores the
 //! programmed bitmap and the programmed pages, so recovery survives process

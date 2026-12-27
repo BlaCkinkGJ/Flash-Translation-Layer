@@ -10,7 +10,7 @@
 //!
 //! [`recover`] loads the newest valid checkpoint, replays the journal records
 //! after it, discards an incomplete or corrupt tail, resolves an interrupted
-//! erase and validates the rebuilt mapping before [`crate::ftl::page_core`]
+//! erase and validates the rebuilt mapping before [`crate::ftl::page::core`]
 //! returns from open. [`append`] writes one record with a device flush after
 //! it. [`compact`] writes a new checkpoint to the inactive slot, flushes it,
 //! then erases and resets the journal.
@@ -177,10 +177,7 @@ mod tests {
     use super::*;
     use crate::device::test_flash::{CrashMode, Fault, TestFlash, TestFlashState};
     use crate::device::{Device, DeviceDirection, DEVICE_PAGE_SIZE};
-    use crate::ftl::page_core;
-    use crate::ftl::page_gc;
-    use crate::ftl::page_read;
-    use crate::ftl::page_write;
+    use crate::ftl::page;
     use crate::ftl::PageRequest;
     use core::ffi::c_int;
     use std::sync::{Arc, Mutex};
@@ -198,7 +195,7 @@ mod tests {
         fn try_open(state: Arc<Mutex<TestFlashState>>) -> Result<Self, c_int> {
             let mut pgftl = Box::new(PageFtl::new());
             pgftl.install_device(Device::new(TestFlash::new(state)));
-            let ret = page_core::open_without_collector(&mut pgftl, None, FLAGS);
+            let ret = page::core::open_without_collector(&mut pgftl, None, FLAGS);
             (ret == 0).then_some(Self { pgftl }).ok_or(ret)
         }
 
@@ -210,24 +207,24 @@ mod tests {
             let mut data = vec![byte; DEVICE_PAGE_SIZE];
             let mut request =
                 PageRequest::new(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut data);
-            page_write::write_page(&mut self.pgftl, &mut request).map(|_| ())
+            page::write::write_page(&mut self.pgftl, &mut request).map(|_| ())
         }
 
         fn read_page(&mut self, lpn: usize) -> Vec<u8> {
             let mut data = vec![0u8; DEVICE_PAGE_SIZE];
             let mut request =
                 PageRequest::new(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut data);
-            page_read::read_page(&self.pgftl, &mut request, true).expect("read page");
+            page::read::read_page(&self.pgftl, &mut request, true).expect("read page");
             data
         }
 
         fn do_gc(&mut self) -> io::Result<()> {
-            page_gc::do_gc(&mut self.pgftl)
+            page::gc::do_gc(&mut self.pgftl)
         }
 
         fn close(self) {
             let Self { mut pgftl } = self;
-            let ret = page_core::close(&mut pgftl);
+            let ret = page::core::close(&mut pgftl);
             assert_eq!(ret, 0);
         }
 
@@ -580,7 +577,7 @@ mod tests {
         use super::*;
         use crate::device::file::FileDevice;
         use crate::device::{Device, DeviceDirection, DEVICE_PAGE_SIZE};
-        use crate::ftl::{page_core, page_read, page_write, PageFtl, PageRequest};
+        use crate::ftl::{page, PageFtl, PageRequest};
         use std::ffi::CString;
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -617,7 +614,7 @@ mod tests {
             let mut pgftl = Box::new(PageFtl::new());
             pgftl.install_device(Device::new(FileDevice::new()));
             assert_eq!(
-                page_core::open_without_collector(&mut pgftl, Some(name.as_c_str()), OPEN_FLAGS,),
+                page::core::open_without_collector(&mut pgftl, Some(name.as_c_str()), OPEN_FLAGS,),
                 0
             );
             pgftl
@@ -634,7 +631,7 @@ mod tests {
                 let mut request =
                     PageRequest::new(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut data);
                 assert_eq!(
-                    page_write::write_page(&mut pgftl, &mut request).expect("write page"),
+                    page::write::write_page(&mut pgftl, &mut request).expect("write page"),
                     DEVICE_PAGE_SIZE
                 );
             });
@@ -648,13 +645,13 @@ mod tests {
                 let mut request =
                     PageRequest::new(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut data);
                 assert_eq!(
-                    page_read::read_page(&pgftl, &mut request, true).expect("read page"),
+                    page::read::read_page(&pgftl, &mut request, true).expect("read page"),
                     DEVICE_PAGE_SIZE
                 );
                 assert!(data.iter().all(|&byte| byte == 0x20 + lpn as u8));
             });
             // Clean close writes a checkpoint and erases the journal.
-            assert_eq!(page_core::close(&mut pgftl), 0);
+            assert_eq!(page::core::close(&mut pgftl), 0);
 
             let mut pgftl = open_file(&name);
             (0..2).for_each(|lpn| {
@@ -662,12 +659,12 @@ mod tests {
                 let mut request =
                     PageRequest::new(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut data);
                 assert_eq!(
-                    page_read::read_page(&pgftl, &mut request, true).expect("read page"),
+                    page::read::read_page(&pgftl, &mut request, true).expect("read page"),
                     DEVICE_PAGE_SIZE
                 );
                 assert!(data.iter().all(|&byte| byte == 0x20 + lpn as u8));
             });
-            assert_eq!(page_core::close(&mut pgftl), 0);
+            assert_eq!(page::core::close(&mut pgftl), 0);
         }
     }
 }

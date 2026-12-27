@@ -230,10 +230,10 @@ Test-only accessors beside those seams are `Device::board_mut` and
 `Board::badseg_bitmap_len` in `src/device/mod.rs`, and the `RESERVED_SEGMENTS`
 constants in `src/ftl/journal.rs` and `src/ftl/journal/noop.rs`.
 
-`page_core::open_without_collector` is the safe setup entry point. The
+`page::core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then
 spawns the collector. Tests that drive internals directly call it without a
-background thread (`src/ftl/page_core.rs`).
+background thread (`src/ftl/page/core.rs`).
 
 These compile only with `cargo test`, and the `#[cfg(test)]` attribute is what
 keeps a fake out of the release archive. Verified by `make test` and, for the
@@ -261,7 +261,7 @@ switch and lands in the device table.
 flowchart TD
     A["make USE_ZONE_DEVICE=1"] --> B["Makefile: RUST_FEATURES += zone"]
     B --> C["cargo feature zone"]
-    C --> D["src/ftl/page_interface.rs<br/>init_module matches DeviceModule::Zone"]
+    C --> D["src/ftl/page/interface.rs<br/>init_module matches DeviceModule::Zone"]
     D --> E["PageFtl over Device with ZoneBackend"]
     E --> F["Boxed as dyn Ftl in FlashHandle"]
 ```

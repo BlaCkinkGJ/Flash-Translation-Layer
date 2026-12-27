@@ -71,7 +71,7 @@ impl PageCache {
     }
 
     /// Drop every cached page and release the buffers, leaving the cache
-    /// disabled. Called by `page_core::close`.
+    /// disabled. Called by `page::core::close`.
     pub fn clear(&mut self) {
         *self = Self::default();
     }

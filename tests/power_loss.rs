@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use ftl_rust::device::{
     device_address, Board, Device, DeviceBackend, Geometry, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
-use ftl_rust::ftl::{page_core, page_gc, page_read, page_write, PageFtl, PageRequest};
+use ftl_rust::ftl::{page, PageFtl, PageRequest};
 
 const NR_USER_SEGMENTS: usize = 12;
 const NR_SEGMENTS: usize = NR_USER_SEGMENTS + 3;
@@ -378,7 +378,7 @@ impl Ftl {
         let backend = FileFlash::new(path, fault, stats).expect("open file flash");
         let mut pgftl = Box::new(PageFtl::new());
         pgftl.install_device(Device::new(backend));
-        let ret = page_core::open_without_collector(pgftl.as_mut(), None, FLAGS);
+        let ret = page::core::open_without_collector(pgftl.as_mut(), None, FLAGS);
         assert_eq!(ret, 0, "page FTL open");
         Self { pgftl }
     }
@@ -390,7 +390,7 @@ impl Ftl {
             lpn * DEVICE_PAGE_SIZE,
             &mut data,
         );
-        page_write::write_page(&mut self.pgftl, &mut request).map(|_| ())
+        page::write::write_page(&mut self.pgftl, &mut request).map(|_| ())
     }
 
     fn read_page(&mut self, lpn: usize) -> Vec<u8> {
@@ -400,12 +400,12 @@ impl Ftl {
             lpn * DEVICE_PAGE_SIZE,
             &mut data,
         );
-        page_read::read_page(&self.pgftl, &mut request, true).expect("read page");
+        page::read::read_page(&self.pgftl, &mut request, true).expect("read page");
         data
     }
 
     fn do_gc(&mut self) -> io::Result<()> {
-        page_gc::do_gc(&mut self.pgftl)
+        page::gc::do_gc(&mut self.pgftl)
     }
 }
 

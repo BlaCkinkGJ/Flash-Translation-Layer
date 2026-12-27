@@ -6,7 +6,7 @@
 //! file's: `alloc_bitmap`, `init_segment`, `init_map`, the GC thread's
 //! `gc_thread_iteration` turn and `gc_pass` body. C's
 //! `page_ftl_segment_data_init` lives here as [`segment_data_init`], which
-//! [`crate::ftl::page_gc`] calls. `page_ftl_free_segments` and
+//! [`crate::ftl::page::gc`] calls. `page_ftl_free_segments` and
 //! `page_ftl_init_bus_lock` have no port: the buffers are owned here and the
 //! lock array is deleted (see the deviations in [`crate::ftl`]).
 //!
@@ -28,10 +28,8 @@ use crate::bits;
 use crate::device::device_address;
 use crate::device::{DeviceDirection, PADDR_EMPTY};
 use crate::ftl::journal;
-use crate::ftl::page_cache::PageCache;
-use crate::ftl::page_gc;
-use crate::ftl::page_read;
-use crate::ftl::page_write;
+use crate::ftl::page;
+use crate::ftl::page::cache::PageCache;
 use crate::ftl::{
     PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_RATIO,
     PAGE_FTL_GC_THRESHOLD,
@@ -140,12 +138,12 @@ fn init_map(pgftl: &mut PageFtl) -> c_int {
 pub fn submit_request(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<isize> {
     match request.direction() {
         Some(DeviceDirection::Write) => {
-            page_write::write_page(pgftl, request).map(|len| len as isize)
+            page::write::write_page(pgftl, request).map(|len| len as isize)
         }
         Some(DeviceDirection::Read) => {
-            page_read::read_page(pgftl, request, true).map(|len| len as isize)
+            page::read::read_page(pgftl, request, true).map(|len| len as isize)
         }
-        Some(DeviceDirection::Erase) => page_gc::do_gc(pgftl).map(|()| 0),
+        Some(DeviceDirection::Erase) => page::gc::do_gc(pgftl).map(|()| 0),
         None => {
             pr_err!("invalid flag detected");
             Err(io::Error::from_raw_os_error(libc::EINVAL))
@@ -165,7 +163,7 @@ fn gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
     }
 
     let mut request = PageRequest::erase();
-    page_gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
+    page::gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
 }
 
 /// One turn of C's GC thread loop after the sleep (`ftl/page/page-core.c:55-70`):
@@ -366,7 +364,7 @@ pub fn flush(pgftl: &mut PageFtl) -> c_int {
 mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
-    use crate::ftl::page_interface::PageFtlHandle;
+    use crate::ftl::page::interface::PageFtlHandle;
     use crate::ftl::test_support::{CoreFixture, TestFaults};
     use crate::ftl::Ftl;
     use std::sync::Arc;

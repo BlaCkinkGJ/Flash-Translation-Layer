@@ -11,9 +11,7 @@ use std::ops::ControlFlow;
 use crate::bits;
 use crate::device::{device_address, DeviceDirection};
 use crate::ftl::journal;
-use crate::ftl::page_core;
-use crate::ftl::page_read;
-use crate::ftl::page_write;
+use crate::ftl::page;
 use crate::ftl::{PageFtl, PageRequest};
 use crate::{pr_debug, pr_err};
 
@@ -57,7 +55,7 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
     let page_size = pgftl.dev().page_size();
     let mut buffer = vec![0u8; page_size];
     let mut request = PageRequest::new(DeviceDirection::Read, lpn * page_size, &mut buffer);
-    let ret = match page_read::read_page(pgftl, &mut request, false) {
+    let ret = match page::read::read_page(pgftl, &mut request, false) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -77,7 +75,7 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
     let page_size = pgftl.dev().page_size();
     let data = &mut buffer[..page_size];
     let mut request = PageRequest::new(DeviceDirection::Write, lpn * page_size, data);
-    let ret = match page_write::write_page(pgftl, &mut request) {
+    let ret = match page::write::write_page(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -138,7 +136,7 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
     }
     journal::flush_journal(pgftl)?;
 
-    page_core::segment_data_init(pgftl, segnum);
+    page::core::segment_data_init(pgftl, segnum);
     bits::reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
     journal::append_erase_done(pgftl, segnum)?;
     Ok(())
@@ -163,7 +161,7 @@ pub fn gc_from_list(
             let ControlFlow::Continue(idx) = state else {
                 return Ok(state);
             };
-            let ret = page_core::submit_request(pgftl, request)?;
+            let ret = page::core::submit_request(pgftl, request)?;
             if ret != 0 {
                 pr_err!("garbage collection from list failed");
                 return Ok(ControlFlow::Break(ret));
