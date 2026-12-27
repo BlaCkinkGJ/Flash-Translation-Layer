@@ -5,7 +5,10 @@
 //! Writes and erases change an in-memory view and are persisted to the file by
 //! `flush`, which calls `sync_data`. Reopening the same file restores the
 //! programmed bitmap and the programmed pages, so recovery survives process
-//! exit and a later open.
+//! exit and a later open. When `backend.file.direct` in `ftl.yaml` is true, the
+//! backend opens the file with `O_DIRECT` on Linux and sets `F_NOCACHE` on
+//! macOS. On Linux the page data offset and size must be 4096 byte aligned, and
+//! buffers are copied through an aligned bounce buffer.
 //!
 //! The file layout starts with a 4096 byte header holding the magic, version
 //! and geometry. A one byte programmed flag per physical page follows at
@@ -20,16 +23,23 @@ use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::io::AsRawFd;
 
 use crate::device::{
     device_address, Board, DeviceBackend, Geometry, DEVICE_NR_BLOCKS_BITS, DEVICE_NR_BUS_BITS,
     DEVICE_NR_CHIPS_BITS, DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE, PADDR_EMPTY,
 };
+use crate::ftl_config::FILE_DIRECT;
 use crate::{pr_err, pr_info};
 
 const FILE_MAGIC: u64 = 0x4649_4c45_4654_4c31;
 const FILE_VERSION: u64 = 1;
 const HEADER_BYTES: usize = 4096;
+#[cfg(target_os = "linux")]
+const DIRECT_ALIGN: usize = 4096;
 
 /// Runtime geometry this backend installs into the device.
 #[derive(Clone, Copy)]
@@ -85,6 +95,83 @@ fn align_up(value: usize, align: usize) -> usize {
     value.div_ceil(align) * align
 }
 
+#[cfg(target_os = "linux")]
+struct AlignedBuffer {
+    storage: Vec<u8>,
+    offset: usize,
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl AlignedBuffer {
+    fn new(len: usize) -> Self {
+        let storage = vec![0u8; len + DIRECT_ALIGN - 1];
+        let misalignment = (storage.as_ptr() as usize) % DIRECT_ALIGN;
+        let offset = (DIRECT_ALIGN - misalignment) % DIRECT_ALIGN;
+        Self {
+            storage,
+            offset,
+            len,
+        }
+    }
+
+    fn from_slice(data: &[u8]) -> Self {
+        let mut buffer = Self::new(align_up(data.len(), DIRECT_ALIGN));
+        buffer.as_mut_slice()[..data.len()].copy_from_slice(data);
+        buffer
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.storage[self.offset..self.offset + self.len]
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.storage[self.offset..self.offset + self.len]
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_direct_geometry(geometry: FileGeometry) -> io::Result<()> {
+    (!FILE_DIRECT || geometry.page_size.is_multiple_of(DIRECT_ALIGN))
+        .then_some(())
+        .ok_or_else(|| invalid_data("file flash page size is not direct I/O aligned"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_direct_geometry(_geometry: FileGeometry) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_file_at(file: &File, data: &mut [u8], offset: u64) -> io::Result<()> {
+    if !FILE_DIRECT {
+        return file.read_exact_at(data, offset);
+    }
+    let mut buffer = AlignedBuffer::new(align_up(data.len(), DIRECT_ALIGN));
+    file.read_exact_at(buffer.as_mut_slice(), offset)?;
+    data.copy_from_slice(&buffer.as_slice()[..data.len()]);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_file_at(file: &File, data: &mut [u8], offset: u64) -> io::Result<()> {
+    file.read_exact_at(data, offset)
+}
+
+#[cfg(target_os = "linux")]
+fn write_file_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
+    if !FILE_DIRECT {
+        return file.write_all_at(data, offset);
+    }
+    let buffer = AlignedBuffer::from_slice(data);
+    file.write_all_at(buffer.as_slice(), offset)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_file_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
+    file.write_all_at(data, offset)
+}
+
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
@@ -116,21 +203,31 @@ fn header_image(geometry: FileGeometry) -> Vec<u8> {
 
 fn format_file(file: File, geometry: FileGeometry) -> io::Result<File> {
     file.set_len(0)?;
-    file.write_all_at(&header_image(geometry), 0)?;
+    write_file_at(&file, &header_image(geometry), 0)?;
     file.set_len(geometry.total_bytes())?;
     file.sync_all()?;
     Ok(file)
 }
 
+fn open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(target_os = "linux")]
+    {
+        if FILE_DIRECT {
+            options.custom_flags(libc::O_DIRECT);
+        }
+    }
+    options
+}
+
 fn open_file(path: &str, create: bool) -> io::Result<(File, bool)> {
-    let open = || OpenOptions::new().read(true).write(true).open(path);
+    let open = || open_options().open(path);
     open().map(|file| (file, false)).or_else(|err| {
         if err.kind() != io::ErrorKind::NotFound || !create {
             return Err(err);
         }
-        OpenOptions::new()
-            .read(true)
-            .write(true)
+        open_options()
             .create_new(true)
             .open(path)
             .map(|file| (file, true))
@@ -143,9 +240,26 @@ fn open_file(path: &str, create: bool) -> io::Result<(File, bool)> {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn enable_direct_io(file: &File) -> io::Result<()> {
+    if !FILE_DIRECT {
+        return Ok(());
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` stays open for the duration of the call because `file` owns
+    // it and is borrowed here.
+    match unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
 fn open_state(path: &str, flags: c_int) -> io::Result<FileState> {
     let geometry = FileGeometry::current();
+    check_direct_geometry(geometry)?;
     let (file, created) = open_file(path, flags & libc::O_CREAT != 0)?;
+    #[cfg(target_os = "macos")]
+    enable_direct_io(&file)?;
     let file = if created || flags & libc::O_TRUNC != 0 {
         format_file(file, geometry)?
     } else {
@@ -220,11 +334,10 @@ impl FileState {
         let geometry = self.geometry;
         self.pending.iter().try_for_each(|(&index, data)| {
             let offset = geometry.data_offset + (index * geometry.page_size) as u64;
-            self.file.write_all_at(data, offset)
+            write_file_at(&self.file, data, offset)
         })?;
         if self.meta_dirty {
-            self.file
-                .write_all_at(&self.programmed, HEADER_BYTES as u64)?;
+            write_file_at(&self.file, &self.programmed, HEADER_BYTES as u64)?;
         }
         self.file.sync_data()?;
         self.pending.clear();
@@ -235,14 +348,14 @@ impl FileState {
 
 fn read_bytes_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut data = vec![0u8; len];
-    file.read_exact_at(&mut data, offset)?;
+    read_file_at(file, &mut data, offset)?;
     Ok(data)
 }
 
 /// Read one stored page without moving the shared file cursor.
 fn read_at(state: &FileState, index: usize, data: &mut [u8]) -> io::Result<()> {
     let offset = state.geometry.data_offset + (index * state.geometry.page_size) as u64;
-    state.file.read_exact_at(data, offset)
+    read_file_at(&state.file, data, offset)
 }
 
 /// Persistent file-backed flash device.
