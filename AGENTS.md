@@ -6,12 +6,13 @@ files (nearest file wins).
 
 ## Project
 
-A page-mapping NAND flash translation layer for Linux userspace, written in
-Rust. The five device backends (ramdisk by default, file, zoned, bluedbm and
-raspberry) are Rust behind cargo features, and the `nbd` feature builds
-`nbd-ftl.rs`, an NBD block device front end over the page FTL. The C surface is
-the headers in `include/`, which declare the C ABI `libftl_rust.a` exports. How
-the layers and the garbage collector fit together is in
+A NAND flash translation layer for Linux userspace, written in Rust, with
+page-mapping and block-mapping FTL modules. The five device backends (ramdisk
+by default, file, zoned, bluedbm and raspberry) are Rust behind cargo features,
+and the `nbd` feature builds `nbd-ftl.rs`, an NBD block device front end over
+the page FTL. The C surface is the headers in `include/`, which declare the C
+ABI `libftl_rust.a` exports. How the layers, the page journal and collector,
+and the block merge path fit together is in
 [docs/architecture.md](docs/architecture.md), and the boundary a C or C++
 consumer sees is in [docs/c-abi.md](docs/c-abi.md).
 
@@ -90,6 +91,11 @@ Rust follows a functional-first style:
   and state mutation, and keep functions deterministic.
 - Write expressions. Return values from `if/else` and `match` instead of
   declaring mutable variables for conditional branches.
+
+Name with the domain's own vocabulary. Use the concrete words of the FTL model
+(`page`, `block`, `journal`, `checkpoint`, `segment`) and avoid generic fillers
+such as `Slot`, `Item`, `Entry` or `Manager` when a specific word exists. A
+generic term earns its place only where the code is genuinely generic.
 
 No semicolons and no em dashes in prose, comments or commit messages. Run the
 `humanizer` skill over the prose you write before committing it: commit

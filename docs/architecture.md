@@ -5,11 +5,13 @@ are Rust items or C headers in the repository.
 
 ## 1. What the library is
 
-The library is a page-mapping NAND flash translation layer for Linux
-userspace. A caller hands it a byte offset and a length. The FTL splits that
-into page-sized requests, maps each logical page number to a physical page
-address through the L2P table, and drives the selected device backend one
-NAND operation at a time.
+The library is a NAND flash translation layer for Linux userspace with page
+and block mapping modules. A caller hands it a byte offset and a length. The
+page module splits that into page-sized requests, maps each logical page
+number to a physical page address through the L2P table, and drives the
+selected device backend one NAND operation at a time. The block module maps
+logical blocks to segments and appends page updates to per-LBN log blocks
+until a synchronous merge.
 
 Three facts explain most of the code:
 
@@ -37,6 +39,7 @@ flowchart TD
     flash["flash.rs<br/>FlashHandle without unsafe"]
     ftl["ftl/page/interface.rs<br/>impl Ftl for PageFtlHandle"]
     page["ftl/page/<br/>PageFtl, PageRequest, core, read, write, gc, map"]
+    block["ftl/block/<br/>block map, log blocks, merge, journal"]
     device["device/mod.rs<br/>Device, Board, DeviceBackend"]
     backends["ramdisk, file, bluedbm, zone, raspberry"]
 
@@ -48,7 +51,9 @@ flowchart TD
     ffi_flash --> flash
     flash -->|"Ftl trait"| ftl
     ftl --> page
+    ftl --> block
     page -->|"Device trait"| device
+    block -->|"Device trait"| device
     device -->|"DeviceBackend trait"| backends
 ```
 
@@ -60,8 +65,10 @@ flowchart TD
 ABI entry points and layouts.
 
 `src/module.rs` keeps a native table of factories of type
-`fn(u64) -> Result<Box<dyn Ftl>, c_int>`. The table currently contains the page
-FTL factory `ftl::page::interface::init_module`.
+`fn(u64) -> Result<Box<dyn Ftl>, c_int>`. The table contains the page FTL
+factory `ftl::page::interface::init_module` and the block FTL factory
+`ftl::block::interface::init_module`. Both use the shared device selection in
+`ftl::page::interface::device_from_flags`.
 
 `src/ftl/mod.rs` defines the `Ftl` trait, the contract every FTL policy
 implements. It covers `open`, `write`, `read`, `ioctl`, `close`, `flush`,
@@ -82,7 +89,9 @@ lock.
 `src/ftl/page/mod.rs` defines the `PageFtl` structure, constants and
 `PageRequest`. Its fields are the L2P table, segments, allocation cursor,
 collector queue, reserved segment count, journal state and the
-`OnceCell<Device>` installed once during construction.
+`OnceCell<Device>` installed once during construction. `src/ftl/block/mod.rs`
+defines `BlockFtl`, its block map, log blocks, segment roles, reserved segment
+count and journal state.
 
 `src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
 owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`
@@ -93,10 +102,13 @@ than carrying a raw C pointer.
 
 `page::core` owns lifecycle, journal recovery, request dispatch and the
 device flush operation. `page::read`, `page::write`, `page::gc` and `page::map`
-implement the data paths and segment collection. `journal` owns the on-device
-record framing, checkpoint slots, replay and compaction. The collector thread
-holds a clone of the shared `Arc<Mutex<PageFtl>>` state and the stop flag,
-sleeps between passes and locks the state mutex for each pass.
+implement the data paths and segment collection. `page::journal` owns the page
+on-device record framing, checkpoint slots, replay and compaction. The
+collector thread holds a clone of the shared `Arc<Mutex<PageFtl>>` state and
+the stop flag, sleeps between passes and locks the state mutex for each pass.
+`ftl::block` owns lifecycle, mapping, log blocks, synchronous merge, trim and
+its own on-device journal. The block module has no background thread and
+implements `Ftl` directly.
 
 ### 2.3 Device layer
 
@@ -138,13 +150,15 @@ between layers.
 - `PageFtlHandle` owns `Arc<Mutex<PageFtl>>` and the collector stop flag. The
   collector locks the same mutex for one pass. `Ftl::close` sets the flag, takes
   and joins the collector handle, then runs `page::core::close_with_status`.
+- `BlockFtl` owns `Device` directly and has no collector. Its `open` recovers
+  the on-device checkpoint and journal. Its `close` compacts a dirty journal.
 - The BlueDBM backend keeps its erase counters in a never-freed allocation
   because libmemio can report an erase completion after close. Page I/O uses a
   `ThreadCompletion` owned by the request and the waiting caller.
-- The page FTL reserves trailing device segments for two alternating
+- The page and block FTLs reserve trailing device segments for two alternating
   checkpoint slots and one journal segment. Recovery reads only the device, so
   no host checkpoint file is used. A `no-journal` build selects the no-op
-  journal module and reserves no segments.
+  journal modules and reserves no segments.
 
 ## 4. C ABI crossings
 
@@ -157,6 +171,7 @@ under `src/`.
 | Flash | `ffi_flash_module_init`, `ffi_flash_module_exit` | `ffi_flash.rs` |
 | Flash layouts | `flash_device`, `flash_operations` | `ffi_flash.rs` |
 | Page command | `PAGE_FTL_IOCTL_TRIM` | `include/page.h` |
+| Block command | `BLOCK_FTL_IOCTL_TRIM` | `include/block.h` |
 
 `include/device.h`, `include/file.h`, the backend headers, the utility headers,
 `include/ftl-config.h`, `include/page.h` module entry points and the old
@@ -179,10 +194,11 @@ Inside the crate the remaining crossings are:
   functions, `FLASH_OPS` and the `shim_*` callbacks convert between C pointers
   and the safe `FlashHandle` interface. `flash_total_size` is a Rust-only
   helper for `nbd-ftl`.
-- `src/ftl/page/interface.rs`: `init_module` selects a concrete backend,
-  wraps the resulting `PageFtl` in `PageFtlHandle`, and returns `Box<dyn Ftl>`.
-  The trait implementation receives slices and `Option<&CStr>`, not C
-  pointers.
+- `src/ftl/page/interface.rs`: `device_from_flags` selects a concrete backend,
+  and `init_module` wraps the resulting `PageFtl` in `PageFtlHandle` as
+  `Box<dyn Ftl>`. `src/ftl/block/interface.rs` builds `BlockFtl` over the same
+  device factory. The trait implementations receive slices and
+  `Option<&CStr>`, not C pointers.
 - `src/device/mod.rs` and the backends: no C symbols. Unsafe blocks are limited
   to the external libzbd, libmemio, libnand and syscall bindings, plus the
   `Send` marker for the raw-handle BlueDBM backend.
@@ -267,8 +283,64 @@ each with its options and geometry.
 drift. Cargo features mirror the `USE_*_DEVICE` Makefile switches.
 `USE_NO_JOURNAL=1` adds the `no-journal` feature for a volatile build without
 journal or checkpoint segments. The geometry constants and page size are
-compile-time values in the Rust crate. Journal layout, records and recovery are
-described in [docs/journal.md](journal.md).
+compile-time values in the Rust crate. Page and block journal layouts, records
+and recovery are described in [docs/journal.md](journal.md).
 
 C consumers link `libftl_rust.a` and use the headers in `include/`. See
 [docs/c-abi.md](c-abi.md) for the exported symbols and layout assertions.
+
+## 9. Block FTL module
+
+`src/ftl/block/` is the second module (`BLOCK_FTL_MODULE = 1`). `BlockFtl`
+keeps `block_map[L]`, `log_of[L]`, `M` log blocks, one `SegmentKind` per user
+segment, a free-segment deque, a quarantine bitmap and the block journal
+state. The physical block is one device segment. The trailing journal and
+checkpoint segments live outside the user segment array.
+
+`core::derive_geometry` computes `M = max(1, N / 8)` log blocks and
+`L = N - M - 1` logical blocks, where `N` is the usable segment count. Logical
+capacity is `L * pages_per_segment * page_size`. `open` rejects zero page
+size or pages per segment, a segment count past the block address field,
+fewer than `M + 2` usable segments, and arithmetic overflow. Quarantined
+segments still count in `N` and stay out of the free list, so later merges can
+return `ENOSPC`.
+
+A lookup checks the LBN's active log block `page_map[offset]` first, then the
+data segment page at `offset`. Unmapped reads zero fill. A partial write
+reads the newest logical page through the same lookup into a reusable worker
+buffer, splices the new bytes and programs the whole page into the LBN's log
+block. A whole-page write programs the caller's bytes directly. Each log
+append records and flushes a page claim, advances `next_page`, programs the
+page, flushes the device and appends a commit record before updating
+`page_map[offset]`.
+
+`merge::merge_lbn` reserves a free segment, copies offsets `0..P` in increasing
+order into the target, then switches `block_map`, clears the log block and
+erases the old data and log segments. A read or program failure erases the
+target and returns it to the free list, or quarantines it if that erase fails.
+An erase failure after the mapping switch quarantines the old segment and is
+returned to the caller. `trim_all` merges every active log block oldest-first,
+continues after a failure and returns the first error. Segment pages are
+always programmed in increasing order within an erase cycle.
+
+The module reserves the trailing `2 * slot_segments + 1` device segments for
+two alternating checkpoint slots and one append-only journal segment. The
+slot size is the smallest that holds the fixed block checkpoint body for the
+geometry. On the default ramdisk this reserves three segments, reducing `M`
+from 8 to 7 and `L` from 55 to 53. The block geometry still splits the usable
+user segments into `M = max(1, N / 8)` log blocks and `L = N - M - 1` logical
+blocks.
+
+Each journal record is one page with a magic, version, sequence number, kind,
+payload length and CRC32 over the record. Records cover log activation, log
+page claim and commit, merge begin and commit, erase completion and
+quarantine. A log page is claimed before it is programmed and committed after
+the device flush. A merge begin reserves and marks the target pending, and a
+merge commit becomes durable only after every target page is flushed. Pending
+segments found during recovery are erased before being released. The block
+checkpoint stores segment kinds, the block map and every log block with a
+CRC32. Two slots alternate by generation, read the body pages before the
+header page, flush each phase and preserve the previous checkpoint until the
+new header is durable. Corrupt durable block state fails `open` instead of
+starting empty. The `no-journal` feature selects the no-op block journal
+entry points and reserves no segments.

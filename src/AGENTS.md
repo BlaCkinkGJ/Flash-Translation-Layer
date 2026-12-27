@@ -13,7 +13,8 @@ Build and test details live in
 
 - `src/lib.rs` is the crate root, built as `staticlib` (what C links) and
   `rlib` (what `tests/` link). Edition 2021. Dependencies: `log`, `env_logger`
-  (wrapped by `src/log.rs`) and `libc` for the C ABI types. `RUST_LOG` filters.
+  (wrapped by `src/log.rs`), `anyhow` for internal error context and `libc`
+  for the C ABI types. `RUST_LOG` filters.
 - `cargo clippy --all-targets -- -D warnings` is a build blocker and is the
   `-Werror` policy now that no C source is compiled here.
 - Every C-visible symbol sits in an `extern "C"` function beside the native code
@@ -66,6 +67,8 @@ Structure](https://kentcdodds.com/blog/newspaper-code-structure).
   `#[allow]` carries a comment naming why. `cognitive_complexity` holds each
   production function at clippy's default threshold of 25 and is relaxed
   under `cfg(test)` because assertion macros count as branches.
+- New and refactored FTL paths return `anyhow::Result`. Convert errors to
+  errno only at the C ABI boundary.
 
 ## Adding a new device backend
 
@@ -73,9 +76,9 @@ Implement it in `src/device/<name>.rs` as a `DeviceBackend`. Add a
 `USE_<NAME>_DEVICE` switch, a backend section with geometry in `ftl.yaml`
 (whose rules are `tools/AGENTS.md`, then run `make config`), a `DEVICE_LIBS`
 entry and a cargo feature mirroring the existing ones. Add the `DeviceModule`
-arm and the matching factory arm in `src/ftl/page/interface.rs::init_module`,
-and add a Rust test beside the backend. Backends export no C symbols and need
-no header.
+variant and `from_modnum` arm in `src/device/mod.rs`, the matching build arm in
+`src/ftl/page/interface.rs::device_from_flags`, and a Rust test beside the
+backend. Backends export no C symbols and need no header.
 
 ## Adding a new FTL policy
 
