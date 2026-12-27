@@ -17,7 +17,7 @@ use crate::bits;
 use crate::device::{device_address, DeviceDirection, PADDR_EMPTY};
 use crate::ftl::page;
 use crate::ftl::page::journal;
-use crate::ftl::page::{PageFtl, PageRequest};
+use crate::ftl::page::{segment_of_lpn, PageFtl, PageRequest};
 use crate::{pr_debug, pr_err};
 
 std::thread_local! {
@@ -77,12 +77,19 @@ fn wake_after_allocation(pgftl: &PageFtl, free_before: usize) {
 /// Drop the mapping of `lpn`, unlink it from its segment and queue that
 /// segment for GC once it has no free page left.
 fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
-    let paddr = device_address::from(pgftl.trans_map[lpn]);
-    let segnum = paddr.block() as usize;
+    let segnum = segment_of_lpn(&pgftl.trans_map, lpn).expect("mapped LPN has no segment");
+    let entry = pgftl.lpn_reverse_index.remove(lpn);
+    let lpn_list_index = usize::from(entry.lpn_list_index);
     let segment = &mut pgftl.segments[segnum];
+    debug_assert_eq!(segment.lpn_list.get(lpn_list_index), Some(&lpn));
+    let removed = segment.lpn_list.swap_remove(lpn_list_index);
+    debug_assert_eq!(removed, lpn);
 
-    if let Some(index) = segment.lpn_list.iter().position(|&entry| entry == lpn) {
-        segment.lpn_list.remove(index);
+    if lpn_list_index < segment.lpn_list.len() {
+        let moved_lpn = segment.lpn_list[lpn_list_index];
+        pgftl
+            .lpn_reverse_index
+            .update_lpn_list_index(moved_lpn, lpn_list_index as u16);
     }
     segment.nr_valid_pages.fetch_sub(1, Ordering::SeqCst);
     let nr_free_pages = segment.free_pages();
@@ -113,7 +120,11 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
         pr_debug!("invalidate address: {} => {}", lpn, pgftl.trans_map[lpn]);
     }
 
-    pgftl.segments[paddr.block() as usize].lpn_list.push(lpn);
+    let segment = &mut pgftl.segments[paddr.block() as usize];
+    debug_assert!(segment.lpn_list.len() < usize::from(u16::MAX));
+    let lpn_list_index = segment.lpn_list.len() as u16;
+    segment.lpn_list.push(lpn);
+    pgftl.lpn_reverse_index.insert(lpn, lpn_list_index);
     let _ = page::map::update_map(pgftl, sector, paddr.lpn);
     pr_debug!(
         "new address: {} => {} (seg: {})",
@@ -602,5 +613,95 @@ mod tests {
         assert_eq!(f.free(1), 0);
         assert!(f.gc_bit(0));
         assert_eq!(f.pgftl.trans_map[0], PADDR_EMPTY);
+    }
+
+    #[test]
+    fn invalidate_updates_lpn_list_indices_for_head_middle_and_tail() {
+        let mut f = new_fixture();
+        for lpn in 0..PAGES_PER_SEGMENT {
+            let mut payload = vec![lpn as u8; 8];
+            assert_eq!(
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                8
+            );
+        }
+        assert_eq!(f.pgftl.segments[0].lpn_list, vec![0, 1, 2, 3]);
+        assert_eq!(
+            (0..4)
+                .map(|lpn| {
+                    f.pgftl
+                        .lpn_reverse_index
+                        .locate(lpn)
+                        .map(|entry| entry.lpn_list_index)
+                })
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(2), Some(3)]
+        );
+
+        invalidate(&mut f.pgftl, 0);
+        assert_eq!(f.pgftl.segments[0].lpn_list, vec![3, 1, 2]);
+        assert!(f.pgftl.lpn_reverse_index.locate(0).is_none());
+        assert_eq!(
+            f.pgftl
+                .lpn_reverse_index
+                .locate(3)
+                .map(|entry| entry.lpn_list_index),
+            Some(0)
+        );
+
+        invalidate(&mut f.pgftl, 1);
+        assert_eq!(f.pgftl.segments[0].lpn_list, vec![3, 2]);
+        assert!(f.pgftl.lpn_reverse_index.locate(1).is_none());
+        assert_eq!(
+            f.pgftl
+                .lpn_reverse_index
+                .locate(2)
+                .map(|entry| entry.lpn_list_index),
+            Some(1)
+        );
+
+        invalidate(&mut f.pgftl, 2);
+        assert_eq!(f.pgftl.segments[0].lpn_list, vec![3]);
+        assert!(f.pgftl.lpn_reverse_index.locate(2).is_none());
+        assert_eq!(
+            f.pgftl
+                .lpn_reverse_index
+                .locate(3)
+                .map(|entry| entry.lpn_list_index),
+            Some(0)
+        );
+
+        test_support::assert_lpn_reverse_index_consistent(&f.pgftl);
+    }
+
+    #[test]
+    fn repeated_overwrites_keep_reverse_index_and_counts_consistent() {
+        const SEGMENTS: usize = 4;
+        const PAGES: usize = 8;
+        let mut f = Fixture::new(SEGMENTS, PAGES);
+        let mut payload = [0u8; 8];
+        for round in 0..SEGMENTS * PAGES {
+            payload[0] = round as u8;
+            assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 8);
+            test_support::assert_lpn_reverse_index_consistent(&f.pgftl);
+        }
+
+        for segnum in 0..SEGMENTS {
+            let segment = &f.pgftl.segments[segnum];
+            assert_eq!(segment.lpn_list.len(), f.valid(segnum) as usize);
+            let mapped = f
+                .pgftl
+                .trans_map
+                .iter()
+                .filter(|&&paddr| {
+                    paddr != PADDR_EMPTY && device_address::from(paddr).block() as usize == segnum
+                })
+                .count();
+            assert_eq!(segment.lpn_list.len(), mapped);
+            assert_eq!(
+                segment.nr_valid_pages.load(Ordering::SeqCst) as usize,
+                mapped
+            );
+        }
     }
 }

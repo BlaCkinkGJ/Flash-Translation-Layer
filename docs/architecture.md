@@ -87,11 +87,12 @@ lock.
 ### 2.2 FTL layer
 
 `src/ftl/page/mod.rs` defines the `PageFtl` structure, constants and
-`PageRequest`. Its fields are the L2P table, segments, allocation cursor,
-collector queue, reserved segment count, journal state and the `OnceCell<Device>`
-installed once during construction. `src/ftl/block/mod.rs` defines `BlockFtl`,
-its block map, log blocks, segment roles, reserved segment count and journal
-state.
+`PageRequest`. Its fields are the L2P table, the per-LPN reverse index into
+each segment's `lpn_list`, segments, allocation cursor, collector queue,
+reserved segment count, journal state and the `OnceCell<Device>` installed
+once during construction.
+`src/ftl/block/mod.rs` defines `BlockFtl`, its block map, log blocks, segment
+roles, reserved segment count and journal state.
 
 `src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
 owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`

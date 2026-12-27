@@ -31,6 +31,7 @@ use crate::device::{DeviceDirection, PADDR_EMPTY};
 use crate::ftl::page;
 use crate::ftl::page::cache::PageCache;
 use crate::ftl::page::journal;
+use crate::ftl::page::LpnReverseIndex;
 use crate::ftl::page::{PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_CACHE_PAGES};
 use crate::{pr_debug, pr_err, pr_warn};
 
@@ -116,6 +117,21 @@ fn init_map(pgftl: &mut PageFtl) -> c_int {
     }
     trans_map.resize(entries, PADDR_EMPTY);
     pgftl.trans_map = trans_map;
+
+    0
+}
+
+/// Allocate the per-LPN reverse index with every entry unmapped.
+fn init_lpn_reverse_index(pgftl: &mut PageFtl) -> c_int {
+    let entries = pgftl.map_entries();
+    let pages = pgftl.dev().pages_per_segment();
+    debug_assert!(pages <= usize::from(u16::MAX));
+
+    let Some(reverse_index) = LpnReverseIndex::try_new(entries) else {
+        pr_err!("cannot allocate the memory for the reverse index");
+        return -libc::ENOMEM;
+    };
+    pgftl.lpn_reverse_index = reverse_index;
 
     0
 }
@@ -282,6 +298,10 @@ fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     if err != 0 {
         return err;
     }
+    let err = init_lpn_reverse_index(pgftl);
+    if err != 0 {
+        return err;
+    }
     let err = init_segment(pgftl);
     if err != 0 {
         return err;
@@ -342,9 +362,10 @@ pub(crate) fn close_with_status(pgftl: &mut PageFtl, collector_panicked: bool) -
     // C's `page_ftl_free_segments` and four `free` calls
     // (`ftl/page/page-core.c:382-405`, `:431-450`) become dropping the owned
     // buffers here: segment bitmaps and LPN lists, the segment array, the L2P
-    // table, the GC list and `gc_seg_bits`.
+    // table, the reverse index, the GC list and `gc_seg_bits`.
     pgftl.segments = Vec::new();
     pgftl.trans_map = Vec::new();
+    pgftl.lpn_reverse_index = LpnReverseIndex::default();
     pgftl.gc_list = Vec::new();
     pgftl.gc_seg_bits = Vec::new();
     pgftl.journal = None;
@@ -386,7 +407,7 @@ mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
     use crate::ftl::page::interface::PageFtlHandle;
-    use crate::ftl::page::test_support::{CoreFixture, TestFaults};
+    use crate::ftl::page::test_support::{self, CoreFixture, TestFaults};
     use crate::ftl::Ftl;
     use std::sync::Arc;
 
@@ -449,6 +470,9 @@ mod tests {
             assert_eq!(pgftl.map_entries(), NR_SEGMENTS * PAGES_PER_SEGMENT + 1);
             assert_eq!(pgftl.trans_map[0], PADDR_EMPTY);
             assert_eq!(pgftl.trans_map[pgftl.map_entries() - 1], PADDR_EMPTY);
+            assert_eq!(pgftl.lpn_reverse_index.len(), pgftl.map_entries());
+            assert!((0..pgftl.lpn_reverse_index.len())
+                .all(|lpn| pgftl.lpn_reverse_index.locate(lpn).is_none()));
             assert!(!pgftl.segments.is_empty());
             assert!(!pgftl.gc_seg_bits.is_empty());
             assert!(pgftl.gc_list.is_empty());
@@ -469,6 +493,7 @@ mod tests {
         {
             let pgftl = crate::ftl::lock_recover(&handle.state);
             assert!(pgftl.trans_map.is_empty());
+            assert!(pgftl.lpn_reverse_index.is_empty());
             assert!(pgftl.segments.is_empty());
             assert!(pgftl.gc_seg_bits.is_empty());
             assert!(pgftl.gc_list.is_empty());
@@ -655,6 +680,7 @@ mod tests {
                 assert_eq!(buf, vec![0x40 + lpn as u8; LEN], "the relocated page");
             }
         }
+        test_support::assert_lpn_reverse_index_consistent(pgftl);
     }
 
     #[test]
@@ -704,6 +730,7 @@ mod tests {
         // The erased segment's four pages are back, and the three relocated
         // pages took three of the free tail: 7 + 4 - 3.
         assert_eq!(pgftl.free_pages(), 8);
+        test_support::assert_lpn_reverse_index_consistent(pgftl);
 
         // A failing pass stops the loop. Queue the victim by hand with an LPN
         // the mapping still holds and pin the counters under the threshold so

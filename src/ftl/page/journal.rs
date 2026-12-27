@@ -176,8 +176,9 @@ pub(crate) fn append_erase_done(pgftl: &mut PageFtl, segnum: usize) -> io::Resul
 mod tests {
     use super::*;
     use crate::device::test_flash::{CrashMode, Fault, TestFlash, TestFlashState};
-    use crate::device::{Device, DeviceDirection, DEVICE_PAGE_SIZE};
+    use crate::device::{Device, DeviceDirection, DEVICE_PAGE_SIZE, PADDR_EMPTY};
     use crate::ftl::page;
+    use crate::ftl::page::test_support;
     use crate::ftl::page::PageRequest;
     use core::ffi::c_int;
     use std::sync::{Arc, Mutex};
@@ -371,6 +372,28 @@ mod tests {
         }
         h.close();
         assert_eq!(state.lock().unwrap().double_programs, 0);
+    }
+
+    #[test]
+    fn recovery_rebuilds_lpn_reverse_index() {
+        let state = fresh_state();
+        let mut h = Harness::open_expect(state.clone());
+        for lpn in 0..4 {
+            h.write_byte(lpn, 0x40 + lpn as u8).unwrap();
+        }
+        h.write_byte(0, 0x50).unwrap();
+        h.abandon();
+
+        let h = Harness::open_expect(state.clone());
+        test_support::assert_lpn_reverse_index_consistent(&h.pgftl);
+        let mapped = h
+            .pgftl
+            .trans_map
+            .iter()
+            .filter(|&&paddr| paddr != PADDR_EMPTY)
+            .count();
+        assert_eq!(mapped, 4);
+        h.close();
     }
 
     #[test]
