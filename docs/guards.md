@@ -214,7 +214,7 @@ real dependency cannot run on every machine.
 | `NandApi` | `src/device/raspberry.rs` | the libnand entry points |
 | `MemioApi` | `src/device/bluedbm.rs` | the libmemio entry points |
 | libmemio symbols | `src/device/bluedbm.rs` | the library in a test build |
-| `TestBackend` and `TestFaults` | `src/ftl/page/test_support.rs` | failing backend |
+| `TestBackend`, `TestFaults` | `src/ftl/page/test_support.rs` | fault backend |
 | `TestFlash` | `src/device/test_flash.rs` | persistent fault backend |
 | `BlockDevice` and `MockFtl` | `nbd-ftl.rs` | NBD FTL flush seam |
 

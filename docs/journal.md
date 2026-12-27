@@ -237,8 +237,8 @@ previously programmed pages.
 | --- | --- |
 | `src/ftl/page/journal.rs` | facade, `JournalState`, shared constants |
 | `src/ftl/page/journal/layout.rs` | slot placement and capacity search |
-| `src/ftl/page/journal/codec.rs` | record and checkpoint encoding and validation |
-| `src/ftl/page/journal/write.rs` | append, checkpoint write and compaction |
-| `src/ftl/page/journal/recovery.rs` | checkpoint selection, replay, state rebuild |
-| `src/ftl/page/journal/storage.rs` | page read, page write, erase and device flush |
+| `src/ftl/page/journal/codec.rs` | record and checkpoint encoding |
+| `src/ftl/page/journal/write.rs` | append and checkpoint compaction |
+| `src/ftl/page/journal/recovery.rs` | checkpoint choice, replay, rebuild |
+| `src/ftl/page/journal/storage.rs` | page I/O, erase and device flush |
 | `src/ftl/page/journal/noop.rs` | no-op entry points for `no-journal` builds |
