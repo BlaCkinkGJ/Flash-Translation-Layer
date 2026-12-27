@@ -91,6 +91,11 @@ Rust follows a functional-first style:
 - Write expressions. Return values from `if/else` and `match` instead of
   declaring mutable variables for conditional branches.
 
+Name with the domain's own vocabulary. Use the concrete words of the FTL model
+(`page`, `block`, `journal`, `checkpoint`, `segment`) and avoid generic fillers
+such as `Slot`, `Item`, `Entry` or `Manager` when a specific word exists. A
+generic term earns its place only where the code is genuinely generic.
+
 No semicolons and no em dashes in prose, comments or commit messages. Run the
 `humanizer` skill over the prose you write before committing it: commit
 messages, issue bodies, pull request descriptions, pull request and issue
