@@ -58,7 +58,7 @@ nbd = []
 # implementation and its geometry arm from `ftl.yaml`.
 # The default build links no device library and uses only the ramdisk.
 bluedbm = []
-file = []
+file = ["dep:roaring"]
 raspberry = []
 zone = []
 
@@ -70,6 +70,9 @@ env_logger = "0.11"
 anyhow = "1"
 # C ABI types, POSIX errors and syscalls used by the device backends.
 libc = "0.2"
+# Compressed bitsets for the file backend programmed and dirty page sets.
+# The default `std` feature provides `serialize_into` and `deserialize_from`.
+roaring = { version = "0.12.0", optional = true }
 
 [target.'cfg(loom)'.dev-dependencies]
 # The concurrency model checker. `make cargo-loom` builds the crate with

@@ -112,11 +112,11 @@ feature is the Rust side of `-DENABLE_LOG_SILENT` and swaps `pr_info!`,
 seed (`benchmark.rs:514-515`). The four backend features select a backend module
 into the tree through `src/device/mod.rs` and the page FTL factory.
 `no-journal` swaps both the page and block journal modules for their no-op
-entry points, and `file`
-adds the persistent file backend. The `nbd` feature only enables the `nbd-ftl`
-binary. File backend direct I/O comes from `backend.file.direct` in `ftl.yaml`,
-not from a cargo feature. It uses `O_DIRECT` on Linux and `F_NOCACHE` on macOS
-when true, and buffered I/O when false.
+entry points, and `file` adds the persistent file backend and its optional
+`roaring` dependency. The `nbd` feature only enables the `nbd-ftl` binary.
+File backend direct I/O comes from `backend.file.direct` in `ftl.yaml`, not
+from a cargo feature. It uses `O_DIRECT` on Linux and `F_NOCACHE` on macOS when
+true, and buffered I/O when false.
 
 ## Makefile switches
 
@@ -230,8 +230,9 @@ the NBD server's `BlockDevice` trait so flush commands and failures can be
 observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
-`Board::badseg_bitmap_len` in `src/device/mod.rs`, the `RESERVED_SEGMENTS`
-constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`, and
+`Board::badseg_bitmap_len` in `src/device/mod.rs`, `FileState::meta_writes` in
+`src/device/file.rs`, the `RESERVED_SEGMENTS` constants in
+`src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`, and
 `total_segments_for_user` in `src/ftl/block/journal/engine.rs` and
 `src/ftl/block/journal/noop.rs` for the block fixture.
 
