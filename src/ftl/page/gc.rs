@@ -15,6 +15,58 @@ use crate::ftl::page::journal;
 use crate::ftl::page::{PageFtl, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
 use crate::{pr_debug, pr_err};
 
+/// Free pages kept for relocation when no other segment can donate space.
+///
+/// One segment is enough for the largest live-page copy: a victim has at most
+/// one segment of live pages. Collection starts before this reserve is crossed
+/// so the copy always has somewhere to write.
+pub(crate) fn relocation_reserve_pages(pgftl: &PageFtl) -> usize {
+    pgftl.dev().pages_per_segment()
+}
+
+/// Whether `free_pages` is at or below the GC trigger watermark.
+pub(crate) fn threshold_reached(pgftl: &PageFtl, free_pages: usize) -> bool {
+    let total_pages = pgftl.user_segments() * pgftl.dev().pages_per_segment();
+    free_pages as f64 <= total_pages as f64 * PAGE_FTL_GC_THRESHOLD
+}
+
+/// Segments one bounded collection pass may erase.
+///
+/// A small geometry still makes progress: a positive ratio always collects at
+/// least one segment, so the collector cannot spin on a non-empty list.
+pub(crate) fn pass_ratio(pgftl: &PageFtl) -> f64 {
+    let nr_segments = pgftl.user_segments().max(1);
+    PAGE_FTL_GC_RATIO.max(1.0 / nr_segments as f64)
+}
+
+/// Whether the least valid queued victim has enough free pages elsewhere for
+/// its live pages to be relocated before the erase.
+pub(crate) fn can_collect(pgftl: &PageFtl) -> bool {
+    let Some(segnum) = pgftl
+        .gc_list
+        .iter()
+        .copied()
+        .min_by_key(|&segnum| pgftl.segments[segnum].nr_valid_pages.load(Ordering::SeqCst))
+    else {
+        return true;
+    };
+    let valid_pages = pgftl.segments[segnum]
+        .nr_valid_pages
+        .load(Ordering::SeqCst)
+        .max(0) as usize;
+    let victim_free_pages = pgftl.segments[segnum].free_pages().max(0) as usize;
+    pgftl.free_pages().saturating_sub(victim_free_pages) >= valid_pages
+}
+
+/// Run one bounded collection pass under the caller's state lock.
+///
+/// # Errors
+/// The dispatch error, unchanged.
+pub(crate) fn run_gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
+    let mut request = PageRequest::erase();
+    gc_from_list(pgftl, &mut request, pass_ratio(pgftl))
+}
+
 /// Sort the GC list, unlink its head and pin the victim's free page count to
 /// zero so the copy cannot allocate back into it.
 fn pick_gc_target(pgftl: &mut PageFtl) -> Option<usize> {
@@ -456,6 +508,28 @@ mod tests {
             &mut still_there,
         );
         assert!(still_there[..LEN].iter().all(|byte| *byte == 0x47));
+    }
+
+    #[test]
+    fn gc_refuses_to_copy_without_relocation_space() {
+        let mut f = Fixture::new(2, PAGES_PER_SEGMENT);
+        f.pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.segments[0]
+            .nr_valid_pages
+            .store(1, Ordering::SeqCst);
+        f.pgftl.segments[0].lpn_list.push(0);
+        f.pgftl.segments[1].nr_free_pages.store(0, Ordering::SeqCst);
+        queue_segment(&mut f, 0);
+
+        let err = do_gc(&mut f.pgftl).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
+        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_head(), f.segment_ptr(0));
+        assert_eq!(f.valid(0), 1);
+        assert_eq!(f.lpn_list_len(0), 1);
+        assert_eq!(f.free(0), 0);
+        assert_eq!(f.free(1), 0);
+        assert!(f.gc_bit(0));
     }
 
     #[test]

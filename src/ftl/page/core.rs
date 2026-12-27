@@ -708,6 +708,9 @@ mod tests {
         for segment in &pgftl.segments[..SEGMENTS] {
             segment.nr_free_pages.store(0, Ordering::SeqCst);
         }
+        // One free page outside the victim satisfies the relocation reserve,
+        // so the pass reaches the copy and fails on the injected read.
+        pgftl.segments[1].nr_free_pages.store(1, Ordering::SeqCst);
         assert!(!f.with_failing_read(|f| gc_thread_iteration(f.pgftl.as_mut())));
 
         // The pass stopped where it failed: the victim was unlinked, its gc
@@ -765,6 +768,95 @@ mod tests {
         faults.fail_flush.store(true, Ordering::SeqCst);
         assert_eq!(handle.flush(), -libc::EIO);
         faults.fail_flush.store(false, Ordering::SeqCst);
+        assert_eq!(handle.close(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "wall-clock collector wakeup deadline")]
+    fn collector_wakes_and_restores_free_pages_above_the_threshold() {
+        const SEGMENTS: usize = 12;
+        const PAGES: usize = 4;
+
+        let fixture = CoreFixture::new(SEGMENTS, PAGES);
+        let (mut handle, _faults) = into_handle(fixture);
+        assert_eq!(handle.open(None, FLAGS), 0);
+
+        {
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
+            for lpn in 0..SEGMENTS * PAGES - 3 * PAGES {
+                let mut payload = vec![0x11u8; LEN];
+                let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
+                assert_eq!(
+                    page::write::write_page_no_collect(&mut pgftl, &mut rq).unwrap(),
+                    LEN
+                );
+            }
+            for lpn in 0..PAGES {
+                let mut payload = vec![0x22u8; LEN];
+                let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
+                assert_eq!(
+                    page::write::write_page_no_collect(&mut pgftl, &mut rq).unwrap(),
+                    LEN
+                );
+            }
+            assert!(page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+            assert!(!pgftl.gc_list.is_empty());
+        }
+
+        // The old collector slept a full second before its first turn. A
+        // wakeable collector restores the watermark well inside that window.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+        let restored = loop {
+            {
+                let pgftl = crate::ftl::lock_recover(&handle.state);
+                if !page::gc::threshold_reached(&pgftl, pgftl.free_pages()) {
+                    break true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(restored, "the collector did not restore free pages");
+
+        {
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(pgftl.gc_list.is_empty());
+            assert_eq!(pgftl.segments[0].free_pages(), PAGES as i32);
+        }
+        assert_eq!(handle.close(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "wall-clock sustained write workload")]
+    fn sustained_writes_cross_the_gc_threshold_without_efault() {
+        const SEGMENTS: usize = 12;
+        const PAGES: usize = 8;
+        const WORKING_SET: usize = (SEGMENTS / 2) * PAGES;
+
+        let fixture = CoreFixture::new(SEGMENTS, PAGES);
+        let (mut handle, _faults) = into_handle(fixture);
+        assert_eq!(handle.open(None, FLAGS), 0);
+
+        let mut payload = vec![0u8; DEVICE_PAGE_SIZE];
+        let started = std::time::Instant::now();
+        let mut writes = 0usize;
+        while started.elapsed() < std::time::Duration::from_millis(1050) || writes < WORKING_SET * 2
+        {
+            let lpn = writes % WORKING_SET;
+            payload[0] = (writes & 0xff) as u8;
+            let ret = Ftl::write(&mut handle, &mut payload, lpn * DEVICE_PAGE_SIZE);
+            assert_eq!(
+                ret, DEVICE_PAGE_SIZE as isize,
+                "write {writes} at lpn {lpn} failed"
+            );
+            writes += 1;
+        }
+        assert!(
+            writes > WORKING_SET * 2,
+            "the workload did not recycle pages across the threshold"
+        );
         assert_eq!(handle.close(), 0);
     }
 

@@ -527,4 +527,76 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
         assert_eq!(f.pgftl.trans_map[0], PADDR_EMPTY);
     }
+
+    #[test]
+    fn write_path_collects_before_free_pages_reach_zero() {
+        const SEGMENTS: usize = 4;
+        const PAGES: usize = 8;
+        const WORKING_SET: usize = 2 * PAGES;
+
+        let mut f = Fixture::new(SEGMENTS, PAGES);
+        for lpn in 0..WORKING_SET {
+            let mut payload = [0x11u8; 16];
+            assert_eq!(
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                16
+            );
+        }
+        for cycle in 0..4 {
+            for lpn in 0..WORKING_SET {
+                let mut payload = [0x22u8; 16];
+                assert_eq!(
+                    test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                    16,
+                    "cycle {cycle} lpn {lpn}"
+                );
+                assert!(
+                    f.pgftl.free_pages() > 0,
+                    "cycle {cycle} lpn {lpn} crossed zero free pages"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_collects_on_demand_when_no_free_page_is_left() {
+        let mut f = new_fixture();
+        f.pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.segments[1].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.gc_list.insert(0, 0);
+        bits::set_bit(&mut f.pgftl.gc_seg_bits, 0);
+
+        let mut payload = [0x5au8; 16];
+        assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 16);
+
+        assert_eq!(f.pgftl.trans_map[0], 0);
+        assert_eq!(f.free(0), PAGES_PER_SEGMENT as i32 - 1);
+        assert_eq!(f.free(1), 0);
+        assert_eq!(f.gc_list_len(), 0);
+        assert!(!f.gc_bit(0));
+    }
+
+    #[test]
+    fn write_fails_at_the_relocation_reserve_without_touching_the_victim() {
+        let mut f = new_fixture();
+        f.pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.segments[0]
+            .nr_valid_pages
+            .store(1, Ordering::SeqCst);
+        f.pgftl.segments[0].lpn_list.push(0);
+        f.pgftl.segments[1].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.gc_list.insert(0, 0);
+        bits::set_bit(&mut f.pgftl.gc_seg_bits, 0);
+
+        let mut payload = [0x5au8; 16];
+        let err = test_support::write_at(&mut f, 0, &mut payload).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
+        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.valid(0), 1);
+        assert_eq!(f.lpn_list_len(0), 1);
+        assert_eq!(f.free(0), 0);
+        assert_eq!(f.free(1), 0);
+        assert!(f.gc_bit(0));
+        assert_eq!(f.pgftl.trans_map[0], PADDR_EMPTY);
+    }
 }
