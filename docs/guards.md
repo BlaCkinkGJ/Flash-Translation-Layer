@@ -230,8 +230,10 @@ the NBD server's `BlockDevice` trait so flush commands and failures can be
 observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
-`Board::badseg_bitmap_len` in `src/device/mod.rs`, the `RESERVED_SEGMENTS`
-constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`, and
+`Board::badseg_bitmap_len` in `src/device/mod.rs`, `PageCache::capacity`,
+`PageCache::len`, `PageCache::is_empty` and `PageCache::buffer_ptr` in
+`src/ftl/page/cache.rs`, the `RESERVED_SEGMENTS` constants in
+`src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`, and
 `total_segments_for_user` in `src/ftl/block/journal/engine.rs` and
 `src/ftl/block/journal/noop.rs` for the block fixture.
 

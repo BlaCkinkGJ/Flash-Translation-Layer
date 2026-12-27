@@ -4,12 +4,13 @@
 //! physical page and hands a whole page to the device: the caller's bytes when
 //! the request covers the page, or a page buffer filled from the previous
 //! mapping and spliced with the caller's bytes for a partial write. It then
-//! updates the L2P table and invalidates the old mapping.
+//! updates the L2P table, refreshes a cached copy of the LPN with the written
+//! page, and invalidates the old mapping.
 //!
-//! A partial write reuses one page buffer per worker thread. The write still
-//! programs a whole physical page because NAND cannot rewrite part of a page.
+//! Partial writes and uncached partial reads reuse one page buffer per worker
+//! thread. The write still programs a whole physical page because NAND cannot
+//! rewrite part of a page.
 
-use core::cell::Cell;
 use core::sync::atomic::Ordering;
 use std::io;
 
@@ -19,22 +20,6 @@ use crate::ftl::page;
 use crate::ftl::page::journal;
 use crate::ftl::page::{PageFtl, PageRequest};
 use crate::{pr_debug, pr_err};
-
-std::thread_local! {
-    /// One page sized buffer per worker, reused by partial writes.
-    static WORKER_PAGE_BUFFER: Cell<Option<Vec<u8>>> = const { Cell::new(None) };
-}
-
-fn take_page_buffer(page_size: usize) -> Vec<u8> {
-    WORKER_PAGE_BUFFER.with(|cell| match cell.take() {
-        Some(buffer) if buffer.len() == page_size => buffer,
-        _ => vec![0u8; page_size],
-    })
-}
-
-fn return_page_buffer(buffer: Vec<u8>) {
-    WORKER_PAGE_BUFFER.with(|cell| cell.set(Some(buffer)));
-}
 
 /// Drop the mapping of `lpn`, unlink it from its segment and queue that
 /// segment for GC once it has no free page left.
@@ -67,7 +52,7 @@ fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io:
     Ok(())
 }
 
-fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
+fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize, page: &[u8]) {
     let lpn = pgftl.lpn(sector);
     if pgftl.trans_map[lpn] != PADDR_EMPTY {
         invalidate(pgftl, lpn);
@@ -76,6 +61,7 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
 
     pgftl.segments[paddr.block() as usize].lpn_list.push(lpn);
     let _ = page::map::update_map(pgftl, sector, paddr.lpn);
+    pgftl.cache.borrow_mut().update(lpn, paddr.lpn, page);
     pr_debug!(
         "new address: {} => {} (seg: {})",
         lpn,
@@ -124,14 +110,14 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<
 
     let uses_page_buffer = !(offset == 0 && write_size == page_size && request.has_data());
     let mut buffer = if uses_page_buffer {
-        take_page_buffer(page_size)
+        page::take_page_buffer(page_size)
     } else {
         Vec::new()
     };
     if uses_page_buffer {
         if pgftl.trans_map[lpn] != PADDR_EMPTY {
             if let Err(err) = read_for_overwrite(pgftl, lpn, &mut buffer) {
-                return_page_buffer(buffer);
+                page::return_page_buffer(buffer);
                 return Err(err);
             }
         } else {
@@ -141,7 +127,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<
 
     let Some(src) = request.data_mut() else {
         if uses_page_buffer {
-            return_page_buffer(buffer);
+            page::return_page_buffer(buffer);
         }
         pr_err!("write data pointer is NULL");
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -151,26 +137,29 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<
     }
     let payload: &[u8] = if uses_page_buffer { &buffer } else { src };
 
-    let result = pgftl.dev_mut().write_page(paddr, payload);
+    let outcome = (|| -> io::Result<()> {
+        pgftl
+            .dev_mut()
+            .write_page(paddr, payload)
+            .inspect_err(|_| pr_err!("device write failed (ppn: {})", paddr))
+            .map(|_| ())?;
+        journal::flush_journal(pgftl)?;
+        journal::append_commit(pgftl, lpn, paddr)
+            .inspect_err(|_| pr_err!("journal commit failed"))?;
+        update_metadata(pgftl, paddr, sector, payload);
+        Ok(())
+    })();
     if uses_page_buffer {
-        return_page_buffer(buffer);
+        page::return_page_buffer(buffer);
     }
-    if let Err(err) = result {
-        pr_err!("device write failed (ppn: {})", paddr);
-        return Err(err);
-    }
-
-    journal::flush_journal(pgftl)?;
-    journal::append_commit(pgftl, lpn, paddr).inspect_err(|_| pr_err!("journal commit failed"))?;
-
-    update_metadata(pgftl, paddr, sector);
-    Ok(write_size)
+    outcome.map(|()| write_size)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
+    use crate::ftl::page::cache::PageCache;
     use crate::ftl::page::test_support::{self, Fixture};
 
     const NR_SEGMENTS: usize = 2;
@@ -199,6 +188,68 @@ mod tests {
         assert!(page[..8].iter().all(|byte| *byte == 0));
         assert_eq!(&page[8..12], &second[..]);
         assert!(page[12..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn overwrite_refreshes_a_cached_page_without_a_device_read() {
+        let mut f = new_fixture();
+        *f.pgftl.cache.borrow_mut() = PageCache::new(4, DEVICE_PAGE_SIZE);
+        let first = vec![0xaau8; 16];
+        let mut payload = first.clone();
+        test_support::write_at(&mut f, 0, &mut payload).unwrap();
+        assert!(f.pgftl.cache.borrow().is_empty());
+
+        let mut whole = vec![0u8; DEVICE_PAGE_SIZE];
+        test_support::read_at(&mut f, 0, &mut whole).unwrap();
+        assert_eq!(f.pgftl.cache.borrow().len(), 1);
+        assert_eq!(&whole[..16], &first[..]);
+
+        let second = [0x11u8, 0x22, 0x33, 0x44];
+        let mut payload = second;
+        test_support::write_at(&mut f, 4, &mut payload).unwrap();
+
+        let mut refreshed = vec![0u8; 16];
+        f.with_failing_read(|f| test_support::read_at(f, 0, &mut refreshed))
+            .expect("cached read hits without the device");
+        assert_eq!(&refreshed[..4], &first[..4]);
+        assert_eq!(&refreshed[4..8], &second[..]);
+        assert_eq!(&refreshed[8..16], &first[8..16]);
+    }
+
+    #[test]
+    fn whole_page_overwrite_refreshes_a_cached_page() {
+        let mut f = new_fixture();
+        *f.pgftl.cache.borrow_mut() = PageCache::new(4, DEVICE_PAGE_SIZE);
+        let mut first = vec![0xaau8; DEVICE_PAGE_SIZE];
+        test_support::write_at(&mut f, 0, &mut first).unwrap();
+
+        let mut whole = vec![0u8; DEVICE_PAGE_SIZE];
+        test_support::read_at(&mut f, 0, &mut whole).unwrap();
+        assert_eq!(f.pgftl.cache.borrow().len(), 1);
+        let old_paddr = f.pgftl.trans_map[0];
+
+        let mut second = vec![0x55u8; DEVICE_PAGE_SIZE];
+        second[DEVICE_PAGE_SIZE - 1] = 0x77;
+        test_support::write_at(&mut f, 0, &mut second).unwrap();
+        assert_ne!(f.pgftl.trans_map[0], old_paddr);
+
+        let mut refreshed = vec![0u8; DEVICE_PAGE_SIZE];
+        f.with_failing_read(|f| test_support::read_at(f, 0, &mut refreshed))
+            .expect("cached read hits without the device");
+        assert_eq!(refreshed, second);
+    }
+
+    #[test]
+    fn write_leaves_an_absent_page_uncached() {
+        let mut f = new_fixture();
+        *f.pgftl.cache.borrow_mut() = PageCache::new(4, DEVICE_PAGE_SIZE);
+        let mut first = vec![0x11u8; 16];
+        test_support::write_at(&mut f, 0, &mut first).unwrap();
+        assert!(f.pgftl.cache.borrow().is_empty());
+
+        let mut second = vec![0x22u8; 16];
+        test_support::write_at(&mut f, 0, &mut second).unwrap();
+        assert!(f.pgftl.cache.borrow().is_empty());
     }
 
     #[test]

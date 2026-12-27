@@ -219,16 +219,20 @@ requests directly to Rust tests are gone. Tests call the native `Ftl`,
 4. `page::read::read_page` resolves the LPN, looks up `trans_map`, rejects an
    out-of-range LPN or page overflow, zero fills an unmapped page, and serves a
    matched clean cache entry without a device read. A miss reads the whole
-   mapped page through `Device::read_page` and fills the cache when its
-   `fill_cache` flag is set.
+   mapped page through `Device::read_page` into the cache page buffer when
+   `fill_cache` is set, copies the requested subrange, and commits the entry
+   only after the device read succeeds.
 5. `Device` calls the boxed backend's `read`, converts a negative result to an
    errno and returns the result to the FTL.
 
-A whole-page read hands the caller's slice directly to the backend. A partial
-read reads the page into a separate page buffer, copies the requested subrange
-and caches the whole page on a miss. The overwrite preparation and GC copy pass
-`fill_cache = false`, so a page about to lose its mapping does not take a cache
-entry. `page::map::update_map` invalidates the changed LPN. Cache capacity is
+A cache hit sets the entry's reference bit. A full cache evicts through a clock
+hand over the page-buffer array, clearing reference bits and reusing the victim
+buffer for the next miss. A whole-page read with the cache disabled hands the
+caller's slice directly to the backend. A partial read that does not fill the
+cache uses a per-worker scratch page instead of allocating one per call. The
+overwrite preparation and GC copy pass `fill_cache = false`, so a page about
+to lose its mapping does not take a cache entry. `page::map::update_map` writes
+the L2P entry, and the write path refreshes any cached copy. Cache capacity is
 `PAGE_FTL_CACHE_PAGES` from `tuning.page.cache_pages`, capped to the user page
 count, and zero disables the cache.
 
@@ -243,8 +247,9 @@ count, and zero disables the cache.
    uses the caller's slice directly.
 4. `Device::write_page` calls the backend and maps a short write to `EIO`.
 5. `update_metadata` invalidates the old mapping, appends the LPN to the new
-   segment list and updates the L2P table through `page::map::update_map`, which
-   also drops any clean cache entry for the LPN.
+   segment list, updates the L2P table through `page::map::update_map`, and
+   refreshes a cached copy of the LPN with the written page and new paddr. An
+   LPN that was not cached stays absent.
 6. The write path appends a claim record before programming the page, flushes
    the journal after the device write, then appends a commit record before
    updating metadata. Recovery treats a claimed page without a commit as
