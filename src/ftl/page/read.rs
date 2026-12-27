@@ -4,7 +4,7 @@
 //! physical address up in the L2P table, serves an unmapped page with zeros and
 //! rejects a read running past the page. A clean cached page is served without
 //! a device read. A miss reads the whole page through the safe device layer
-//! into the cache slot buffer when `fill_cache` is true, or into the caller's
+//! into the cache page buffer when `fill_cache` is true, or into the caller's
 //! buffer or a per-worker scratch page when it is not.
 
 use core::cell::Cell;
@@ -36,7 +36,7 @@ fn return_page_buffer(buffer: Vec<u8>) {
 /// An unmapped logical page is zero filled and never cached. A matched cache
 /// entry serves the requested subrange without a device read. A miss reads the
 /// whole page. When `fill_cache` is true and the cache is enabled, the device
-/// read fills a cache slot buffer that is committed only on success. The
+/// read fills a cache page buffer that is committed only on success. The
 /// overwrite preparation and GC copy pass false so a page about to lose its
 /// mapping does not allocate a cache entry. An uncached whole-page miss lets
 /// the backend fill the caller's buffer directly, and an uncached partial miss

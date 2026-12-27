@@ -10,11 +10,11 @@
 //! path refreshes an existing entry through [`PageCache::update`] once the new
 //! page is durable.
 //!
-//! Replacement is a clock hand over the bounded slot array. A hit sets the
-//! entry's reference bit, and eviction clears reference bits as the hand
-//! passes until it finds an unreferenced slot. [`PageCache::begin_fill`] hands
-//! out the buffer a read miss fills, reusing an existing, evicted, or freed
-//! slot buffer instead of allocating.
+//! Replacement is a clock hand over the bounded page-buffer array. A hit sets
+//! the entry's reference bit, and eviction clears reference bits as the hand
+//! passes until it finds an unreferenced buffer. [`PageCache::begin_fill`]
+//! hands out the buffer a read miss fills, reusing an existing, evicted, or
+//! freed buffer instead of allocating.
 
 use std::collections::HashMap;
 
@@ -23,57 +23,57 @@ use std::collections::HashMap;
 pub struct PageCache {
     capacity: usize,
     page_size: usize,
-    /// Cached pages by LPN.
+    /// Cached page metadata by LPN.
     entries: HashMap<usize, CacheEntry>,
-    /// Bounded slots owning the page buffers.
-    slots: Vec<CacheSlot>,
-    /// Slots not currently assigned to an entry.
-    free_slots: Vec<usize>,
-    /// Clock hand into `slots`.
+    /// Bounded page buffers owned by the cache.
+    buffers: Vec<CacheBuffer>,
+    /// Buffer indices not currently assigned to an entry.
+    free_buffers: Vec<usize>,
+    /// Clock hand into `buffers`.
     hand: usize,
 }
 
 #[derive(Debug)]
 struct CacheEntry {
     paddr: u32,
-    slot: usize,
+    buffer_index: usize,
     referenced: bool,
 }
 
 #[derive(Debug)]
-struct CacheSlot {
+struct CacheBuffer {
     lpn: Option<usize>,
-    buffer: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
-/// A slot buffer reserved for a read miss on one LPN.
+/// A page buffer reserved for a read miss on one LPN.
 ///
 /// The entry stays invisible until [`Fill::commit`]. Dropping the guard
-/// releases the slot without exposing partial data.
+/// releases the buffer without exposing partial data.
 pub struct Fill<'a> {
     cache: &'a mut PageCache,
     lpn: usize,
     paddr: u32,
-    slot: usize,
+    buffer_index: usize,
     committed: bool,
 }
 
 impl Fill<'_> {
     /// The page buffer to read into.
     pub fn buffer(&mut self) -> &mut [u8] {
-        &mut self.cache.slots[self.slot].buffer
+        &mut self.cache.buffers[self.buffer_index].bytes
     }
 
     /// Make the filled buffer visible as the cached copy of `lpn`.
     pub fn commit(mut self) {
         self.committed = true;
-        let slot = self.slot;
-        self.cache.slots[slot].lpn = Some(self.lpn);
+        let buffer_index = self.buffer_index;
+        self.cache.buffers[buffer_index].lpn = Some(self.lpn);
         self.cache.entries.insert(
             self.lpn,
             CacheEntry {
                 paddr: self.paddr,
-                slot,
+                buffer_index,
                 referenced: false,
             },
         );
@@ -83,7 +83,7 @@ impl Fill<'_> {
 impl Drop for Fill<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            self.cache.free_slots.push(self.slot);
+            self.cache.free_buffers.push(self.buffer_index);
         }
     }
 }
@@ -131,7 +131,7 @@ impl PageCache {
     pub fn buffer_ptr(&self, lpn: usize) -> Option<*const u8> {
         self.entries
             .get(&lpn)
-            .map(|entry| self.slots[entry.slot].buffer.as_ptr())
+            .map(|entry| self.buffers[entry.buffer_index].bytes.as_ptr())
     }
 
     /// Drop every cached page and release the buffers, leaving the cache
@@ -143,8 +143,8 @@ impl PageCache {
     /// Drop the cached copy of `lpn`, if any.
     pub fn invalidate(&mut self, lpn: usize) {
         if let Some(entry) = self.entries.remove(&lpn) {
-            self.slots[entry.slot].lpn = None;
-            self.free_slots.push(entry.slot);
+            self.buffers[entry.buffer_index].lpn = None;
+            self.free_buffers.push(entry.buffer_index);
         }
     }
 
@@ -161,8 +161,8 @@ impl PageCache {
 
         let entry = self.entries.get_mut(&lpn)?;
         entry.referenced = true;
-        let slot = entry.slot;
-        Some(self.slots[slot].buffer.as_slice())
+        let buffer_index = entry.buffer_index;
+        Some(self.buffers[buffer_index].bytes.as_slice())
     }
 
     /// Refresh the cached copy of `lpn` with the newly written `page` and
@@ -172,34 +172,34 @@ impl PageCache {
             return;
         }
         if let Some(entry) = self.entries.get_mut(&lpn) {
-            self.slots[entry.slot].buffer.copy_from_slice(page);
+            self.buffers[entry.buffer_index].bytes.copy_from_slice(page);
             entry.paddr = paddr;
         }
     }
 
     /// Reserve a page buffer for reading `lpn` tagged with `paddr`.
     ///
-    /// Reuses the existing slot for `lpn`, a freed slot, an evicted slot, or
-    /// allocates one while the cache is still warming. Returns `None` when the
-    /// cache is disabled.
+    /// Reuses the existing buffer for `lpn`, a freed buffer, an evicted
+    /// buffer, or allocates one while the cache is still warming. Returns
+    /// `None` when the cache is disabled.
     #[must_use]
     pub fn begin_fill(&mut self, lpn: usize, paddr: u32) -> Option<Fill<'_>> {
         if self.capacity == 0 || self.page_size == 0 {
             return None;
         }
         if let Some(entry) = self.entries.remove(&lpn) {
-            self.slots[entry.slot].lpn = None;
-            self.free_slots.push(entry.slot);
+            self.buffers[entry.buffer_index].lpn = None;
+            self.free_buffers.push(entry.buffer_index);
         }
 
-        let slot = if let Some(index) = self.free_slots.pop() {
+        let buffer_index = if let Some(index) = self.free_buffers.pop() {
             index
-        } else if self.slots.len() < self.capacity {
-            self.slots.push(CacheSlot {
+        } else if self.buffers.len() < self.capacity {
+            self.buffers.push(CacheBuffer {
                 lpn: None,
-                buffer: vec![0u8; self.page_size],
+                bytes: vec![0u8; self.page_size],
             });
-            self.slots.len() - 1
+            self.buffers.len() - 1
         } else {
             self.evict_clock()
         };
@@ -207,7 +207,7 @@ impl PageCache {
             cache: self,
             lpn,
             paddr,
-            slot,
+            buffer_index,
             committed: false,
         })
     }
@@ -227,14 +227,14 @@ impl PageCache {
         }
     }
 
-    /// Pick a victim slot with the clock hand, clearing reference bits as the
-    /// hand advances. The caller reuses the returned slot.
+    /// Pick a victim page buffer with the clock hand, clearing reference bits
+    /// as the hand advances. The caller reuses the returned buffer.
     fn evict_clock(&mut self) -> usize {
-        let len = self.slots.len();
+        let len = self.buffers.len();
         for _ in 0..2 * len {
             let index = self.hand;
             self.hand = (index + 1) % len;
-            let Some(lpn) = self.slots[index].lpn else {
+            let Some(lpn) = self.buffers[index].lpn else {
                 continue;
             };
             if let Some(entry) = self.entries.get_mut(&lpn) {
@@ -244,7 +244,7 @@ impl PageCache {
                 }
             }
             self.entries.remove(&lpn);
-            self.slots[index].lpn = None;
+            self.buffers[index].lpn = None;
             return index;
         }
         unreachable!("the clock hand clears every reference bit in one pass")
@@ -368,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn aborted_fill_is_not_visible_and_reuses_the_slot() {
+    fn aborted_fill_is_not_visible_and_reuses_the_buffer() {
         let mut cache = cache(1);
         let first_ptr = {
             let mut fill = cache.begin_fill(0, 10).expect("cache enabled");
@@ -379,7 +379,7 @@ mod tests {
         assert!(cache.is_empty());
         assert_eq!(cache.get(0, 10), None);
 
-        let mut fill = cache.begin_fill(1, 11).expect("slot released");
+        let mut fill = cache.begin_fill(1, 11).expect("buffer released");
         assert_eq!(fill.buffer().as_ptr(), first_ptr);
         fill.buffer().copy_from_slice(&page(4, 8));
         fill.commit();

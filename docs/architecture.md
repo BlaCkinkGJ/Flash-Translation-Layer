@@ -219,20 +219,20 @@ requests directly to Rust tests are gone. Tests call the native `Ftl`,
 4. `page::read::read_page` resolves the LPN, looks up `trans_map`, rejects an
    out-of-range LPN or page overflow, zero fills an unmapped page, and serves a
    matched clean cache entry without a device read. A miss reads the whole
-   mapped page through `Device::read_page` into the cache slot buffer when
+   mapped page through `Device::read_page` into the cache page buffer when
    `fill_cache` is set, copies the requested subrange, and commits the entry
    only after the device read succeeds.
 5. `Device` calls the boxed backend's `read`, converts a negative result to an
    errno and returns the result to the FTL.
 
 A cache hit sets the entry's reference bit. A full cache evicts through a clock
-hand over the slot array, clearing reference bits and reusing the victim buffer
-for the next miss. A whole-page read with the cache disabled hands the caller's
-slice directly to the backend. A partial read that does not fill the cache uses
-a per-worker scratch page instead of allocating one per call. The overwrite
-preparation and GC copy pass `fill_cache = false`, so a page about to lose its
-mapping does not take a cache entry. `page::map::update_map` writes the L2P
-entry, and the write path refreshes any cached copy. Cache capacity is
+hand over the page-buffer array, clearing reference bits and reusing the victim
+buffer for the next miss. A whole-page read with the cache disabled hands the
+caller's slice directly to the backend. A partial read that does not fill the
+cache uses a per-worker scratch page instead of allocating one per call. The
+overwrite preparation and GC copy pass `fill_cache = false`, so a page about
+to lose its mapping does not take a cache entry. `page::map::update_map` writes
+the L2P entry, and the write path refreshes any cached copy. Cache capacity is
 `PAGE_FTL_CACHE_PAGES` from `tuning.page.cache_pages`, capped to the user page
 count, and zero disables the cache.
 
