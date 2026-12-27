@@ -114,6 +114,7 @@ Backends implement `DeviceBackend`:
 
 - `ramdisk` is the default in-memory backend.
 - `file` is enabled by `--features file` and persists pages in a sparse file.
+  `backend.file.direct` in `ftl.yaml` selects direct I/O on Linux and macOS.
 - `bluedbm` is enabled by `--features bluedbm`. It uses an internal
   `ThreadCompletion` around libmemio callbacks.
 - `zone` is enabled by `--features zone` and drives libzbd.

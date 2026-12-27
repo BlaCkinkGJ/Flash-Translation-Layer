@@ -26,6 +26,11 @@ pub const PAGE_FTL_GC_ALL: f64 = 1.0;
 /// Mirrors C's `PAGE_FTL_GC_THRESHOLD`.
 pub const PAGE_FTL_GC_THRESHOLD: f64 = 0.2;
 
+// File backend options.
+/// Whether the file backend uses direct I/O on Linux and macOS.
+/// Comes from `ftl.yaml`'s `backend.file` section.
+pub const FILE_DIRECT: bool = true;
+
 // The device geometry selected by cargo feature.
 
 /// `DEVICE_NR_BUS_BITS`: bus (channel) address bits, from `ftl.yaml`'s
