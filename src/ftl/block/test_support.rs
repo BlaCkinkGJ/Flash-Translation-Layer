@@ -3,8 +3,8 @@
 //! The backend is a small in-memory NAND model. It enforces whole-page
 //! transfers, strictly increasing contiguous page programs per segment
 //! between erases, and injection of an upcoming write or erase failure. The
-//! store survives a clean FTL close and reopen so checkpoint tests read back
-//! the pages the backend actually holds.
+//! store survives an FTL close or simulated crash and reopen so recovery tests
+//! read back the pages the backend actually holds.
 
 use core::ffi::c_int;
 use std::collections::HashMap;
@@ -46,9 +46,14 @@ pub(crate) struct BackendState {
     pages: HashMap<(u32, u32), Vec<u8>>,
     next_page: Vec<u32>,
     pub(crate) writes: usize,
+    pub(crate) meta_writes: usize,
     pub(crate) erases: usize,
+    pub(crate) meta_erases: usize,
     pub(crate) fail_write_in: Option<usize>,
+    pub(crate) fail_meta_write_in: Option<usize>,
     pub(crate) fail_erase_in: Option<usize>,
+    pub(crate) fail_meta_erase_in: Option<usize>,
+    pub(crate) fail_flush_in: Option<usize>,
 }
 
 fn consume_failure(slot: &mut Option<usize>) -> bool {
@@ -68,6 +73,7 @@ fn consume_failure(slot: &mut Option<usize>) -> bool {
 struct TestBackend {
     state: Arc<Mutex<BackendState>>,
     nr_segments: usize,
+    user_segments: usize,
     pages_per_segment: usize,
     page_size: usize,
     bad_segments: Vec<u32>,
@@ -113,13 +119,26 @@ impl DeviceBackend for TestBackend {
         if page != state.next_page[segment as usize] {
             return -(libc::EINVAL as isize);
         }
-        if consume_failure(&mut state.fail_write_in) {
+        let user = (segment as usize) < self.user_segments;
+        let failed = if user {
+            consume_failure(&mut state.fail_write_in)
+        } else {
+            consume_failure(&mut state.fail_meta_write_in)
+        };
+        if failed {
+            let mut torn = data.to_vec();
+            torn[0] ^= 0x80;
+            state.pages.insert(key, torn);
             state.next_page[segment as usize] = page + 1;
             return -(libc::EIO as isize);
         }
         state.pages.insert(key, data.to_vec());
         state.next_page[segment as usize] = page + 1;
-        state.writes += 1;
+        if user {
+            state.writes += 1;
+        } else {
+            state.meta_writes += 1;
+        }
         self.page_size as isize
     }
 
@@ -152,20 +171,39 @@ impl DeviceBackend for TestBackend {
             return -libc::EINVAL;
         }
         let mut state = self.state.lock().unwrap();
-        if consume_failure(&mut state.fail_erase_in) {
+        let user = (segment as usize) < self.user_segments;
+        let failed = if user {
+            consume_failure(&mut state.fail_erase_in)
+        } else {
+            consume_failure(&mut state.fail_meta_erase_in)
+        };
+        if failed {
             return -libc::EIO;
         }
         state
             .pages
             .retain(|(stored_segment, _), _| *stored_segment != segment);
         state.next_page[segment as usize] = 0;
-        state.erases += 1;
+        if user {
+            state.erases += 1;
+        } else {
+            state.meta_erases += 1;
+        }
         0
     }
 
     fn close(&mut self, board: &mut Board) -> c_int {
         board.release_badseg_bitmap();
         0
+    }
+
+    fn flush(&mut self, _board: &Board) -> c_int {
+        let mut state = self.state.lock().unwrap();
+        if consume_failure(&mut state.fail_flush_in) {
+            -libc::EIO
+        } else {
+            0
+        }
     }
 }
 
@@ -182,17 +220,35 @@ impl BlockFixture {
     }
 
     pub(crate) fn with_config(config: TestConfig) -> Self {
+        let total = crate::ftl::block::journal::total_segments_for_user(
+            config.nr_segments,
+            config.pages_per_segment,
+            config.page_size,
+        )
+        .unwrap_or_else(|| config.nr_segments.saturating_add(3));
+        let user_segments = crate::ftl::block::journal::layout_for(
+            total,
+            config.pages_per_segment,
+            config.page_size,
+        )
+        .map_or(config.nr_segments, |layout| layout.user_segments);
         let state = Arc::new(Mutex::new(BackendState {
             pages: HashMap::new(),
-            next_page: vec![0; config.nr_segments],
+            next_page: vec![0; total],
             writes: 0,
+            meta_writes: 0,
             erases: 0,
+            meta_erases: 0,
             fail_write_in: None,
+            fail_meta_write_in: None,
             fail_erase_in: None,
+            fail_meta_erase_in: None,
+            fail_flush_in: None,
         }));
         let backend = TestBackend {
             state: Arc::clone(&state),
-            nr_segments: config.nr_segments,
+            nr_segments: total,
+            user_segments,
             pages_per_segment: config.pages_per_segment,
             page_size: config.page_size,
             bad_segments: config.bad_segments,
@@ -237,6 +293,33 @@ impl BlockFixture {
 
     pub(crate) fn fail_erase_in(&self, calls: usize) {
         self.state.lock().unwrap().fail_erase_in = Some(calls);
+    }
+
+    pub(crate) fn fail_flush_in(&self, calls: usize) {
+        self.state.lock().unwrap().fail_flush_in = Some(calls);
+    }
+
+    #[cfg(not(feature = "no-journal"))]
+    pub(crate) fn fail_meta_write_in(&self, calls: usize) {
+        self.state.lock().unwrap().fail_meta_write_in = Some(calls);
+    }
+
+    #[cfg(not(feature = "no-journal"))]
+    pub(crate) fn meta_writes(&self) -> usize {
+        self.state.lock().unwrap().meta_writes
+    }
+
+    #[cfg(not(feature = "no-journal"))]
+    pub(crate) fn corrupt_byte(&self, segment: u32, page: u32, offset: usize) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state
+            .pages
+            .get_mut(&(segment, page))
+            .map(|data| {
+                data[offset] ^= 0x80;
+                true
+            })
+            .unwrap_or(false)
     }
 
     pub(crate) fn writes(&self) -> usize {

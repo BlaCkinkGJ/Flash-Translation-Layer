@@ -22,10 +22,10 @@ use crate::device::file;
 use crate::device::raspberry;
 #[cfg(feature = "zone")]
 use crate::device::zone;
-use crate::device::{ramdisk, Device, DeviceDirection, DeviceModule};
-use crate::ftl::page_core;
-use crate::ftl::page_gc;
-use crate::ftl::{Ftl, PageFtl, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
+use crate::device::{ramdisk, Device, DeviceBackend, DeviceDirection, DeviceModule};
+use crate::ftl::page;
+use crate::ftl::page::{PageFtl, PageRequest, PAGE_FTL_GC_ALL, PAGE_FTL_IOCTL_TRIM};
+use crate::ftl::Ftl;
 use crate::{pr_debug, pr_err};
 
 /// Shared page FTL ownership used by the production flash handle.
@@ -48,7 +48,13 @@ impl PageFtlHandle {
     }
 }
 
-/// Build the device backend selected by the flag word.
+/// Build a device over `backend`.
+#[must_use]
+fn device_from_backend<B: DeviceBackend + 'static>(backend: B) -> Device {
+    Device::new(backend)
+}
+
+/// Select and build the device backend named by `flags`.
 ///
 /// # Errors
 /// Returns `-EINVAL` for a module number outside [`DeviceModule`] and
@@ -59,11 +65,11 @@ pub(crate) fn device_from_flags(flags: u64) -> Result<Device, c_int> {
         return Err(-libc::EINVAL);
     };
     match module {
-        DeviceModule::Ramdisk => Ok(Device::new(ramdisk::Ramdisk::new())),
+        DeviceModule::Ramdisk => Ok(device_from_backend(ramdisk::Ramdisk::new())),
         DeviceModule::File => {
             #[cfg(feature = "file")]
             {
-                Ok(Device::new(file::FileDevice::new()))
+                Ok(device_from_backend(file::FileDevice::new()))
             }
             #[cfg(not(feature = "file"))]
             {
@@ -74,7 +80,7 @@ pub(crate) fn device_from_flags(flags: u64) -> Result<Device, c_int> {
         DeviceModule::Bluedbm => {
             #[cfg(feature = "bluedbm")]
             {
-                Ok(Device::new(bluedbm::Bluedbm::new()))
+                Ok(device_from_backend(bluedbm::Bluedbm::new()))
             }
             #[cfg(not(feature = "bluedbm"))]
             {
@@ -85,7 +91,7 @@ pub(crate) fn device_from_flags(flags: u64) -> Result<Device, c_int> {
         DeviceModule::Zone => {
             #[cfg(feature = "zone")]
             {
-                Ok(Device::new(zone::ZoneBackend::new()))
+                Ok(device_from_backend(zone::ZoneBackend::new()))
             }
             #[cfg(not(feature = "zone"))]
             {
@@ -96,7 +102,7 @@ pub(crate) fn device_from_flags(flags: u64) -> Result<Device, c_int> {
         DeviceModule::Raspberry => {
             #[cfg(feature = "raspberry")]
             {
-                Ok(Device::new(raspberry::Raspberry::new()?))
+                Ok(device_from_backend(raspberry::Raspberry::new()?))
             }
             #[cfg(not(feature = "raspberry"))]
             {
@@ -110,7 +116,8 @@ pub(crate) fn device_from_flags(flags: u64) -> Result<Device, c_int> {
 /// Create the page FTL the device module number in `flags` selects.
 ///
 /// # Errors
-/// Returns the device backend selection error.
+/// Returns the device selection error or `-ENODEV` when the backend is
+/// disabled.
 pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
     let dev = device_from_flags(flags)?;
     let pgftl = PageFtl::new();
@@ -121,12 +128,12 @@ pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
 impl Ftl for PageFtlHandle {
     fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
         let mut state = crate::ftl::lock_recover(&self.state);
-        let ret = page_core::open_without_collector(&mut state, name, flags);
+        let ret = page::core::open_without_collector(&mut state, name, flags);
         if ret != 0 {
             return ret;
         }
         self.stop.store(false, Ordering::SeqCst);
-        match page_core::spawn_collector(Arc::clone(&self.state), Arc::clone(&self.stop)) {
+        match page::core::spawn_collector(Arc::clone(&self.state), Arc::clone(&self.stop)) {
             Ok(handle) => {
                 state.gc_thread = Some(handle);
                 0
@@ -134,7 +141,7 @@ impl Ftl for PageFtlHandle {
             Err(err) => {
                 pr_err!("garbage collection thread creation failed");
                 let errno = err.raw_os_error().unwrap_or(libc::EAGAIN);
-                let _ = page_core::close_with_status(&mut state, false);
+                let _ = page::core::close_with_status(&mut state, false);
                 -errno
             }
         }
@@ -163,7 +170,12 @@ impl Ftl for PageFtlHandle {
         };
         let panicked = collector.is_some_and(|handle| handle.join().is_err());
         let mut state = crate::ftl::lock_recover(&self.state);
-        page_core::close_with_status(&mut state, panicked)
+        page::core::close_with_status(&mut state, panicked)
+    }
+
+    fn flush(&mut self) -> c_int {
+        let mut state = crate::ftl::lock_recover(&self.state);
+        Ftl::flush(&mut *state)
     }
 
     fn total_size(&self) -> Option<usize> {
@@ -174,7 +186,7 @@ impl Ftl for PageFtlHandle {
 
 impl Ftl for PageFtl {
     fn open(&mut self, name: Option<&CStr>, flags: c_int) -> c_int {
-        page_core::open_without_collector(self, name, flags)
+        page::core::open_without_collector(self, name, flags)
     }
 
     fn write(&mut self, buffer: &mut [u8], offset: usize) -> isize {
@@ -213,7 +225,7 @@ impl Ftl for PageFtl {
                             buffer_offset,
                             remaining
                         );
-                        page_core::submit_request(self, &mut request).map_err(|_| size)?
+                        page::core::submit_request(self, &mut request).map_err(|_| size)?
                     };
                     if write_size as usize != submit_size {
                         pr_err!(
@@ -256,7 +268,7 @@ impl Ftl for PageFtl {
                 (0usize, offset),
                 |(size, sector), data| -> Result<(usize, usize), isize> {
                     let mut request = PageRequest::new(DeviceDirection::Read, sector, data);
-                    crate::ftl::page_read::read_page(self, &mut request)
+                    page::read::read_page(self, &mut request, true)
                         .map(|read_size| (size + read_size, sector + read_size))
                         .map_err(|_| {
                             pr_err!("page FTL submit request failed");
@@ -273,14 +285,18 @@ impl Ftl for PageFtl {
             return -libc::EINVAL;
         }
         let mut device_rq = PageRequest::erase();
-        match page_gc::gc_from_list(self, &mut device_rq, PAGE_FTL_GC_ALL) {
+        match page::gc::gc_from_list(self, &mut device_rq, PAGE_FTL_GC_ALL) {
             Ok(ret) => ret as c_int,
             Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO)),
         }
     }
 
     fn close(&mut self) -> c_int {
-        page_core::close(self)
+        page::core::close(self)
+    }
+
+    fn flush(&mut self) -> c_int {
+        page::core::flush(self)
     }
 
     fn total_size(&self) -> Option<usize> {
@@ -291,7 +307,7 @@ impl Ftl for PageFtl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ftl::test_support::Fixture;
+    use crate::ftl::page::test_support::Fixture;
 
     const FLAGS: c_int = libc::O_CREAT | libc::O_RDWR;
 

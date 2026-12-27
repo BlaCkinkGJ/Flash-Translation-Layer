@@ -1,59 +1,71 @@
-# Source of truth for the page FTL's tuning values and the device geometry.
+# Source of truth for the page FTL's tuning values and per-backend settings.
 #
 # `make config` regenerates `src/ftl_config.rs` from this file.
 # `make check-config` fails when the generated file is stale. It is committed
 # so a plain `cargo build` needs no Python.
 #
-# Grammar: two-space indentation, `key: value`, `#` comments, integers and
-# plain decimals. `tools/gen_config.py` rejects anything else rather than
-# guessing.
+# Grammar: two-space indentation, `key: value`, `#` comments, integers,
+# plain decimals and booleans. `tools/gen_config.py` rejects anything else
+# rather than guessing.
 
 tuning:
-  # Maximum fraction of the segments one GC pass collects.
-  gc_ratio: 0.1
-  # Collect every dirty segment.
-  gc_all: 1.0
-  # GC triggers once the free-page fraction drops below this.
-  gc_threshold: 0.2
+  page:
+    # Maximum number of page buffers kept by the clean page cache.
+    # Zero disables the cache.
+    cache_pages: 1000
+    # Maximum fraction of the segments one GC pass collects.
+    gc_ratio: 0.1
+    # Collect every dirty segment.
+    gc_all: 1.0
+    # GC triggers once the free-page fraction drops below this.
+    gc_threshold: 0.2
 
-geometry:
-  # The default build's ramdisk geometry (1GiB).
-  ramdisk:
-    bus_bits: 2
-    chip_bits: 2
-    page_bits: 7
-    block_bits: 19
-    page_size: 8192
-
+backend:
   # The file-backed persistent device: 64 blocks of 2048 pages (16MiB each)
   # with 8192 byte pages, stored sparsely in a 1GiB file.
   file:
-    bus_bits: 2
-    chip_bits: 2
-    page_bits: 7
-    block_bits: 6
-    page_size: 8192
+    # O_DIRECT on Linux and F_NOCACHE on macOS when true. Set false for
+    # buffered I/O.
+    direct: true
+    geometry:
+      bus_bits: 2
+      chip_bits: 2
+      page_bits: 7
+      block_bits: 6
+      page_size: 8192
+
+  # The default build's ramdisk geometry (1GiB).
+  ramdisk:
+    geometry:
+      bus_bits: 2
+      chip_bits: 2
+      page_bits: 7
+      block_bits: 19
+      page_size: 8192
 
   # The zoned build. A segment is 2^5 pages * 2^3 bus * 2^3 chips.
   zone:
-    bus_bits: 3
-    chip_bits: 3
-    page_bits: 5
-    block_bits: 21
-    page_size: 8192
+    geometry:
+      bus_bits: 3
+      chip_bits: 3
+      page_bits: 5
+      block_bits: 21
+      page_size: 8192
 
   # The bluedbm build.
   bluedbm:
-    bus_bits: 3
-    chip_bits: 3
-    page_bits: 7
-    block_bits: 19
-    page_size: 8192
+    geometry:
+      bus_bits: 3
+      chip_bits: 3
+      page_bits: 7
+      block_bits: 19
+      page_size: 8192
 
   # The raspberry build, one bus, one chip and a 2048 byte page.
   raspberry:
-    bus_bits: 1
-    chip_bits: 1
-    page_bits: 4
-    block_bits: 24
-    page_size: 2048
+    geometry:
+      bus_bits: 1
+      chip_bits: 1
+      page_bits: 4
+      block_bits: 24
+      page_size: 2048

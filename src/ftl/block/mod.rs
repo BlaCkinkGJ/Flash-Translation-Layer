@@ -8,8 +8,9 @@
 //! the crate.
 //!
 //! One log block pool is shared by every LBN. It has
-//! `M = max(1, N / 8)` slots, where `N` is the number of device segments.
-//! The logical capacity is `L = N - M - 1` logical blocks, leaving one segment
+//! `M = max(1, N / 8)` slots, where `N` is the number of usable user
+//! segments after the trailing journal and checkpoint area is reserved. The
+//! logical capacity is `L = N - M - 1` logical blocks, leaving one segment
 //! reserved so a merge target is always available while every log slot is
 //! active. Quarantined segments still count in `N` and stay out of the free
 //! list, so a later merge can return `ENOSPC`.
@@ -28,10 +29,10 @@ use anyhow::Result;
 
 use crate::device::Device;
 
-pub mod checkpoint;
 pub mod core;
 mod device_io;
 pub mod interface;
+pub(crate) mod journal;
 pub mod map;
 pub mod merge;
 pub mod read;
@@ -65,6 +66,8 @@ pub enum SegmentKind {
     Bad,
     /// A segment retired after a failed erase. It stays out of the free list.
     Quarantined,
+    /// A reserved segment waiting for erase completion or merge rollback.
+    Pending,
 }
 
 /// One log block slot. A slot is inactive when `owner == PADDR_EMPTY`.
@@ -115,12 +118,14 @@ pub struct BlockFtl {
     pub next_age: u64,
     /// Logical capacity in bytes, `L * pages_per_segment * page_size`.
     pub capacity: usize,
+    /// Number of trailing device segments reserved for journal and checkpoints.
+    pub(crate) reserved_segments: usize,
+    /// On-device journal cursor and checkpoint slots, or `None` without a journal.
+    pub(crate) journal: Option<journal::JournalState>,
     /// Backing device, installed once for the FTL's whole lifetime.
     pub(crate) dev: OnceCell<Device>,
     /// Flags the device was opened with.
     pub o_flags: c_int,
-    /// Clean-close checkpoint path, or `None` when no usable name was given.
-    pub checkpoint: Option<Box<str>>,
 }
 
 impl BlockFtl {
@@ -138,9 +143,10 @@ impl BlockFtl {
             log_slots: 0,
             next_age: 0,
             capacity: 0,
+            reserved_segments: 0,
+            journal: None,
             dev: OnceCell::new(),
             o_flags: 0,
-            checkpoint: None,
         }
     }
 

@@ -4,7 +4,7 @@ use ::core::cell::Cell;
 use anyhow::Result;
 
 use super::device_io;
-use crate::ftl::block::{map, merge, read, BlockFtl};
+use crate::ftl::block::{journal, map, merge, read, BlockFtl};
 use crate::pr_err;
 
 std::thread_local! {
@@ -64,10 +64,19 @@ fn ensure_log_slot(ftl: &mut BlockFtl, lbn: usize) -> Result<usize> {
         }
         Some(_) => merge::merge_lbn(ftl, lbn).and_then(|()| ensure_log_slot(ftl, lbn)),
         None => match map::free_log_slot(ftl) {
-            Some(slot_index) => map::allocate_segment(ftl).map(|pbn| {
-                map::activate_log_slot(ftl, slot_index, lbn, pbn);
-                slot_index
-            }),
+            Some(slot_index) => {
+                let pbn = map::allocate_segment(ftl)?;
+                match journal::append_log_activate(ftl, lbn, slot_index, pbn) {
+                    Ok(()) => {
+                        map::activate_log_slot(ftl, slot_index, lbn, pbn);
+                        Ok(slot_index)
+                    }
+                    Err(err) => {
+                        map::restore_allocated(ftl, pbn);
+                        Err(err)
+                    }
+                }
+            }
             None => merge::merge_oldest(ftl).and_then(|()| ensure_log_slot(ftl, lbn)),
         },
     }
@@ -81,23 +90,22 @@ fn append_page(ftl: &mut BlockFtl, lbn: usize, offset: usize, data: &[u8]) -> Re
         (slot.pbn, slot.next_page)
     };
 
-    let result = device_io::write_page(ftl, pbn, log_page, data);
-    let slot = &mut ftl.log_blocks[slot_index];
-    slot.next_page = log_page + 1;
-    result
-        .map(|()| {
-            slot.page_map[offset] = log_page;
-        })
-        .inspect_err(|err| {
-            pr_err!(
-                "log page program failed (lbn: {}, segment: {}, page: {}, offset: {}): {:#}",
-                lbn,
-                pbn,
-                log_page,
-                offset,
-                err
-            );
-        })
+    journal::append_log_claim(ftl, lbn, offset, log_page)?;
+    ftl.log_blocks[slot_index].next_page = log_page + 1;
+    device_io::write_page(ftl, pbn, log_page, data).inspect_err(|err| {
+        pr_err!(
+            "log page program failed (lbn: {}, segment: {}, page: {}, offset: {}): {:#}",
+            lbn,
+            pbn,
+            log_page,
+            offset,
+            err
+        );
+    })?;
+    journal::flush_device(ftl)?;
+    journal::append_log_commit(ftl, lbn, offset, log_page)?;
+    ftl.log_blocks[slot_index].page_map[offset] = log_page;
+    Ok(())
 }
 
 /// Read, splice and append one partial page through the worker buffer.

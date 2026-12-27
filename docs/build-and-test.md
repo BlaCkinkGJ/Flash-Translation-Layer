@@ -29,7 +29,10 @@ Each optional backend binds its library by hand, so a consumer of that build
 links it too:
 
 - `USE_FILE_DEVICE=1` is the file-backed persistent device and links no extra
-  library.
+  library. `backend.file.direct: true` in `ftl.yaml` opens it with `O_DIRECT` on
+  Linux and `F_NOCACHE` on macOS, and `false` keeps buffered I/O. Linux
+  filesystems must support direct I/O, and the file page size must be a multiple
+  of 4096 bytes.
 - `USE_ZONE_DEVICE=1` needs
   [libzbd](https://github.com/westerndigitalcorporation/libzbd).
 - `USE_BLUEDBM_DEVICE=1` needs
@@ -87,7 +90,8 @@ unit tests run over the ramdisk and the in-memory fault backend in
 `src/device/test_flash.rs`, which checks every journal, write and GC boundary.
 `tests/block_ftl.rs` drives the block module over the module dispatch path
 against a reference model, and block unit tests in `src/ftl/block/` cover log
-merges, trim, checkpoint validation and injected failures.
+merges, trim, on-device journal recovery, checkpoint validation and injected
+failures.
 The feature-gated file backend adds `cargo test --features file` coverage for
 its own persistence and for Page FTL journal and checkpoint recovery over the
 file. `tests/power_loss.rs` keeps
@@ -101,7 +105,7 @@ compiles a consumer against the installed headers with
 `make cargo-loom` puts Loom in place of the thread scheduler and explores the
 interleavings of `completion::finish` and `completion::wait`, where a lost
 wakeup would hang rather than fail. `make cargo-miri` runs the page and block
-FTL paths (read, write, GC, merge, map, core, interface and checkpoint) and the
+FTL paths (read, write, GC, merge, map, core, interface and journal) and the
 CRC32 and bit helpers under Miri with Tree Borrows, which is what checks that
 a buffer tag never outlives the borrow it came from. The `device::` tests are
 not in the loop. The `nbd` CI job runs the `nbd-ftl` unit tests and attaches

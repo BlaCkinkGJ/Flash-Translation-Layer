@@ -3,9 +3,9 @@
 use std::io;
 
 use crate::device::device_address;
-use crate::ftl::PageFtl;
+use crate::ftl::page::PageFtl;
 
-/// State type kept for the shared [`crate::ftl::PageFtl`] layout.
+/// State type kept for the shared [`crate::ftl::page::PageFtl`] layout.
 pub(crate) struct JournalState {
     pub(crate) dirty: bool,
     pub(crate) broken: bool,

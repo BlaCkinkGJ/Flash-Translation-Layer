@@ -36,6 +36,25 @@ fn setup_full_log_over_data(fixture: &mut BlockFixture) {
 }
 
 #[test]
+fn flush_reaches_the_backend_and_marks_a_failed_journal_broken() {
+    let mut fixture = BlockFixture::new(64, 2);
+    assert_eq!(fixture.open(None), 0);
+    assert_eq!(Ftl::flush(&mut fixture.ftl), 0);
+
+    fixture.fail_flush_in(0);
+    assert_eq!(Ftl::flush(&mut fixture.ftl), -libc::EIO);
+
+    #[cfg(not(feature = "no-journal"))]
+    {
+        let error = fixture.write_at(0, &page(1)).unwrap_err();
+        assert_eq!(errno(&error), Some(libc::EIO));
+    }
+
+    #[cfg(feature = "no-journal")]
+    assert_eq!(fixture.write_at(0, &page(1)).unwrap(), PAGE);
+}
+
+#[test]
 fn open_derives_the_space_split_and_closes_cleanly() {
     let mut fixture = BlockFixture::new(64, 2);
     assert_eq!(fixture.open(None), 0);
@@ -488,4 +507,151 @@ fn module_factory_rejects_unknown_device_modules() {
         Some(-libc::EINVAL)
     );
     assert_eq!(module::init(-1, 0).err(), Some(-libc::EINVAL));
+}
+
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn clean_close_checkpoint_reopen_preserves_data_log_and_quarantine() {
+    let mut fixture = BlockFixture::new(8, 2);
+    assert_eq!(fixture.open(None), 0);
+    setup_full_log_over_data(&mut fixture);
+    let old_data = fixture.ftl.block_map[0];
+    fixture.fail_erase_in(0);
+    assert!(fixture.write_at(0, &page(0xE1)).is_err());
+    assert_eq!(
+        fixture.ftl.segments[old_data as usize],
+        SegmentKind::Quarantined
+    );
+    fixture
+        .write_at(fixture.ftl.segment_size(), &page(0xF1))
+        .unwrap();
+
+    assert_eq!(fixture.close(), 0);
+    assert_eq!(fixture.open(None), 0);
+    assert_eq!(
+        fixture.ftl.segments[old_data as usize],
+        SegmentKind::Quarantined
+    );
+    assert!(bits::get_bit(&fixture.ftl.quarantine, old_data as u64));
+    assert_eq!(read_page(&mut fixture, 0, 0), page(0xC1));
+    assert_eq!(read_page(&mut fixture, 0, 1), page(0xD1));
+    let lbn1_base = fixture.ftl.segment_size();
+    let mut buffer = vec![0u8; PAGE];
+    assert_eq!(fixture.read_at(lbn1_base, &mut buffer).unwrap(), PAGE);
+    assert_eq!(buffer, page(0xF1));
+}
+
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn unclean_reopen_recovers_acknowledged_log_and_merge_updates() {
+    let mut fixture = BlockFixture::new(8, 3);
+    assert_eq!(fixture.open(None), 0);
+    let block = fixture.ftl.segment_size();
+    fixture.write_at(0, &page(0xA1)).unwrap();
+    fixture.write_at(block, &page(0xB1)).unwrap();
+    fixture.write_at(0, &page(0xC1)).unwrap();
+    fixture.write_at(block, &page(0xD1)).unwrap();
+
+    assert_eq!(fixture.open(None), 0);
+    let mut first = vec![0u8; PAGE];
+    let mut second = vec![0u8; PAGE];
+    assert_eq!(fixture.read_at(0, &mut first).unwrap(), PAGE);
+    assert_eq!(fixture.read_at(block, &mut second).unwrap(), PAGE);
+    assert_eq!(first, page(0xC1));
+    assert_eq!(second, page(0xD1));
+    assert!(fixture
+        .ftl
+        .journal
+        .as_ref()
+        .is_some_and(|journal| journal.dirty));
+    assert!(fixture.meta_writes() > 0);
+}
+
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn unclean_reopen_after_failed_log_program_skips_the_claimed_page() {
+    let mut fixture = BlockFixture::new(4, 3);
+    assert_eq!(fixture.open(None), 0);
+    fixture.write_at(0, &page(0xA1)).unwrap();
+    fixture.fail_write_in(0);
+    assert_eq!(
+        errno(&fixture.write_at(0, &page(0xB1)).unwrap_err()),
+        Some(libc::EIO)
+    );
+    let slot = fixture.ftl.log_of[0] as usize;
+    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
+
+    assert_eq!(fixture.open(None), 0);
+    let slot = fixture.ftl.log_of[0] as usize;
+    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
+    assert_eq!(read_page(&mut fixture, 0, 0), page(0xA1));
+    fixture.write_at(0, &page(0xC1)).unwrap();
+    assert_eq!(fixture.ftl.log_blocks[slot].page_map[0], 2);
+    assert_eq!(read_page(&mut fixture, 0, 0), page(0xC1));
+}
+
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn corrupt_checkpoint_fails_open_instead_of_starting_empty() {
+    let mut fixture = BlockFixture::new(8, 2);
+    assert_eq!(fixture.open(None), 0);
+    fixture.write_at(0, &page(0xA1)).unwrap();
+    let total = fixture.ftl.dev().nr_segments();
+    let pages = fixture.ftl.pages_per_segment();
+    let page_size = fixture.ftl.page_size();
+    let layout = crate::ftl::block::journal::layout_for(total, pages, page_size).unwrap();
+    let user = layout.user_segments;
+    let log_slots = (user / 8).max(1);
+    let logical = user - log_slots - 1;
+    let body_len = user + logical * 4 + log_slots * (20 + pages * 4);
+    let header_page = body_len.div_ceil(page_size);
+    assert_eq!(fixture.close(), 0);
+    layout.checkpoint_slots.iter().for_each(|&slot| {
+        assert!(fixture.corrupt_byte(slot as u32, header_page as u32, 8));
+    });
+    assert_ne!(fixture.open(None), 0);
+}
+
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn corrupt_journal_with_later_valid_records_fails_open() {
+    let mut fixture = BlockFixture::new(4, 4);
+    assert_eq!(fixture.open(None), 0);
+    fixture.write_at(0, &page(0xA1)).unwrap();
+    let total = fixture.ftl.dev().nr_segments();
+    let layout = crate::ftl::block::journal::layout_for(
+        total,
+        fixture.ftl.pages_per_segment(),
+        fixture.ftl.page_size(),
+    )
+    .unwrap();
+    assert!(fixture.corrupt_byte(layout.journal_segment as u32, 0, 0));
+    assert_ne!(fixture.open(None), 0);
+}
+
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn crash_after_merge_begin_rolls_back_target_and_keeps_log_data() {
+    let mut fixture = BlockFixture::new(8, 8);
+    assert_eq!(fixture.open(None), 0);
+    fixture.write_at(0, &page(0xA1)).unwrap();
+    fixture.fail_meta_write_in(1);
+    let err = fixture.trim().unwrap_err();
+    assert_eq!(errno(&err), Some(libc::EIO));
+    assert!(fixture
+        .ftl
+        .journal
+        .as_ref()
+        .is_some_and(|journal| journal.broken));
+    assert!(fixture.ftl.segments.contains(&SegmentKind::Pending));
+
+    assert_eq!(fixture.open(None), 0);
+    assert!(fixture
+        .ftl
+        .segments
+        .iter()
+        .all(|&kind| kind != SegmentKind::Pending));
+    assert_eq!(read_page(&mut fixture, 0, 0), page(0xA1));
+    fixture.write_at(0, &page(0xB1)).unwrap();
+    assert_eq!(read_page(&mut fixture, 0, 0), page(0xB1));
 }

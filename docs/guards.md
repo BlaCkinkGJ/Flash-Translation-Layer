@@ -110,9 +110,12 @@ feature is the Rust side of `-DENABLE_LOG_SILENT` and swaps `pr_info!`,
 (`.github/workflows/build.yml:78-79`). `legacy-random` drops the `getentropy`
 seed (`benchmark.rs:514-515`). The four backend features select a backend module
 into the tree through `src/device/mod.rs` and the page FTL factory.
-`no-journal` swaps the journal module for its no-op entry points, and `file`
+`no-journal` swaps both the page and block journal modules for their no-op
+entry points, and `file`
 adds the persistent file backend. The `nbd` feature only enables the `nbd-ftl`
-binary.
+binary. File backend direct I/O comes from `backend.file.direct` in `ftl.yaml`,
+not from a cargo feature. It uses `O_DIRECT` on Linux and `F_NOCACHE` on macOS
+when true, and buffered I/O when false.
 
 ## Makefile switches
 
@@ -212,24 +215,27 @@ real dependency cannot run on every machine.
 | `NandApi` | `src/device/raspberry.rs` | the libnand entry points |
 | `MemioApi` | `src/device/bluedbm.rs` | the libmemio entry points |
 | libmemio symbols | `src/device/bluedbm.rs` | the library in a test build |
-| `TestBackend`, `TestFaults` | `src/ftl/page/test_support.rs` | faults |
+| `TestBackend`, `TestFaults` | `src/ftl/page/test_support.rs` | fault backend |
 | `BlockFixture` | `src/ftl/block/test_support.rs` | ordered backend |
 | `TestFlash` | `src/device/test_flash.rs` | persistent fault backend |
+| `BlockDevice` and `MockFtl` | `nbd-ftl.rs` | NBD FTL flush seam |
 
 `module_init_with` takes its table as a parameter, so the shipped table and a
 mock table run the same code. `NandApi` and `MemioApi` are structs of function
 pointers filled from the real symbols in `system` and from fakes in
-`fake_api`. `TestBackend` wraps a real ramdisk and injects read, erase, open
-and short-write failures for the page FTL tests.
+`fake_api`. `TestBackend` wraps a real ramdisk and injects read, erase, open,
+short-write and flush failures for the page FTL tests. `MockFtl` implements
+the NBD server's `BlockDevice` trait so flush commands and failures can be
+observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
 `Board::badseg_bitmap_len` in `src/device/mod.rs`, and the `RESERVED_SEGMENTS`
-constants in `src/ftl/journal.rs` and `src/ftl/journal/noop.rs`.
+constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`.
 
-`page_core::open_without_collector` is the safe setup entry point. The
+`page::core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then
 spawns the collector. Tests that drive internals directly call it without a
-background thread (`src/ftl/page/page_core.rs`).
+background thread (`src/ftl/page/core.rs`).
 
 These compile only with `cargo test`, and the `#[cfg(test)]` attribute is what
 keeps a fake out of the release archive. Verified by `make test` and, for the

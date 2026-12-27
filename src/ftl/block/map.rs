@@ -18,6 +18,20 @@ pub(crate) fn allocate_segment(ftl: &mut BlockFtl) -> Result<u32> {
     })
 }
 
+/// Put a freshly popped segment back at the front after a failed reservation.
+pub(crate) fn restore_allocated(ftl: &mut BlockFtl, segment: u32) {
+    ftl.free_segments.push_front(segment);
+}
+
+/// Mark a reserved segment pending until its erase completes or rolls back.
+pub(crate) fn mark_pending(ftl: &mut BlockFtl, segment: u32) {
+    let Some(kind) = ftl.segments.get_mut(segment as usize) else {
+        pr_err!("cannot mark out-of-range segment {} pending", segment);
+        return;
+    };
+    *kind = crate::ftl::block::SegmentKind::Pending;
+}
+
 /// Return an erased segment to the free list.
 pub(crate) fn release_segment(ftl: &mut BlockFtl, segment: u32) {
     let Some(kind) = ftl.segments.get_mut(segment as usize) else {
@@ -29,7 +43,7 @@ pub(crate) fn release_segment(ftl: &mut BlockFtl, segment: u32) {
 }
 
 /// Retire a segment after an erase failure. It stays out of the free list and
-/// is recorded in the checkpoint's quarantine bitmap.
+/// is recorded in the checkpoint state.
 pub(crate) fn quarantine_segment(ftl: &mut BlockFtl, segment: u32) {
     let Some(kind) = ftl.segments.get_mut(segment as usize) else {
         pr_err!("cannot quarantine out-of-range segment {}", segment);

@@ -4,7 +4,8 @@ use std::io;
 
 use crate::bits;
 use crate::device::PADDR_EMPTY;
-use crate::ftl::{page_core, PageFtl};
+use crate::ftl::page;
+use crate::ftl::page::PageFtl;
 
 use super::codec::{self, CheckpointBody, CheckpointHeader, ParseRecordError, RecordPayload};
 use super::layout::{self, Layout};
@@ -358,7 +359,7 @@ impl RecoveryState {
             .iter()
             .enumerate()
             .for_each(|(segnum, &used_slots)| {
-                page_core::segment_data_init(pgftl, segnum);
+                page::core::segment_data_init(pgftl, segnum);
                 let segment = &mut pgftl.segments[segnum];
                 segment
                     .nr_free_pages

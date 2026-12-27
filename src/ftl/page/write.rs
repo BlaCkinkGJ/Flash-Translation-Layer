@@ -15,10 +15,9 @@ use std::io;
 
 use crate::bits;
 use crate::device::{device_address, DeviceDirection, PADDR_EMPTY};
-use crate::ftl::journal;
-use crate::ftl::page_map;
-use crate::ftl::page_read;
-use crate::ftl::{PageFtl, PageRequest};
+use crate::ftl::page;
+use crate::ftl::page::journal;
+use crate::ftl::page::{PageFtl, PageRequest};
 use crate::{pr_debug, pr_err};
 
 std::thread_local! {
@@ -61,7 +60,7 @@ fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
 fn read_for_overwrite(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
     let mut read_request = PageRequest::new(DeviceDirection::Read, lpn * page_size, buffer);
-    if page_read::read_page(pgftl, &mut read_request).is_err() {
+    if page::read::read_page(pgftl, &mut read_request, false).is_err() {
         pr_err!("previous buffer read failed");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
@@ -76,7 +75,7 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
     }
 
     pgftl.segments[paddr.block() as usize].lpn_list.push(lpn);
-    let _ = page_map::update_map(pgftl, sector, paddr.lpn);
+    let _ = page::map::update_map(pgftl, sector, paddr.lpn);
     pr_debug!(
         "new address: {} => {} (seg: {})",
         lpn,
@@ -116,7 +115,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
 
-    let Some(paddr) = page_map::get_free_page(pgftl) else {
+    let Some(paddr) = page::map::get_free_page(pgftl) else {
         pr_err!("cannot allocate the valid page from device");
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     };
@@ -172,7 +171,7 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<
 mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
-    use crate::ftl::test_support::{self, Fixture};
+    use crate::ftl::page::test_support::{self, Fixture};
 
     const NR_SEGMENTS: usize = 2;
     const PAGES_PER_SEGMENT: usize = 4;

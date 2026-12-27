@@ -47,6 +47,8 @@ pub struct flash_operations {
     pub ioctl: Option<unsafe extern "C" fn(*mut flash_device, c_uint) -> c_int>,
     /// Close the submodule, C's `close`.
     pub close: Option<unsafe extern "C" fn(*mut flash_device) -> c_int>,
+    /// Flush pending writes, C's `flush`.
+    pub flush: Option<unsafe extern "C" fn(*mut flash_device) -> c_int>,
 }
 
 /// C-visible operations table installed on every live flash handle.
@@ -56,6 +58,7 @@ static FLASH_OPS: flash_operations = flash_operations {
     read: Some(shim_read),
     ioctl: Some(shim_ioctl),
     close: Some(shim_close),
+    flush: Some(shim_flush),
 };
 
 /// Allocation handed to C: the C layout first, then the native handle.
@@ -219,6 +222,14 @@ unsafe extern "C" fn shim_close(flash: *mut flash_device) -> c_int {
         .unwrap_or(-libc::EINVAL)
 }
 
+/// C's `flush` callback.
+unsafe extern "C" fn shim_flush(flash: *mut flash_device) -> c_int {
+    // SAFETY: the callback receives a live flash pointer from C.
+    unsafe { raw_flash(flash) }
+        .map(|ffi| ffi.handle.flush())
+        .unwrap_or(-libc::EINVAL)
+}
+
 /// Query the backing device size of a live flash handle.
 ///
 /// # Safety
@@ -298,6 +309,10 @@ mod tests {
             0
         }
 
+        fn flush(&mut self) -> c_int {
+            0
+        }
+
         fn total_size(&self) -> Option<usize> {
             Some(4096)
         }
@@ -315,7 +330,8 @@ mod tests {
         assert_eq!(mem::offset_of!(flash_operations, read), 2 * ptr);
         assert_eq!(mem::offset_of!(flash_operations, ioctl), 3 * ptr);
         assert_eq!(mem::offset_of!(flash_operations, close), 4 * ptr);
-        assert_eq!(mem::size_of::<flash_operations>(), 5 * ptr);
+        assert_eq!(mem::offset_of!(flash_operations, flush), 5 * ptr);
+        assert_eq!(mem::size_of::<flash_operations>(), 6 * ptr);
     }
 
     #[test]
@@ -372,6 +388,8 @@ mod tests {
         assert_eq!(unsafe { (ops.ioctl.unwrap())(flash, 0) }, 0);
         // SAFETY: `flash` is live and `close` is the installed shim.
         assert_eq!(unsafe { (ops.close.unwrap())(flash) }, 0);
+        // SAFETY: `flash` is live and `flush` is the installed shim.
+        assert_eq!(unsafe { (ops.flush.unwrap())(flash) }, 0);
         // SAFETY: `flash` is the live handle from `wrap`.
         assert_eq!(unsafe { ffi_flash_module_exit(flash) }, 0);
     }
@@ -397,6 +415,11 @@ mod tests {
         assert_eq!(
             unsafe { (ops.write.unwrap())(flash, buf.as_mut_ptr().cast(), 8, -1) },
             -(libc::EINVAL as isize)
+        );
+        // SAFETY: a NULL handle is rejected before any dereference.
+        assert_eq!(
+            unsafe { (ops.flush.unwrap())(ptr::null_mut()) },
+            -libc::EINVAL
         );
         // SAFETY: `flash` is the live handle from `wrap`.
         assert_eq!(unsafe { ffi_flash_module_exit(flash) }, 0);

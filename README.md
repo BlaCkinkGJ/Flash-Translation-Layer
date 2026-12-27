@@ -58,7 +58,7 @@ flowchart TB
 | --- | --- |
 | `src/` | Rust crate: device layer, five backends, page and block FTLs |
 | `include/` | C ABI headers |
-| `ftl.yaml` | GC tuning and per-backend geometry |
+| `ftl.yaml` | Page FTL tuning and per-backend settings |
 | `tools/` | generator from `ftl.yaml` and its tests |
 | `tests/`, `example/` | cargo integration test and `rw_example` |
 | `benchmark.rs`, `integration-test.rs` | cargo bins at the crate root |
@@ -85,7 +85,7 @@ says what each enables, and
 [docs/build-and-test.md](docs/build-and-test.md) lists each backend's library
 requirement.
 
-`ftl.yaml` is the source of truth for GC tuning and backend geometry.
+`ftl.yaml` is the source of truth for page FTL tuning and per-backend settings.
 `make config` regenerates `src/ftl_config.rs`, and `make check-config` fails
 on drift. Do not edit the generated file by hand.
 

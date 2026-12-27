@@ -6,9 +6,9 @@
 //! file's: `alloc_bitmap`, `init_segment`, `init_map`, the GC thread's
 //! `gc_thread_iteration` turn and `gc_pass` body. C's
 //! `page_ftl_segment_data_init` lives here as [`segment_data_init`], which
-//! [`crate::ftl::page_gc`] calls. `page_ftl_free_segments` and
+//! [`crate::ftl::page::gc`] calls. `page_ftl_free_segments` and
 //! `page_ftl_init_bus_lock` have no port: the buffers are owned here and the
-//! lock array is deleted (see the deviations in [`crate::ftl`]).
+//! lock array is deleted (see the deviations in [`crate::ftl::page`]).
 //!
 //! `open_without_collector` recovers the newest on-device checkpoint and journal through the
 //! journal module, and `close_with_status` compacts the journal into a new checkpoint
@@ -27,11 +27,13 @@ use crate::bits;
 #[cfg(test)]
 use crate::device::device_address;
 use crate::device::{DeviceDirection, PADDR_EMPTY};
-use crate::ftl::journal;
-use crate::ftl::page_gc;
-use crate::ftl::page_read;
-use crate::ftl::page_write;
-use crate::ftl::{PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+use crate::ftl::page;
+use crate::ftl::page::cache::PageCache;
+use crate::ftl::page::journal;
+use crate::ftl::page::{
+    PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_RATIO,
+    PAGE_FTL_GC_THRESHOLD,
+};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// C's `req.tv_sec = 1` (`ftl/page/page-core.c:35`), the pause between two GC
@@ -136,10 +138,12 @@ fn init_map(pgftl: &mut PageFtl) -> c_int {
 pub fn submit_request(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<isize> {
     match request.direction() {
         Some(DeviceDirection::Write) => {
-            page_write::write_page(pgftl, request).map(|len| len as isize)
+            page::write::write_page(pgftl, request).map(|len| len as isize)
         }
-        Some(DeviceDirection::Read) => page_read::read_page(pgftl, request).map(|len| len as isize),
-        Some(DeviceDirection::Erase) => page_gc::do_gc(pgftl).map(|()| 0),
+        Some(DeviceDirection::Read) => {
+            page::read::read_page(pgftl, request, true).map(|len| len as isize)
+        }
+        Some(DeviceDirection::Erase) => page::gc::do_gc(pgftl).map(|()| 0),
         None => {
             pr_err!("invalid flag detected");
             Err(io::Error::from_raw_os_error(libc::EINVAL))
@@ -159,7 +163,7 @@ fn gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
     }
 
     let mut request = PageRequest::erase();
-    page_gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
+    page::gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
 }
 
 /// One turn of C's GC thread loop after the sleep (`ftl/page/page-core.c:55-70`):
@@ -271,6 +275,9 @@ fn open_setup(pgftl: &mut PageFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     pgftl.gc_seg_bits = gc_seg_bits;
 
     pgftl.o_flags = flags;
+    let cache_pages = PAGE_FTL_CACHE_PAGES.min(pgftl.map_entries().saturating_sub(1));
+    *pgftl.cache.borrow_mut() = PageCache::new(cache_pages, pgftl.dev().page_size());
+
     match journal::recover(pgftl) {
         Ok(state) => {
             pgftl.journal = state;
@@ -321,6 +328,7 @@ pub(crate) fn close_with_status(pgftl: &mut PageFtl, collector_panicked: bool) -
     pgftl.gc_seg_bits = Vec::new();
     pgftl.journal = None;
     pgftl.reserved_segments = 0;
+    pgftl.cache.borrow_mut().clear();
 
     if pgftl.has_device() {
         return pgftl.dev_mut().close();
@@ -333,12 +341,31 @@ pub(crate) fn close(pgftl: &mut PageFtl) -> c_int {
     close_with_status(pgftl, false)
 }
 
+/// Flush pending writes to the device backend.
+///
+/// With an attached journal this uses the same failure handling as the data
+/// paths: a failed device flush marks the journal broken. Without one, such
+/// as under the `no-journal` feature or a directly built test FTL, it calls
+/// the backend flush directly so pending writes become durable.
+#[must_use]
+pub fn flush(pgftl: &mut PageFtl) -> c_int {
+    if !pgftl.has_device() {
+        return -libc::ENODEV;
+    }
+    let result = if pgftl.journal.is_some() {
+        journal::flush_journal(pgftl)
+    } else {
+        pgftl.dev_mut().flush()
+    };
+    result.map_or_else(|err| -(err.raw_os_error().unwrap_or(libc::EIO)), |()| 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
-    use crate::ftl::page_interface::PageFtlHandle;
-    use crate::ftl::test_support::{CoreFixture, TestFaults};
+    use crate::ftl::page::interface::PageFtlHandle;
+    use crate::ftl::page::test_support::{CoreFixture, TestFaults};
     use crate::ftl::Ftl;
     use std::sync::Arc;
 
@@ -406,6 +433,11 @@ mod tests {
             assert!(pgftl.gc_list.is_empty());
             assert_eq!(pgftl.alloc_segnum, 0);
             assert_eq!(pgftl.o_flags, FLAGS);
+            assert_eq!(
+                pgftl.cache.borrow().capacity(),
+                PAGE_FTL_CACHE_PAGES.min(NR_SEGMENTS * PAGES_PER_SEGMENT)
+            );
+            assert!(pgftl.cache.borrow().is_empty());
             assert!(pgftl.gc_thread.is_some(), "the GC thread is running");
         }
         assert!(!handle.stop.load(Ordering::SeqCst));
@@ -419,6 +451,8 @@ mod tests {
             assert!(pgftl.segments.is_empty());
             assert!(pgftl.gc_seg_bits.is_empty());
             assert!(pgftl.gc_list.is_empty());
+            assert!(pgftl.cache.borrow().is_empty());
+            assert_eq!(pgftl.cache.borrow().capacity(), 0);
             assert!(pgftl.gc_thread.is_none());
 
             // The device is closed too: the ramdisk released its bitmap.
@@ -693,6 +727,29 @@ mod tests {
         assert_eq!(close(f.pgftl.as_mut()), 0);
         assert!(f.pgftl.gc_list.is_empty());
         assert!(f.pgftl.segments.is_empty());
+    }
+
+    #[test]
+    fn flush_reports_device_failure_and_marks_the_journal_broken() {
+        let mut f = opened_fixture();
+        assert_eq!(flush(f.pgftl.as_mut()), 0);
+
+        f.faults.fail_flush.store(true, Ordering::SeqCst);
+        assert_eq!(flush(f.pgftl.as_mut()), -libc::EIO);
+        if let Some(journal) = f.pgftl.journal.as_ref() {
+            assert!(journal.broken, "a failed flush marks the journal broken");
+        }
+        f.faults.fail_flush.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn handle_flush_dispatches_to_the_ftl() {
+        let (mut handle, faults) = opened_handle();
+        assert_eq!(handle.flush(), 0);
+        faults.fail_flush.store(true, Ordering::SeqCst);
+        assert_eq!(handle.flush(), -libc::EIO);
+        faults.fail_flush.store(false, Ordering::SeqCst);
+        assert_eq!(handle.close(), 0);
     }
 
     #[test]

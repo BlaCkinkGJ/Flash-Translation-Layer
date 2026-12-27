@@ -59,6 +59,9 @@ const NBD_FLAG_HAS_FLAGS: u64 = 1 << 0;
 const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 const NBD_FLAG_SEND_FUA: u64 = 1 << 3;
 
+/// Force unit access in the upper half of an NBD request type word.
+const NBD_CMD_FLAG_FUA: u32 = 1 << 16;
+
 /// NBD ioctl numbers from `linux/nbd.h`.
 const NBD_SET_SOCK: c_ulong = 0xab00;
 const NBD_SET_BLKSIZE: c_ulong = 0xab01;
@@ -105,7 +108,24 @@ impl Ftl {
             .ok_or(libc::EIO)?;
         Ok(Self { flash, size })
     }
+}
 
+/// Operations the NBD server needs from the opened FTL.
+trait BlockDevice {
+    /// Whether `[offset, offset + len)` lies inside the device.
+    fn range_valid(&self, offset: u64, len: u64) -> bool;
+
+    /// Fill `buffer` from the FTL at `offset`.
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), i32>;
+
+    /// Write `buffer` to the FTL at `offset`.
+    fn write_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), i32>;
+
+    /// Flush pending writes through the FTL.
+    fn flush(&self) -> Result<(), i32>;
+}
+
+impl BlockDevice for Ftl {
     /// Whether `[offset, offset + len)` lies inside the file.
     fn range_valid(&self, offset: u64, len: u64) -> bool {
         offset.checked_add(len).is_some_and(|end| end <= self.size)
@@ -149,6 +169,14 @@ impl Ftl {
             return Err(libc::EIO);
         }
         Ok(())
+    }
+
+    /// Flush pending writes through the FTL.
+    fn flush(&self) -> Result<(), i32> {
+        match self.flash.flush() {
+            0 => Ok(()),
+            ret => Err(ftl_errno(ret as ssize_t)),
+        }
     }
 }
 
@@ -274,6 +302,7 @@ fn ioctl_nbd(fd: c_int, request: c_ulong, arg: c_ulong) -> io::Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 struct Request {
     command: u32,
+    fua: bool,
     handle: u64,
     offset: u64,
     len: u32,
@@ -291,6 +320,7 @@ fn parse_request(raw: &[u8; REQUEST_BYTES]) -> io::Result<Request> {
     let kind = u32::from_be_bytes(raw[4..8].try_into().expect("4 bytes"));
     Ok(Request {
         command: kind & 0xffff,
+        fua: kind & NBD_CMD_FLAG_FUA != 0,
         handle: u64::from_be_bytes(raw[8..16].try_into().expect("8 bytes")),
         offset: u64::from_be_bytes(raw[16..24].try_into().expect("8 bytes")),
         len: u32::from_be_bytes(raw[24..28].try_into().expect("4 bytes")),
@@ -310,7 +340,7 @@ fn reply_header(handle: u64, error: u32) -> [u8; REPLY_BYTES] {
 #[cfg(test)]
 fn request_header(request: &Request) -> [u8; REQUEST_BYTES] {
     let mut raw = [0u8; REQUEST_BYTES];
-    let kind = request.command & 0xffff;
+    let kind = (request.command & 0xffff) | if request.fua { NBD_CMD_FLAG_FUA } else { 0 };
     raw[0..4].copy_from_slice(&REQUEST_MAGIC.to_be_bytes());
     raw[4..8].copy_from_slice(&kind.to_be_bytes());
     raw[8..16].copy_from_slice(&request.handle.to_be_bytes());
@@ -357,7 +387,7 @@ fn write_reply(
 }
 
 /// Accept commands from the kernel until EOF, disconnect or a stop signal.
-fn serve(ftl: &Ftl, stream: &mut UnixStream) -> io::Result<()> {
+fn serve(ftl: &impl BlockDevice, stream: &mut UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     let mut raw = [0u8; REQUEST_BYTES];
     let mut buffer = Vec::new();
@@ -398,12 +428,22 @@ fn serve(ftl: &Ftl, stream: &mut UnixStream) -> io::Result<()> {
                 if !read_full(stream, &mut buffer, false)? {
                     return Ok(());
                 }
-                match ftl.write_at(request.offset, &mut buffer) {
+                let result = ftl.write_at(request.offset, &mut buffer).and_then(|()| {
+                    if request.fua {
+                        ftl.flush()
+                    } else {
+                        Ok(())
+                    }
+                });
+                match result {
                     Ok(()) => write_reply(stream, request.handle, 0, None)?,
                     Err(errno) => write_reply(stream, request.handle, errno as u32, None)?,
                 }
             }
-            NBD_CMD_FLUSH => write_reply(stream, request.handle, 0, None)?,
+            NBD_CMD_FLUSH => match ftl.flush() {
+                Ok(()) => write_reply(stream, request.handle, 0, None)?,
+                Err(errno) => write_reply(stream, request.handle, errno as u32, None)?,
+            },
             NBD_CMD_TRIM | NBD_CMD_WRITE_ZEROES => {
                 write_reply(stream, request.handle, libc::EOPNOTSUPP as u32, None)?
             }
@@ -558,6 +598,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicI32, AtomicUsize};
+    use std::sync::Arc;
 
     fn parse_ok(args: &[&str]) -> Invocation {
         parse_args(args.iter().map(OsString::from)).expect("valid arguments")
@@ -632,6 +674,7 @@ mod tests {
     fn send_request(stream: &mut UnixStream, command: u32, handle: u64, offset: u64, len: u32) {
         let raw = request_header(&Request {
             command,
+            fua: false,
             handle,
             offset,
             len,
@@ -716,16 +759,117 @@ mod tests {
 
         let valid = request_header(&Request {
             command: NBD_CMD_READ,
+            fua: false,
             handle: 1,
             offset: 0,
             len: 0,
         });
         assert_eq!(parse_request(&valid).unwrap().command, NBD_CMD_READ);
+        let fua = request_header(&Request {
+            command: NBD_CMD_WRITE,
+            fua: true,
+            handle: 2,
+            offset: 0,
+            len: 4,
+        });
+        assert!(parse_request(&fua).unwrap().fua);
         let mut bad = valid;
         bad[0] ^= 0xff;
         assert!(parse_request(&bad).is_err());
 
         send_request(&mut client_sock, NBD_CMD_DISC, 16, 0, 0);
+        drop(client_sock);
+        server
+            .join()
+            .expect("server thread")
+            .expect("server result");
+    }
+
+    struct MockFtl {
+        size: u64,
+        writes: AtomicUsize,
+        flushes: AtomicUsize,
+        flush_error: AtomicI32,
+    }
+
+    impl MockFtl {
+        fn new(size: u64) -> Self {
+            Self {
+                size,
+                writes: AtomicUsize::new(0),
+                flushes: AtomicUsize::new(0),
+                flush_error: AtomicI32::new(0),
+            }
+        }
+    }
+
+    impl BlockDevice for MockFtl {
+        fn range_valid(&self, offset: u64, len: u64) -> bool {
+            offset.checked_add(len).is_some_and(|end| end <= self.size)
+        }
+
+        fn read_at(&self, _offset: u64, buffer: &mut [u8]) -> Result<(), i32> {
+            buffer.fill(0);
+            Ok(())
+        }
+
+        fn write_at(&self, _offset: u64, _buffer: &mut [u8]) -> Result<(), i32> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn flush(&self) -> Result<(), i32> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            match self.flush_error.load(Ordering::SeqCst) {
+                0 => Ok(()),
+                errno => Err(errno),
+            }
+        }
+    }
+
+    #[test]
+    fn flush_reaches_the_ftl_and_failures_become_replies() {
+        let ftl = Arc::new(MockFtl::new(4096));
+        let (server_sock, mut client_sock) = UnixStream::pair().expect("socket pair");
+        let server_ftl = Arc::clone(&ftl);
+        let server = thread::spawn(move || {
+            let mut server_sock = server_sock;
+            serve(&*server_ftl, &mut server_sock)
+        });
+
+        send_request(&mut client_sock, NBD_CMD_FLUSH, 1, 0, 0);
+        assert_eq!(read_reply(&mut client_sock), (0, 1));
+        assert_eq!(ftl.flushes.load(Ordering::SeqCst), 1);
+
+        ftl.flush_error.store(libc::EIO, Ordering::SeqCst);
+        send_request(&mut client_sock, NBD_CMD_FLUSH, 2, 0, 0);
+        assert_eq!(
+            read_reply(&mut client_sock),
+            (libc::EIO as u32, 2),
+            "a failed FTL flush is reported through the NBD error field"
+        );
+        assert_eq!(ftl.flushes.load(Ordering::SeqCst), 2);
+
+        ftl.flush_error.store(0, Ordering::SeqCst);
+        send_request(&mut client_sock, NBD_CMD_WRITE, 3, 0, 4);
+        client_sock.write_all(&[0u8; 4]).expect("write payload");
+        assert_eq!(read_reply(&mut client_sock), (0, 3));
+        assert_eq!(ftl.flushes.load(Ordering::SeqCst), 2);
+
+        let fua = request_header(&Request {
+            command: NBD_CMD_WRITE,
+            fua: true,
+            handle: 4,
+            offset: 0,
+            len: 4,
+        });
+        client_sock.write_all(&fua).expect("FUA request header");
+        client_sock.write_all(&[0u8; 4]).expect("FUA payload");
+        assert_eq!(read_reply(&mut client_sock), (0, 4));
+        assert_eq!(ftl.flushes.load(Ordering::SeqCst), 3);
+        assert_eq!(ftl.writes.load(Ordering::SeqCst), 2);
+
+        send_request(&mut client_sock, NBD_CMD_DISC, 5, 0, 0);
         drop(client_sock);
         server
             .join()

@@ -324,9 +324,9 @@ cargo-loom:
 # Tree Borrows, while the other modules run here. Requires `rustup +nightly
 # component add miri` and one `cargo +nightly miri setup`.
 MIRI_FLAGS = -Zmiri-disable-isolation -Zmiri-tree-borrows
-MIRI_MODULES = ftl::page::page_read ftl::page::page_write ftl::page::page_gc \
-	ftl::page::page_map ftl::page::page_core ftl::page::page_interface \
-	ftl::tests ftl::block::core ftl::block::checkpoint ftl::block::tests \
+MIRI_MODULES = ftl::page::read ftl::page::write ftl::page::gc ftl::page::map \
+	ftl::page::core ftl::page::interface ftl::tests \
+	ftl::block::core ftl::block::tests \
 	crc32::tests bits::tests
 cargo-miri:
 	for module in $(MIRI_MODULES); do \

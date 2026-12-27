@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 
 use super::{device_io, read};
 use crate::device::PADDR_EMPTY;
-use crate::ftl::block::{map, os_error, BlockFtl, SegmentKind};
+use crate::ftl::block::{journal, map, os_error, BlockFtl, SegmentKind};
 use crate::{pr_debug, pr_err};
 
 /// Merge every active log block in oldest-first order.
@@ -56,6 +56,11 @@ pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> Result<()> {
 
     let target = map::allocate_segment(ftl)?;
     debug_assert_eq!(ftl.segments[target as usize], SegmentKind::Free);
+    if let Err(err) = journal::append_merge_begin(ftl, lbn, target) {
+        map::restore_allocated(ftl, target);
+        return Err(err);
+    }
+    map::mark_pending(ftl, target);
     let old_data = ftl.block_map[lbn];
     let old_log = ftl.log_blocks[slot_index].pbn;
     let pages = ftl.pages_per_segment();
@@ -63,16 +68,30 @@ pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> Result<()> {
     debug_assert_ne!(old_data, target);
     debug_assert_ne!(old_log, target);
 
-    (0..pages)
-        .try_fold(vec![0u8; page_size], |page, offset| {
-            copy_merge_page(ftl, lbn, target, offset, page)
-        })
-        .inspect_err(|_| rollback_target(ftl, target))?;
+    let copied = (0..pages).try_fold(vec![0u8; page_size], |page, offset| {
+        copy_merge_page(ftl, lbn, target, offset, page)
+    });
+    if let Err(err) = copied {
+        rollback_target(ftl, target);
+        return Err(err);
+    }
+    if let Err(err) = journal::flush_device(ftl) {
+        rollback_target(ftl, target);
+        return Err(err);
+    }
+    if let Err(err) = journal::append_merge_commit(ftl, lbn, target) {
+        rollback_target(ftl, target);
+        return Err(err);
+    }
 
     ftl.block_map[lbn] = target;
     ftl.segments[target as usize] = SegmentKind::Data;
     ftl.log_of[lbn] = PADDR_EMPTY;
     map::deactivate_log_slot(ftl, slot_index);
+    if old_data != PADDR_EMPTY {
+        ftl.segments[old_data as usize] = SegmentKind::Pending;
+    }
+    ftl.segments[old_log as usize] = SegmentKind::Pending;
     pr_debug!(
         "merged log block (lbn: {}, old data: {}, old log: {}, new data: {})",
         lbn,
@@ -103,14 +122,31 @@ pub(crate) fn merge_oldest(ftl: &mut BlockFtl) -> Result<()> {
 
 /// Erase a merge target that never became live.
 fn rollback_target(ftl: &mut BlockFtl, target: u32) {
-    match device_io::erase_segment(ftl, target) {
-        Ok(()) => map::release_segment(ftl, target),
+    let erased = device_io::erase_segment(ftl, target).and_then(|()| journal::flush_device(ftl));
+    match erased {
+        Ok(()) => match journal::append_erase_done(ftl, target) {
+            Ok(()) => map::release_segment(ftl, target),
+            Err(err) => {
+                pr_err!(
+                    "merge rollback completion cannot be journaled (segment: {}, err: {:#})",
+                    target,
+                    err
+                );
+            }
+        },
         Err(err) => {
             pr_err!(
                 "merge target segment {} cannot be erased after rollback ({:#})",
                 target,
                 err
             );
+            if let Err(record_err) = journal::append_quarantine(ftl, target) {
+                pr_err!(
+                    "merge rollback quarantine cannot be journaled (segment: {}, err: {:#})",
+                    target,
+                    record_err
+                );
+            }
             map::quarantine_segment(ftl, target);
             map::warn_quarantined(target);
         }
@@ -155,10 +191,22 @@ fn erase_old_segment(
     segment: u32,
 ) -> Option<anyhow::Error> {
     match device_io::erase_segment(ftl, segment) {
-        Ok(()) => {
-            map::release_segment(ftl, segment);
-            None
-        }
+        Ok(()) => match journal::flush_device(ftl)
+            .and_then(|()| journal::append_erase_done(ftl, segment))
+        {
+            Ok(()) => {
+                map::release_segment(ftl, segment);
+                None
+            }
+            Err(err) => {
+                pr_err!(
+                    "merge erase completion cannot be journaled (segment: {}, err: {:#})",
+                    segment,
+                    err
+                );
+                Some(err)
+            }
+        },
         Err(err) => {
             pr_err!(
                 "merge erase failed (lbn: {}, segment: {}, new data: {}): {:#}",
@@ -167,6 +215,13 @@ fn erase_old_segment(
                 target,
                 err
             );
+            if let Err(record_err) = journal::append_quarantine(ftl, segment) {
+                pr_err!(
+                    "merge quarantine cannot be journaled (segment: {}, err: {:#})",
+                    segment,
+                    record_err
+                );
+            }
             map::quarantine_segment(ftl, segment);
             map::warn_quarantined(segment);
             Some(err)

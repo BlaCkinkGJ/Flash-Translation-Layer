@@ -8,6 +8,7 @@ use ::core::ffi::{c_int, c_uint};
 use std::ffi::CStr;
 
 use crate::ftl::block::{core, errno, merge, read, write, BlockFtl, BLOCK_FTL_IOCTL_TRIM};
+use crate::ftl::page::interface::device_from_flags;
 use crate::ftl::Ftl;
 use crate::pr_err;
 
@@ -16,7 +17,7 @@ use crate::pr_err;
 /// # Errors
 /// Returns the device backend selection error.
 pub(crate) fn init_module(flags: u64) -> Result<Box<dyn Ftl>, c_int> {
-    let dev = crate::ftl::page::page_interface::device_from_flags(flags)?;
+    let dev = device_from_flags(flags)?;
     let ftl = BlockFtl::new();
     ftl.install_device(dev);
     Ok(Box::new(ftl))
@@ -61,6 +62,10 @@ impl Ftl for BlockFtl {
 
     fn close(&mut self) -> c_int {
         core::close(self)
+    }
+
+    fn flush(&mut self) -> c_int {
+        core::flush(self)
     }
 
     fn total_size(&self) -> Option<usize> {

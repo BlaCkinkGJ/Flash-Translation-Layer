@@ -20,7 +20,7 @@ pub(crate) type SubmoduleInitFn = fn(u64) -> Result<Box<dyn Ftl>, c_int>;
 
 /// Native module table, indexed by `modnum`.
 static SUBMODULE_INIT: [Option<SubmoduleInitFn>; MODULE_COUNT] = [
-    Some(crate::ftl::page::page_interface::init_module),
+    Some(crate::ftl::page::interface::init_module),
     Some(crate::ftl::block::interface::init_module),
 ];
 

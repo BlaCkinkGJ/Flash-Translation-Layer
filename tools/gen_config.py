@@ -2,9 +2,9 @@
 """Generate the Rust config file from `ftl.yaml`."""
 
 # Only the project's YAML subset is read: two-space indentation, `key: value`,
-# `#` comments, integers and plain decimals. Anything else is an error with a
-# file and line, so a typo cannot silently change a constant. Standard library
-# only.
+# `#` comments, integers, plain decimals and booleans. Anything else is an error
+# with a file and line, so a typo cannot silently change a constant. Standard
+# library only.
 #
 # `--check` compares the files on disk with what would be generated and exits
 # non-zero with a diff when either differs.
@@ -24,7 +24,11 @@ RUST_BANNER = (
 BACKENDS = ("ramdisk", "file", "zone", "bluedbm", "raspberry")
 BIT_FIELDS = ("bus_bits", "chip_bits", "page_bits", "block_bits")
 GEOMETRY_FIELDS = BIT_FIELDS + ("page_size",)
-TUNING_FIELDS = ("gc_ratio", "gc_all", "gc_threshold")
+TOP_LEVEL_FIELDS = ("tuning", "backend")
+TUNING_SECTION_FIELDS = ("page",)
+TUNING_FIELDS = ("cache_pages", "gc_ratio", "gc_all", "gc_threshold")
+BACKEND_SECTION_FIELDS = ("geometry",)
+FILE_BACKEND_FIELDS = ("direct", "geometry")
 
 # The Rust geometry arms. The no-feature arm selects the ramdisk section.
 RUST_ARMS = (
@@ -53,6 +57,10 @@ GEOMETRY_CONSTANTS = (
 
 
 TUNING_DOCS = {
+    "cache_pages": (
+        "/// Maximum number of page buffers kept by the clean page cache.\n"
+        "/// Zero disables the cache."
+    ),
     "gc_ratio": (
         "/// Maximum fraction of the segments one GC pass collects.\n"
         "/// Mirrors C's `PAGE_FTL_GC_RATIO`."
@@ -69,6 +77,7 @@ TUNING_DOCS = {
 _KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _INT_RE = re.compile(r"-?(?:0|[1-9][0-9]*)\Z")
 _DECIMAL_RE = re.compile(r"-?(?:0|[1-9][0-9]*)\.[0-9]+\Z")
+_BOOL_RE = re.compile(r"(?:true|false)\Z")
 
 
 class ConfigError(Exception):
@@ -84,6 +93,8 @@ def _line_of(where, key):
 
 
 def _parse_scalar(path, line, value):
+    if _BOOL_RE.match(value):
+        return value == "true"
     if _INT_RE.match(value):
         return int(value)
     if _DECIMAL_RE.match(value):
@@ -91,7 +102,7 @@ def _parse_scalar(path, line, value):
     if value and value[0] in "\"'{[&*!|>%@`":
         raise ConfigError(path, line, f"unsupported YAML syntax {value[0]!r}")
     raise ConfigError(
-        path, line, f"{value!r} is not an integer or plain decimal"
+        path, line, f"{value!r} is not an integer, plain decimal or boolean"
     )
 
 
@@ -178,81 +189,139 @@ def _require_keys(mapping, expected, prefix, where, path, section_name):
 
 def validate(data, where, path=SOURCE.name):
     """Check the shape and the values, raising `ConfigError` on a violation."""
-    _require_keys(
-        data, ("tuning", "geometry"), "", where, path, "the top level"
-    )
+    _require_keys(data, TOP_LEVEL_FIELDS, "", where, path, "the top level")
 
     tuning = data["tuning"]
     if not isinstance(tuning, dict):
         raise ConfigError(
             path, _line_of(where, "tuning"), "'tuning' must be a section"
         )
-    _require_keys(tuning, TUNING_FIELDS, "tuning.", where, path, "tuning")
-    for key in TUNING_FIELDS:
-        value = tuning[key]
+    _require_keys(
+        tuning, TUNING_SECTION_FIELDS, "tuning.", where, path, "tuning"
+    )
+    page = tuning["page"]
+    if not isinstance(page, dict):
+        raise ConfigError(
+            path,
+            _line_of(where, "tuning.page"),
+            "'tuning.page' must be a section",
+        )
+    _require_keys(
+        page, TUNING_FIELDS, "tuning.page.", where, path, "tuning.page"
+    )
+    for key in ("gc_ratio", "gc_all", "gc_threshold"):
+        value = page[key]
         if isinstance(value, dict):
             raise ConfigError(
                 path,
-                _line_of(where, f"tuning.{key}"),
-                f"tuning.{key} must be a number",
+                _line_of(where, f"tuning.page.{key}"),
+                f"tuning.page.{key} must be a number",
             )
         if not 0.0 < float(value) <= 1.0:
             raise ConfigError(
                 path,
-                _line_of(where, f"tuning.{key}"),
-                f"tuning.{key} must be in (0.0, 1.0], got {value}",
+                _line_of(where, f"tuning.page.{key}"),
+                f"tuning.page.{key} must be in (0.0, 1.0], got {value}",
             )
-
-    geometry = data["geometry"]
-    if not isinstance(geometry, dict):
+    cache_pages = page["cache_pages"]
+    if (
+        isinstance(cache_pages, dict)
+        or not isinstance(cache_pages, int)
+        or isinstance(cache_pages, bool)
+        or cache_pages < 0
+    ):
         raise ConfigError(
-            path, _line_of(where, "geometry"), "'geometry' must be a section"
+            path,
+            _line_of(where, "tuning.page.cache_pages"),
+            f"tuning.page.cache_pages must be a non-negative integer, got {cache_pages}",
         )
-    _require_keys(geometry, BACKENDS, "geometry.", where, path, "geometry")
-    for backend in BACKENDS:
-        section = geometry[backend]
-        prefix = f"geometry.{backend}."
+
+    backend = data["backend"]
+    if not isinstance(backend, dict):
+        raise ConfigError(
+            path,
+            _line_of(where, "backend"),
+            "'backend' must be a section",
+        )
+    _require_keys(backend, BACKENDS, "backend.", where, path, "backend")
+    for backend_name in BACKENDS:
+        section = backend[backend_name]
+        prefix = f"backend.{backend_name}."
         if not isinstance(section, dict):
             raise ConfigError(
                 path,
-                _line_of(where, f"geometry.{backend}"),
-                f"'geometry.{backend}' must be a section",
+                _line_of(where, f"backend.{backend_name}"),
+                f"'backend.{backend_name}' must be a section",
             )
-        _require_keys(section, GEOMETRY_FIELDS, prefix, where, path, backend)
+        expected = (
+            FILE_BACKEND_FIELDS
+            if backend_name == "file"
+            else BACKEND_SECTION_FIELDS
+        )
+        _require_keys(
+            section,
+            expected,
+            prefix,
+            where,
+            path,
+            f"backend.{backend_name}",
+        )
+        if backend_name == "file" and not isinstance(section["direct"], bool):
+            raise ConfigError(
+                path,
+                _line_of(where, "backend.file.direct"),
+                "backend.file.direct must be a boolean",
+            )
+        geometry = section["geometry"]
+        geometry_prefix = f"{prefix}geometry."
+        if not isinstance(geometry, dict):
+            raise ConfigError(
+                path,
+                _line_of(where, f"{prefix}geometry"),
+                f"'backend.{backend_name}.geometry' must be a section",
+            )
+        _require_keys(
+            geometry,
+            GEOMETRY_FIELDS,
+            geometry_prefix,
+            where,
+            path,
+            f"backend.{backend_name}.geometry",
+        )
         for field in BIT_FIELDS:
-            value = section[field]
+            value = geometry[field]
             if isinstance(value, dict) or not isinstance(value, int):
                 raise ConfigError(
                     path,
-                    _line_of(where, prefix + field),
-                    f"{prefix}{field} must be an integer",
+                    _line_of(where, geometry_prefix + field),
+                    f"{geometry_prefix}{field} must be an integer",
                 )
             if not 1 <= value <= 31:
                 raise ConfigError(
                     path,
-                    _line_of(where, prefix + field),
-                    f"{prefix}{field} must be in 1..=31, got {value}",
+                    _line_of(where, geometry_prefix + field),
+                    f"{geometry_prefix}{field} must be in 1..=31, got {value}",
                 )
-        total = sum(section[field] for field in BIT_FIELDS)
+        total = sum(geometry[field] for field in BIT_FIELDS)
         if total > 32:
             raise ConfigError(
                 path,
-                _line_of(where, prefix + "block_bits"),
-                f"{prefix[:-1]} address needs {total} bits, but "
+                _line_of(where, geometry_prefix + "block_bits"),
+                f"{geometry_prefix[:-1]} address needs {total} bits, but "
                 "`struct device_address` is one uint32",
             )
-        page_size = section["page_size"]
+        page_size = geometry["page_size"]
         if isinstance(page_size, dict) or not isinstance(page_size, int):
             raise ConfigError(
                 path,
-                _line_of(where, prefix + "page_size"),
-                f"{prefix}page_size must be an integer",
+                _line_of(where, geometry_prefix + "page_size"),
+                f"{geometry_prefix}page_size must be an integer",
             )
         if page_size <= 0 or page_size & (page_size - 1):
             raise ConfigError(
                 path,
-                _line_of(where, prefix + "page_size"),
-                f"{prefix}page_size must be a power of two, got {page_size}",
+                _line_of(where, geometry_prefix + "page_size"),
+                f"{geometry_prefix}page_size must be a power of two, got {page_size}",
             )
 
     return data
@@ -291,7 +360,12 @@ def render_rust(config):
         'compile_error!("enable at most one of file, zone, bluedbm and raspberry");',
     ]
 
-    tuning = config["tuning"]
+    tuning = config["tuning"]["page"]
+    lines += ["", "// The page FTL's read-through cache capacity."]
+    lines.append(TUNING_DOCS["cache_pages"])
+    lines.append(
+        f"pub const PAGE_FTL_CACHE_PAGES: usize = {tuning['cache_pages']};"
+    )
     lines += ["", "// The page FTL's GC tuning values."]
     for key, name in (
         ("gc_ratio", "PAGE_FTL_GC_RATIO"),
@@ -303,16 +377,22 @@ def render_rust(config):
             f"pub const {name}: f64 = {_rust_float(tuning[key])};"
         )
 
+    lines += ["", "// File backend options."]
+    lines.append("/// Whether the file backend uses direct I/O on Linux and macOS.")
+    lines.append("/// Comes from `ftl.yaml`'s `backend.file` section.")
+    direct = str(config["backend"]["file"]["direct"]).lower()
+    lines.append(f"pub const FILE_DIRECT: bool = {direct};")
+
     lines += ["", "// The device geometry selected by cargo feature."]
     for name, field, kind, description in GEOMETRY_CONSTANTS:
         lines.append("")
         arms = list(RUST_ARMS) + [(RUST_DEFAULT_SECTION, RUST_DEFAULT_CFG)]
         for section, cfg in arms:
-            value = config["geometry"][section][field]
+            value = config["backend"][section]["geometry"][field]
             lines.append(
                 f"/// `{name}`: {description}, from `ftl.yaml`'s"
             )
-            lines.append(f"/// `{section}` section.")
+            lines.append(f"/// `backend.{section}.geometry` section.")
             lines.append(f"#[cfg({cfg})]")
             lines.append(f"pub const {name}: {kind} = {value};")
 

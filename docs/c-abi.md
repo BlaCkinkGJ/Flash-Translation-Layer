@@ -11,7 +11,8 @@ The C surface is the flash module boundary:
 
 - `include/module.h`: `ffi_module_init`, `ffi_module_exit`,
   `PAGE_FTL_MODULE`, `BLOCK_FTL_MODULE` and `BLOCK_FTL_IOCTL_TRIM`.
-- `include/flash.h`: `struct flash_device`, `struct flash_operations`,
+- `include/flash.h`: `struct flash_device`, `struct flash_operations`
+  (`open`, `write`, `read`, `ioctl`, `close` and `flush`), and
   `ffi_flash_module_init` and `ffi_flash_module_exit`.
 - `include/page.h`: `PAGE_FTL_IOCTL_TRIM`, used with `flash->f_op->ioctl`.
 
@@ -20,10 +21,10 @@ geometry header and module entry points for the FTL and device layers were
 removed in issue #182. C consumers reach the page and block FTLs only through
 `flash->f_op`, and device backends are selected by the flags passed to
 `ffi_module_init` (`module.h` defines the non-default flags, including
-`FILE_MODULE`). `BLOCK_FTL_MODULE` selects the block mapping module while the
-default `PAGE_FTL_MODULE` keeps the page module. Rust callers use
-`module::init` and the safe `FlashHandle` methods. The C module and flash
-shims remain for compatibility.
+`FILE_MODULE`). `BLOCK_FTL_MODULE` selects the block mapping module while
+`PAGE_FTL_MODULE` remains the default. Rust callers use `module::init` and the
+safe `FlashHandle` methods. The C module and flash shims remain for
+compatibility.
 
 ## Why the headers still say `extern "C"`
 
@@ -63,10 +64,8 @@ mirrors in `src/ffi_flash.rs` and run under `make test`.
 Everything below the flash handle is a Rust type: `FlashHandle`, `Ftl`,
 `PageFtl`, `BlockFtl`, `Device`, `Board`, `DeviceBackend`, `PageRequest`,
 `FileDevice`, the journal state and the backend structs. They carry no
-`repr(C)` and cross no C prototype. The page journal and checkpoint live on
-the device. The block module keeps its own clean-close checkpoint at
-`<name>.bftl.ckpt`, so a usable host path is optional for it and adds no C
-symbol.
+`repr(C)` and cross no C prototype. Journal and checkpoint persistence stays on
+the device, so it adds no host checkpoint path and no C symbol.
 
 ## Ownership and lifetime
 
@@ -113,6 +112,9 @@ compiles a C consumer with `-Wall -Wextra -Werror`, links it against
 `libftl_rust.a`, and runs it. The consumer calls `ffi_module_init` with
 `PAGE_FTL_MODULE` and `RAMDISK_MODULE`, calls `flash->f_op->open`, writes,
 reads, verifies the bytes, closes and calls `ffi_module_exit`.
+`flash->f_op->flush` returns 0 after persisting pending writes or a negated
+errno. The `ffi_flash` unit tests exercise the shim and its NULL-handle
+rejection.
 
 CI runs `make consumer-check` and also compiles all headers with the
 `make check` static-analysis tools. The Rust half is covered by

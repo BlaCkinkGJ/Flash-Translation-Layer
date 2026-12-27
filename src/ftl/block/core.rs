@@ -7,37 +7,55 @@ use std::ffi::CStr;
 
 use crate::device::{DEVICE_NR_BLOCKS_BITS, PADDR_EMPTY};
 use crate::ftl::block::{
-    checkpoint, errno, os_error, try_collect, try_collect_deque, try_collect_results, try_vec,
+    errno, journal, os_error, try_collect, try_collect_deque, try_collect_results, try_vec,
     BlockFtl, LogSlot, SegmentKind,
 };
 use crate::{pr_debug, pr_err, pr_warn};
 
-/// Open the block FTL on its device, initialize geometry, and load its
-/// clean-close checkpoint when `name` gives a usable path.
+/// Open the block FTL on its device, initialize geometry, and recover the
+/// on-device checkpoint and journal.
 ///
 /// Returns `0` on success or a negated errno. A failing setup closes the
-/// device again and leaves no mapping state. A malformed checkpoint is logged
-/// and the FTL starts with an empty mapping.
+/// device again and leaves no mapping state. Corrupt durable state fails open
+/// rather than starting empty.
 pub(crate) fn open(ftl: &mut BlockFtl, name: Option<&CStr>, flags: c_int) -> c_int {
     open_impl(ftl, name, flags).map_or_else(|err| -errno(&err), |()| 0)
 }
 
-/// Close the block FTL: save the checkpoint when open, clear all mapping state,
-/// and close the device.
+/// Close the block FTL: compact a dirty journal into a checkpoint, clear all
+/// mapping state, and close the device.
 ///
 /// Returns the device close result or `0` when there is no device. A checkpoint
 /// save failure is logged and does not fail close.
 pub(crate) fn close(ftl: &mut BlockFtl) -> c_int {
-    if !ftl.block_map.is_empty() {
-        if let Some(path) = ftl.checkpoint.take() {
-            match checkpoint::save(ftl, &path) {
-                Ok(()) => pr_debug!("checkpoint {} saved", path),
-                Err(err) => pr_warn!("checkpoint {} cannot be written ({:#})", path, err),
-            }
+    let dirty = ftl
+        .journal
+        .as_ref()
+        .is_some_and(|journal| journal.dirty && !journal.broken);
+    if dirty {
+        if let Err(err) = journal::compact(ftl) {
+            pr_warn!("block checkpoint compaction failed ({:#})", err);
         }
     }
     clear_state(ftl);
     ftl.dev.get_mut().map_or(0, |dev| dev.close())
+}
+
+/// Flush pending writes to the device backend.
+///
+/// With an attached journal this flushes the journal's device writes and
+/// marks the journal broken on failure. Without a journal, it calls the
+/// backend flush directly.
+pub(crate) fn flush(ftl: &mut BlockFtl) -> c_int {
+    if ftl.dev.get().is_none() {
+        return -libc::ENODEV;
+    }
+    let result = if ftl.journal.is_some() {
+        journal::flush_device(ftl)
+    } else {
+        ftl.dev_mut().flush().map_err(anyhow::Error::from)
+    };
+    result.map_or_else(|err| -errno(&err), |()| 0)
 }
 
 /// Derived geometry for a block FTL over a device.
@@ -63,26 +81,45 @@ fn open_impl(ftl: &mut BlockFtl, name: Option<&CStr>, flags: c_int) -> Result<()
         bail!(os_error(if err < 0 { -err } else { libc::EINVAL }));
     }
 
+    let total_segments = ftl.dev().nr_segments();
+    let pages_per_segment = ftl.dev().pages_per_segment();
+    let page_size = ftl.dev().page_size();
+    let Some(layout) = journal::layout_for(total_segments, pages_per_segment, page_size) else {
+        pr_err!(
+            "device geometry ({} segments, {} pages per segment, {} byte pages) cannot fit the block journal",
+            total_segments,
+            pages_per_segment,
+            page_size
+        );
+        cleanup_open(ftl);
+        bail!(os_error(libc::EINVAL));
+    };
+    if (layout.user_segments..total_segments).any(|segment| ftl.dev().is_bad_segment(segment)) {
+        pr_err!("a reserved block journal segment is marked bad");
+        cleanup_open(ftl);
+        bail!(os_error(libc::EIO));
+    }
+
     clear_state(ftl);
     ftl.o_flags = flags;
-    init_empty(ftl).inspect_err(|err| {
+    ftl.reserved_segments = total_segments - layout.user_segments;
+    init_empty(ftl, layout.user_segments).inspect_err(|err| {
         pr_err!("block FTL setup failed (errno: {})", errno(err));
         cleanup_open(ftl);
     })?;
-
-    let checkpoint = checkpoint::checkpoint_path(name);
-    if let Some(path) = checkpoint.as_deref() {
-        match checkpoint::load(ftl, path) {
-            Ok(true) => pr_debug!("checkpoint {} loaded", path),
-            Ok(false) => pr_debug!("no usable checkpoint at {}", path),
-            Err(err) => pr_warn!(
-                "checkpoint {} cannot be read ({:#}), starting from an empty mapping",
-                path,
-                err
-            ),
-        }
-    }
-    ftl.checkpoint = checkpoint;
+    journal::recover(ftl).inspect_err(|err| {
+        pr_err!(
+            "block FTL recovery failed (errno: {}, err: {:#})",
+            errno(err),
+            err
+        );
+        cleanup_open(ftl);
+    })?;
+    pr_debug!(
+        "block FTL recovered: user segments {}, reserved {}",
+        layout.user_segments,
+        ftl.reserved_segments
+    );
     Ok(())
 }
 
@@ -147,16 +184,17 @@ fn clear_state(ftl: &mut BlockFtl) {
     ftl.log_slots = 0;
     ftl.next_age = 0;
     ftl.capacity = 0;
+    ftl.reserved_segments = 0;
+    ftl.journal = None;
     ftl.o_flags = 0;
-    ftl.checkpoint = None;
 }
 
-fn init_empty(ftl: &mut BlockFtl) -> Result<()> {
+fn init_empty(ftl: &mut BlockFtl, user_segments: usize) -> Result<()> {
     let dev = ftl.dev();
     let nr_segments = dev.nr_segments();
     let pages_per_segment = dev.pages_per_segment();
     let page_size = dev.page_size();
-    let usable_segments = (0..nr_segments)
+    let usable_segments = (0..user_segments)
         .filter(|&segment| !dev.is_bad_segment(segment))
         .count();
     let geometry = derive_geometry(nr_segments, usable_segments, pages_per_segment, page_size)?;
@@ -165,8 +203,8 @@ fn init_empty(ftl: &mut BlockFtl) -> Result<()> {
     let capacity = geometry.capacity;
 
     let segments = try_collect(
-        nr_segments,
-        (0..nr_segments).map(|segment| {
+        user_segments,
+        (0..user_segments).map(|segment| {
             if dev.is_bad_segment(segment) {
                 SegmentKind::Bad
             } else {
@@ -175,7 +213,7 @@ fn init_empty(ftl: &mut BlockFtl) -> Result<()> {
         }),
     )?;
     let free_segments = try_collect_deque(
-        nr_segments,
+        user_segments,
         segments
             .iter()
             .enumerate()
@@ -193,7 +231,7 @@ fn init_empty(ftl: &mut BlockFtl) -> Result<()> {
             })
         }),
     )?;
-    let quarantine = try_vec(nr_segments.div_ceil(64), 0u64)?;
+    let quarantine = try_vec(user_segments.div_ceil(64), 0u64)?;
     let block_map = try_vec(logical_blocks, PADDR_EMPTY)?;
     let log_of = try_vec(logical_blocks, PADDR_EMPTY)?;
 
