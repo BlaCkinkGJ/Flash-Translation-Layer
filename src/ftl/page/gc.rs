@@ -50,11 +50,10 @@ fn segment_erase(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
     })
 }
 
-/// Read the whole page `lpn` is mapped to.
-fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
+/// Read the whole page `lpn` is mapped to into `buffer`.
+fn read_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
-    let mut buffer = vec![0u8; page_size];
-    let mut request = PageRequest::new(DeviceDirection::Read, lpn * page_size, &mut buffer);
+    let mut request = PageRequest::new(DeviceDirection::Read, lpn * page_size, buffer);
     let ret = match page::read::read_page(pgftl, &mut request, false) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
@@ -67,30 +66,14 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
         );
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
-    Ok(buffer)
-}
-
-/// Write `buffer` to a fresh page as `lpn`.
-fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
-    let page_size = pgftl.dev().page_size();
-    let data = &mut buffer[..page_size];
-    let mut request = PageRequest::new(DeviceDirection::Write, lpn * page_size, data);
-    let ret = match page::write::write_page(pgftl, &mut request) {
-        Ok(len) => len as isize,
-        Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
-    };
-    if ret != page_size as isize {
-        pr_err!(
-            "invalid write size detected (expected: {}, actual: {})",
-            page_size,
-            ret
-        );
-        return Err(io::Error::from_raw_os_error(libc::EFAULT));
-    }
     Ok(())
 }
 
 /// Move every valid page of `segnum` to a free page elsewhere.
+///
+/// The copies use the batched write path, so a multi-page victim costs one
+/// claim batch, one data flush and one commit batch per journal-sized chunk.
+/// A failed copy leaves the moved prefix mapped and the rest on the victim.
 fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
     let lpns: Vec<usize> = pgftl.segments[segnum]
         .lpn_list
@@ -98,23 +81,31 @@ fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
         .rev()
         .copied()
         .collect();
-    lpns.into_iter().try_for_each(|lpn| {
-        let mut buffer = read_valid_page(pgftl, lpn).inspect_err(|_| {
-            pr_err!("read valid page failed");
-        })?;
-        write_valid_page(pgftl, lpn, &mut buffer).inspect_err(|_| {
-            pr_err!("write valid page failed");
-        })?;
-        debug_assert!(!pgftl.segments[segnum].lpn_list.contains(&lpn));
-        Ok(())
-    })
+    if lpns.is_empty() {
+        return Ok(());
+    }
+    let page_size = pgftl.dev().page_size();
+    let mut buffer = vec![0u8; page_size];
+    let copied = page::write::write_batch(pgftl, &lpns, |pgftl, _index, lpn, paddr| {
+        read_valid_page(pgftl, lpn, &mut buffer)
+            .and_then(|()| pgftl.dev_mut().write_page(paddr, &buffer))
+    });
+    if copied != lpns.len() {
+        pr_err!("valid page copy failed");
+        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+    }
+    debug_assert!(lpns
+        .iter()
+        .all(|lpn| !pgftl.segments[segnum].lpn_list.contains(lpn)));
+    Ok(())
 }
 
 /// Garbage collect one segment.
 ///
 /// # Errors
 /// The copy's error when a valid page cannot be relocated, then the erase's
-/// error. Both leave the victim unlinked and its GC bit set.
+/// error. Errors before the erase completes requeue the victim with its GC
+/// bit set.
 pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
     let Some(segnum) = pick_gc_target(pgftl) else {
         pr_debug!("gc target segment doesn't exist");
@@ -124,17 +115,25 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
 
     if let Err(err) = valid_page_copy(pgftl, segnum) {
         pr_err!("valid page copy failed");
+        pgftl.gc_list.push(segnum);
         return Err(err);
     }
 
-    journal::append_erase_begin(pgftl, segnum)?;
+    if let Err(err) = journal::append_erase_begin(pgftl, segnum) {
+        pgftl.gc_list.push(segnum);
+        return Err(err);
+    }
 
     let paddr = device_address::from_segment_page(segnum as u16, 0);
     if let Err(err) = segment_erase(pgftl, paddr) {
         pr_err!("do erase failed");
+        pgftl.gc_list.push(segnum);
         return Err(err);
     }
-    journal::flush_journal(pgftl)?;
+    if let Err(err) = journal::flush_journal(pgftl) {
+        pgftl.gc_list.push(segnum);
+        return Err(err);
+    }
 
     page::core::segment_data_init(pgftl, segnum);
     bits::reset_bit(&mut pgftl.gc_seg_bits, segnum as u64);
@@ -401,7 +400,8 @@ mod tests {
 
         let err = f.with_failing_read(|f| do_gc(&mut f.pgftl)).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
-        assert_eq!(f.gc_list_len(), 0);
+        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_head(), f.segment_ptr(0));
         assert_eq!(f.free(0), 0);
         assert_eq!(f.valid(0), 2);
         assert_eq!(f.lpn_list_len(0), 2);
@@ -409,7 +409,11 @@ mod tests {
         for (lpn, entry) in f.pgftl.trans_map[..2].iter().enumerate() {
             assert_eq!(*entry, device_address::from_segment_page(0, lpn as u32).lpn);
         }
-        assert_eq!(f.free(1), PAGES_PER_SEGMENT as i32);
+        // The batched copy claims both destination pages before the read
+        // phase fails, so they stay allocated and unmapped.
+        assert_eq!(f.free(1), PAGES_PER_SEGMENT as i32 - 2);
+        assert_eq!(f.valid(1), 2);
+        assert_eq!(f.lpn_list_len(1), 0);
     }
 
     #[test]
@@ -423,8 +427,9 @@ mod tests {
         );
         let err = do_gc(&mut f.pgftl).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
-        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_len(), 2);
         assert_eq!(f.gc_list_head(), f.segment_ptr(0));
+        assert!(f.pgftl.gc_list.contains(&1));
         assert!(f.gc_bit(1));
         assert_eq!(f.valid(1), 1);
         assert_eq!(f.lpn_list_len(1), 1);
@@ -444,6 +449,27 @@ mod tests {
             &mut still_there,
         );
         assert!(still_there[..LEN].iter().all(|byte| *byte == 0x47));
+
+        let mut replacement = vec![0x77u8; 8];
+        assert_eq!(
+            test_support::write_at(&mut f, 7 * DEVICE_PAGE_SIZE, &mut replacement).unwrap(),
+            8
+        );
+        assert_eq!(f.lpn_list_len(1), 0);
+        assert!(do_gc(&mut f.pgftl).is_ok());
+        assert_eq!(f.free(1), PAGES_PER_SEGMENT as i32);
+        assert_eq!(f.valid(1), 0);
+        assert_eq!(f.lpn_list_len(1), 0);
+        assert_eq!(f.use_bits_word(1), 0);
+        assert!(!f.gc_bit(1));
+        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_head(), f.segment_ptr(0));
+        let mut reclaimed = vec![0u8; 8];
+        assert_eq!(
+            test_support::read_at(&mut f, 7 * DEVICE_PAGE_SIZE, &mut reclaimed).unwrap(),
+            8
+        );
+        assert_eq!(reclaimed, vec![0x77u8; 8]);
     }
 
     #[test]
@@ -461,8 +487,9 @@ mod tests {
         assert_eq!(f.free(1), 0);
         assert_eq!(f.use_bits_word(1), 0b1111);
         assert!(f.gc_bit(1));
-        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.gc_list_len(), 2);
         assert_eq!(f.gc_list_head(), f.segment_ptr(0));
+        assert!(f.pgftl.gc_list.contains(&1));
 
         let mut still_there = vec![0u8; DEVICE_PAGE_SIZE];
         test_support::read_physical_page(

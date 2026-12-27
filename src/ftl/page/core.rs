@@ -694,9 +694,9 @@ mod tests {
         }
         assert!(!f.with_failing_read(|f| gc_thread_iteration(f.pgftl.as_mut())));
 
-        // The pass stopped where it failed: the victim was unlinked, its gc
-        // bit is still raised, and nothing was relocated.
-        assert!(f.pgftl.gc_list.is_empty());
+        // The pass stopped where it failed: the victim is back in the queue,
+        // its gc bit is still raised, and nothing was relocated.
+        assert_eq!(f.pgftl.gc_list, vec![0]);
         assert_eq!(f.pgftl.gc_seg_bits[0] & 1, 1, "the gc bit stays raised");
         assert_eq!(
             f.pgftl.segments[0].nr_free_pages.load(Ordering::SeqCst),

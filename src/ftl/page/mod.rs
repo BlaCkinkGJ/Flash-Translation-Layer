@@ -173,11 +173,14 @@
 //!   48 MiB of the 1 GiB device. The host `.ckpt` file is gone, so recovery
 //!   needs no host filesystem.
 //! - A page write journals a claim record, programs and flushes the data
-//!   page, then journals a commit record. GC journals erase begin and done
-//!   around the backend erase. `journal::recover` loads the newest valid
-//!   checkpoint, replays the complete journal prefix, discards an incomplete
-//!   tail, resolves an interrupted erase and rejects corrupt durable state
-//!   instead of opening empty.
+//!   page, then journals a commit record. A multi-page write or GC copy uses
+//!   one claim batch, one data flush and one commit batch per journal-sized
+//!   chunk, while a single-page write keeps two record pages and three
+//!   flushes. The journal reuses one page buffer for record encoding. GC
+//!   journals erase begin and done around the backend erase. `journal::recover`
+//!   loads the newest valid checkpoint, replays the complete journal prefix,
+//!   discards an incomplete tail, resolves an interrupted erase and rejects
+//!   corrupt durable state instead of opening empty.
 //! - Building with the `no-journal` feature replaces journal entry points with
 //!   no-ops. That mode reserves no segments, skips recovery and checkpoint
 //!   writes and has no persistence guarantee.

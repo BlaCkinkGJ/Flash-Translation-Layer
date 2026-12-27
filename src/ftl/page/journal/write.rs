@@ -6,7 +6,10 @@ use crate::ftl::page::PageFtl;
 use super::codec::{self, CheckpointBody, CheckpointHeader};
 use super::layout;
 use super::storage;
-use super::{CHECKPOINT_HEADER_BYTES, KIND_CLAIM, KIND_COMMIT, KIND_ERASE_BEGIN, KIND_ERASE_DONE};
+use super::{
+    CommitEntry, CHECKPOINT_HEADER_BYTES, KIND_CLAIM, KIND_CLAIM_BATCH, KIND_COMMIT,
+    KIND_COMMIT_BATCH, KIND_ERASE_BEGIN, KIND_ERASE_DONE, RECORD_HEADER_BYTES,
+};
 
 fn write_checkpoint(
     pgftl: &mut PageFtl,
@@ -107,7 +110,15 @@ pub(super) fn compact_inner(pgftl: &mut PageFtl) -> io::Result<()> {
     result
 }
 
-pub(super) fn append_inner(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io::Result<()> {
+pub(super) fn append_inner<F>(
+    pgftl: &mut PageFtl,
+    kind: u32,
+    scratch: &mut Vec<u8>,
+    fill_payload: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&mut [u8]) -> io::Result<usize>,
+{
     let pages = pgftl.dev().pages_per_segment();
     let page_size = pgftl.dev().page_size();
     let needs_compact = {
@@ -134,16 +145,12 @@ pub(super) fn append_inner(pgftl: &mut PageFtl, kind: u32, payload: &[u8]) -> io
             journal.last_seq + 1,
         )
     };
-    let record = codec::encode_record(seq, kind, payload)?;
-    if record.len() > page_size {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    if scratch.len() != page_size {
+        scratch.resize(page_size, 0);
     }
-    let record_len = record.len();
-    let page_buffer: Vec<u8> = record
-        .into_iter()
-        .chain(std::iter::repeat_n(0, page_size - record_len))
-        .collect();
-    storage::write_page(pgftl, journal_segment, page, &page_buffer)?;
+    let payload_len = fill_payload(&mut scratch[RECORD_HEADER_BYTES..])?;
+    codec::finish_record(scratch, seq, kind, payload_len)?;
+    storage::write_page(pgftl, journal_segment, page, scratch)?;
     storage::flush_device(pgftl)?;
     let journal = pgftl
         .journal
@@ -165,12 +172,22 @@ pub(super) fn append_commit(
     paddr: device_address,
 ) -> io::Result<()> {
     let lpn = u32::try_from(lpn).map_err(|_| codec::invalid_format())?;
-    let payload: Vec<u8> = lpn
-        .to_le_bytes()
-        .into_iter()
-        .chain(paddr.lpn.to_le_bytes())
-        .collect();
+    let mut payload = [0u8; 8];
+    payload[..4].copy_from_slice(&lpn.to_le_bytes());
+    payload[4..].copy_from_slice(&paddr.lpn.to_le_bytes());
     super::append(pgftl, KIND_COMMIT, &payload)
+}
+
+pub(super) fn append_claim_batch(pgftl: &mut PageFtl, paddrs: &[u32]) -> io::Result<()> {
+    super::append_with(pgftl, KIND_CLAIM_BATCH, |payload| {
+        codec::encode_claim_batch_payload(payload, paddrs)
+    })
+}
+
+pub(super) fn append_commit_batch(pgftl: &mut PageFtl, entries: &[CommitEntry]) -> io::Result<()> {
+    super::append_with(pgftl, KIND_COMMIT_BATCH, |payload| {
+        codec::encode_commit_batch_payload(payload, entries)
+    })
 }
 
 pub(super) fn append_erase_begin(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {

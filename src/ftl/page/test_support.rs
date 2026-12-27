@@ -6,7 +6,7 @@
 //! enough for every narrowed address.
 
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::ffi::CStr;
 use std::io;
 use std::sync::Arc;
@@ -39,6 +39,10 @@ pub struct TestFaults {
     pub short_write: AtomicBool,
     /// Keep the board geometry installed before open.
     pub keep_geometry: AtomicBool,
+    /// Writes attempted so far.
+    pub writes: AtomicUsize,
+    /// One-based write ordinal that fails once with `EIO`, or zero.
+    pub fail_write_at: AtomicUsize,
 }
 
 impl TestFaults {
@@ -77,6 +81,11 @@ impl DeviceBackend for TestBackend {
     }
 
     fn write(&mut self, board: &Board, paddr: device_address, data: &[u8]) -> isize {
+        let write_number = self.faults.writes.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.faults.fail_write_at.load(Ordering::SeqCst) == write_number {
+            self.faults.fail_write_at.store(0, Ordering::SeqCst);
+            return -(libc::EIO as isize);
+        }
         if TestFaults::enabled(&self.faults.short_write) {
             return board.page_size() as isize - 1;
         }
@@ -226,6 +235,23 @@ impl Fixture {
         self.faults.short_write.store(true, Ordering::SeqCst);
         let ret = body(self);
         self.faults.short_write.store(false, Ordering::SeqCst);
+        ret
+    }
+
+    /// Run `body` with the `nth` write from now failing once with `EIO`.
+    ///
+    /// # Panics
+    /// When `nth` is zero.
+    pub fn with_failing_write_at<T>(
+        &mut self,
+        nth: usize,
+        body: impl FnOnce(&mut Fixture) -> T,
+    ) -> T {
+        assert!(nth > 0);
+        let target = self.faults.writes.load(Ordering::SeqCst) + nth;
+        self.faults.fail_write_at.store(target, Ordering::SeqCst);
+        let ret = body(self);
+        self.faults.fail_write_at.store(0, Ordering::SeqCst);
         ret
     }
 }

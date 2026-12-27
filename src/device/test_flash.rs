@@ -49,6 +49,10 @@ pub struct TestFlashState {
     pub double_programs: usize,
     /// Mutating operations attempted so far, including a faulting one.
     pub ops: usize,
+    /// Page writes attempted so far, including journal record pages.
+    pub writes: usize,
+    /// Device flushes attempted so far.
+    pub flushes: usize,
     /// Injected fault, or `None` for a clean run.
     pub fault: Option<Fault>,
     /// Whether a fault already stopped the device.
@@ -57,6 +61,8 @@ pub struct TestFlashState {
     pub reads: usize,
     /// Fail the one-based read number in this field with `EIO`.
     pub read_fail_at: Option<usize>,
+    /// Fail the next write to this physical address once with `EIO`.
+    pub fail_write_once: Option<u32>,
 }
 
 impl TestFlashState {
@@ -73,10 +79,13 @@ impl TestFlashState {
             programmed: vec![false; pages],
             double_programs: 0,
             ops: 0,
+            writes: 0,
+            flushes: 0,
             fault: None,
             crashed: false,
             reads: 0,
             read_fail_at: None,
+            fail_write_once: None,
         }
     }
 
@@ -102,6 +111,7 @@ impl TestFlashState {
     pub fn clear_fault(&mut self) {
         self.fault = None;
         self.crashed = false;
+        self.fail_write_once = None;
     }
 }
 
@@ -167,6 +177,11 @@ impl DeviceBackend for TestFlash {
         let Ok((segment, page)) = locate(&state, paddr) else {
             return -(libc::EINVAL as isize);
         };
+        state.writes += 1;
+        if state.fail_write_once == Some(paddr.lpn) {
+            state.fail_write_once = None;
+            return -(libc::EIO as isize);
+        }
         let page_size = state.page_size;
         if let Some(mode) = fault_fires(&mut state) {
             if mode == CrashMode::Partial {
@@ -242,6 +257,7 @@ impl DeviceBackend for TestFlash {
 
     fn flush(&mut self, _board: &Board) -> c_int {
         let mut state = self.state.lock().expect("test flash state lock");
+        state.flushes += 1;
         if fault_fires(&mut state).is_some() {
             return -libc::EIO;
         }
