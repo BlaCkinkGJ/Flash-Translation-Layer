@@ -4,9 +4,9 @@
 # `make check-config` fails when the generated file is stale. It is committed
 # so a plain `cargo build` needs no Python.
 #
-# Grammar: two-space indentation, `key: value`, `#` comments, integers and
-# plain decimals. `tools/gen_config.py` rejects anything else rather than
-# guessing.
+# Grammar: two-space indentation, `key: value`, `#` comments, integers,
+# plain decimals and booleans. `tools/gen_config.py` rejects anything else
+# rather than guessing.
 
 tuning:
   # Maximum number of page buffers kept by the clean page cache.
@@ -18,6 +18,12 @@ tuning:
   gc_all: 1.0
   # GC triggers once the free-page fraction drops below this.
   gc_threshold: 0.2
+
+backend:
+  # The file-backed persistent device uses O_DIRECT on Linux and F_NOCACHE on
+  # macOS when direct is true. Set false for buffered I/O.
+  file:
+    direct: true
 
 geometry:
   # The default build's ramdisk geometry (1GiB).

@@ -2,9 +2,9 @@
 """Generate the Rust config file from `ftl.yaml`."""
 
 # Only the project's YAML subset is read: two-space indentation, `key: value`,
-# `#` comments, integers and plain decimals. Anything else is an error with a
-# file and line, so a typo cannot silently change a constant. Standard library
-# only.
+# `#` comments, integers, plain decimals and booleans. Anything else is an error
+# with a file and line, so a typo cannot silently change a constant. Standard
+# library only.
 #
 # `--check` compares the files on disk with what would be generated and exits
 # non-zero with a diff when either differs.
@@ -25,6 +25,8 @@ BACKENDS = ("ramdisk", "file", "zone", "bluedbm", "raspberry")
 BIT_FIELDS = ("bus_bits", "chip_bits", "page_bits", "block_bits")
 GEOMETRY_FIELDS = BIT_FIELDS + ("page_size",)
 TUNING_FIELDS = ("cache_pages", "gc_ratio", "gc_all", "gc_threshold")
+BACKEND_FIELDS = ("file",)
+FILE_BACKEND_FIELDS = ("direct",)
 
 # The Rust geometry arms. The no-feature arm selects the ramdisk section.
 RUST_ARMS = (
@@ -73,6 +75,7 @@ TUNING_DOCS = {
 _KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _INT_RE = re.compile(r"-?(?:0|[1-9][0-9]*)\Z")
 _DECIMAL_RE = re.compile(r"-?(?:0|[1-9][0-9]*)\.[0-9]+\Z")
+_BOOL_RE = re.compile(r"(?:true|false)\Z")
 
 
 class ConfigError(Exception):
@@ -88,6 +91,8 @@ def _line_of(where, key):
 
 
 def _parse_scalar(path, line, value):
+    if _BOOL_RE.match(value):
+        return value == "true"
     if _INT_RE.match(value):
         return int(value)
     if _DECIMAL_RE.match(value):
@@ -95,7 +100,7 @@ def _parse_scalar(path, line, value):
     if value and value[0] in "\"'{[&*!|>%@`":
         raise ConfigError(path, line, f"unsupported YAML syntax {value[0]!r}")
     raise ConfigError(
-        path, line, f"{value!r} is not an integer or plain decimal"
+        path, line, f"{value!r} is not an integer, plain decimal or boolean"
     )
 
 
@@ -183,7 +188,12 @@ def _require_keys(mapping, expected, prefix, where, path, section_name):
 def validate(data, where, path=SOURCE.name):
     """Check the shape and the values, raising `ConfigError` on a violation."""
     _require_keys(
-        data, ("tuning", "geometry"), "", where, path, "the top level"
+        data,
+        ("tuning", "backend", "geometry"),
+        "",
+        where,
+        path,
+        "the top level",
     )
 
     tuning = data["tuning"]
@@ -217,6 +227,43 @@ def validate(data, where, path=SOURCE.name):
             path,
             _line_of(where, "tuning.cache_pages"),
             f"tuning.cache_pages must be a non-negative integer, got {cache_pages}",
+        )
+
+    backend = data["backend"]
+    if not isinstance(backend, dict):
+        raise ConfigError(
+            path,
+            _line_of(where, "backend"),
+            "'backend' must be a section",
+        )
+    _require_keys(
+        backend,
+        BACKEND_FIELDS,
+        "backend.",
+        where,
+        path,
+        "backend",
+    )
+    file_backend = backend["file"]
+    if not isinstance(file_backend, dict):
+        raise ConfigError(
+            path,
+            _line_of(where, "backend.file"),
+            "'backend.file' must be a section",
+        )
+    _require_keys(
+        file_backend,
+        FILE_BACKEND_FIELDS,
+        "backend.file.",
+        where,
+        path,
+        "backend.file",
+    )
+    if not isinstance(file_backend["direct"], bool):
+        raise ConfigError(
+            path,
+            _line_of(where, "backend.file.direct"),
+            "backend.file.direct must be a boolean",
         )
 
     geometry = data["geometry"]
@@ -324,6 +371,12 @@ def render_rust(config):
         lines.append(
             f"pub const {name}: f64 = {_rust_float(tuning[key])};"
         )
+
+    lines += ["", "// File backend options."]
+    lines.append("/// Whether the file backend uses direct I/O on Linux and macOS.")
+    lines.append("/// Comes from `ftl.yaml`'s `backend.file` section.")
+    direct = str(config["backend"]["file"]["direct"]).lower()
+    lines.append(f"pub const FILE_DIRECT: bool = {direct};")
 
     lines += ["", "// The device geometry selected by cargo feature."]
     for name, field, kind, description in GEOMETRY_CONSTANTS:

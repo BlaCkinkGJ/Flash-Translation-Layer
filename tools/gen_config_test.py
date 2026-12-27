@@ -23,6 +23,10 @@ tuning:
   gc_threshold: 0.2
   cache_pages: 1000
 
+backend:
+  file:
+    direct: true
+
 geometry:
   ramdisk:
     bus_bits: 2
@@ -151,7 +155,7 @@ class GrammarTests(unittest.TestCase):
     def test_bare_word_value_is_rejected(self):
         message = error("tuning:\n  gc_ratio: lots\n")
         self.assertIn("ftl.yaml:2:", message)
-        self.assertIn("not an integer or plain decimal", message)
+        self.assertIn("not an integer, plain decimal or boolean", message)
 
 
 class ValidationTests(unittest.TestCase):
@@ -209,6 +213,10 @@ class ValidationTests(unittest.TestCase):
         message = error(VALID[: VALID.index("geometry:")] + "geometry: 1\n")
         self.assertIn("'geometry' must be a section", message)
 
+    def test_backend_direct_must_be_a_boolean(self):
+        message = error(VALID.replace("direct: true", "direct: 1"))
+        self.assertIn("backend.file.direct must be a boolean", message)
+
     def test_backend_must_be_a_section(self):
         message = error(
             VALID.replace(
@@ -242,6 +250,7 @@ class GenerationTests(unittest.TestCase):
         rust = (self.root / "src" / "ftl_config.rs").read_text()
         self.assertIn("pub const PAGE_FTL_CACHE_PAGES: usize = 1000;", rust)
         self.assertIn("pub const PAGE_FTL_GC_RATIO: f64 = 0.1;", rust)
+        self.assertIn("pub const FILE_DIRECT: bool = true;", rust)
         self.assertIn("pub const DEVICE_PAGE_SIZE: usize = 2048;", rust)
         self.assertFalse((self.root / "include").exists())
         self.assertEqual(gen_config.generate(self.root), [])
@@ -250,6 +259,7 @@ class GenerationTests(unittest.TestCase):
         (self.root / "ftl.yaml").write_text(
             VALID.replace("gc_ratio: 0.1", "gc_ratio: 0.25")
             .replace("cache_pages: 1000", "cache_pages: 0")
+            .replace("direct: true", "direct: false")
             .replace("page_size: 2048", "page_size: 4096"),
             encoding="utf-8",
         )
@@ -257,6 +267,7 @@ class GenerationTests(unittest.TestCase):
         rust = (self.root / "src" / "ftl_config.rs").read_text()
         self.assertIn("pub const PAGE_FTL_CACHE_PAGES: usize = 0;", rust)
         self.assertIn("pub const PAGE_FTL_GC_RATIO: f64 = 0.25;", rust)
+        self.assertIn("pub const FILE_DIRECT: bool = false;", rust)
         self.assertIn("pub const DEVICE_PAGE_SIZE: usize = 4096;", rust)
 
     def test_check_detects_a_stale_generated_file(self):

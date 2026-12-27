@@ -29,7 +29,10 @@ Each optional backend binds its library by hand, so a consumer of that build
 links it too:
 
 - `USE_FILE_DEVICE=1` is the file-backed persistent device and links no extra
-  library.
+  library. `backend.file.direct: true` in `ftl.yaml` opens it with `O_DIRECT` on
+  Linux and `F_NOCACHE` on macOS, and `false` keeps buffered I/O. Linux
+  filesystems must support direct I/O, and the file page size must be a multiple
+  of 4096 bytes.
 - `USE_ZONE_DEVICE=1` needs
   [libzbd](https://github.com/westerndigitalcorporation/libzbd).
 - `USE_BLUEDBM_DEVICE=1` needs
