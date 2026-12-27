@@ -9,8 +9,9 @@ in [docs/orchestrator.md](../docs/orchestrator.md).
 
 ## ftl.yaml and its generated file
 
-`ftl.yaml` holds a `tuning.page` section with the page FTL's three GC tuning
-values and one `backend.<name>` section per backend (`file`, `ramdisk`, `zone`,
+`ftl.yaml` holds a `tuning.page` section with the page FTL's GC tuning values
+and clean read-cache capacity (`cache_pages`, where zero disables the cache),
+and one `backend.<name>` section per backend (`file`, `ramdisk`, `zone`,
 `bluedbm`, `raspberry`). Each backend section groups its options and its
 `geometry` subsection. Values are integers, plain decimals or booleans (`true`
 and `false`). `backend.file.direct` selects direct I/O for the file backend.

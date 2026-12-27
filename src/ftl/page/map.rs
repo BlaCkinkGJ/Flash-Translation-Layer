@@ -86,6 +86,7 @@ pub fn update_map(pgftl: &mut PageFtl, sector: usize, ppn: u32) -> io::Result<()
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     pgftl.trans_map[lpn as usize] = ppn;
+    pgftl.cache.borrow_mut().invalidate(lpn as usize);
     Ok(())
 }
 

@@ -300,7 +300,7 @@ pub fn write_at(f: &mut Fixture, sector: usize, data: &mut [u8]) -> io::Result<u
 /// Returns the read path's error.
 pub fn read_at(f: &mut Fixture, sector: usize, buf: &mut [u8]) -> io::Result<usize> {
     let mut request = PageRequest::new(DeviceDirection::Read, sector, buf);
-    page::read::read_page(&f.pgftl, &mut request)
+    page::read::read_page(&f.pgftl, &mut request, true)
 }
 
 /// Read physical page `ppn` straight from the device.

@@ -400,7 +400,7 @@ impl Ftl {
             lpn * DEVICE_PAGE_SIZE,
             &mut data,
         );
-        page::read::read_page(&self.pgftl, &mut request).expect("read page");
+        page::read::read_page(&self.pgftl, &mut request, true).expect("read page");
         data
     }
 

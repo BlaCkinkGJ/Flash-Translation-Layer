@@ -10,6 +10,9 @@
 
 tuning:
   page:
+    # Maximum number of page buffers kept by the clean page cache.
+    # Zero disables the cache.
+    cache_pages: 1000
     # Maximum fraction of the segments one GC pass collects.
     gc_ratio: 0.1
     # Collect every dirty segment.

@@ -8,6 +8,8 @@
 //! The safe accessors on [`PageFtl`] and the address mapping in [`map`] are
 //! the native layer. Read, write, garbage collection, lifecycle and journal
 //! recovery live in [`read`], [`mod@write`], [`gc`], [`core`] and `journal`.
+//! The read path keeps clean copies in [`cache`], sized by
+//! [`PAGE_FTL_CACHE_PAGES`].
 //!
 //! Deliberate deviations from the C original:
 //!
@@ -228,11 +230,13 @@
 
 use ::core::ffi::c_int;
 use ::core::sync::atomic::{AtomicI32, Ordering};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::thread::JoinHandle;
 
 use crate::device::Device;
+use crate::ftl::page::cache::PageCache;
 
+pub mod cache;
 pub mod core;
 pub mod gc;
 pub mod interface;
@@ -254,7 +258,9 @@ pub(crate) mod test_support;
 
 /// GC tuning values generated from `ftl.yaml` by `tools/gen_config.py`
 /// (`make config` regenerates, `make check-config` verifies them).
-pub use crate::ftl_config::{PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+pub use crate::ftl_config::{
+    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+};
 
 /// C's `enum { PAGE_FTL_IOCTL_TRIM = 0 }`.
 pub const PAGE_FTL_IOCTL_TRIM: c_int = 0;
@@ -351,6 +357,9 @@ pub struct PageFtl {
     /// On-device journal and checkpoint state, set by
     /// [`core::open_without_collector`].
     pub(crate) journal: Option<journal::JournalState>,
+    /// Clean read-through cache of mapped pages, sized by
+    /// [`PAGE_FTL_CACHE_PAGES`] at open.
+    pub(crate) cache: RefCell<PageCache>,
 }
 
 impl PageFtl {
@@ -369,6 +378,7 @@ impl PageFtl {
             gc_seg_bits: Vec::new(),
             reserved_segments: 0,
             journal: None,
+            cache: RefCell::new(PageCache::default()),
         }
     }
 
