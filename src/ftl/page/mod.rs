@@ -35,10 +35,17 @@
 //!   so `page::core::close` logs its join panic and skips compaction. The next
 //!   `open` replays the durable journal instead of trusting state a panicked
 //!   pass may have torn.
-//! - `nr_free_pages` and `nr_valid_pages` are `AtomicI32` because the GC thread
-//!   and callers both reach them, where C used `__atomic_*` builtins. `is_gc`
-//!   existed only to hold `use_bits` at C's offset 16 and nothing read it, so
-//!   it is gone.
+//! - `nr_free_pages` and `nr_valid_pages` are plain `i32` counts, not C's
+//!   `__atomic_*` builtins. Every `PageFtl` access runs through the
+//!   `PageFtlHandle` state mutex or with an exclusive `&mut PageFtl`, and the
+//!   collector and callers share that lock. A future shared read that touches a
+//!   counter without the exclusive guard must restore an atomic with the
+//!   ordering that access needs. `is_gc` existed only to hold `use_bits` at C's
+//!   offset 16 and nothing read it, so it is gone.
+//! - The GC copy reuses one page buffer and one victim LPN snapshot held on
+//!   `PageFtl` for the FTL's lifetime instead of allocating per live page. The
+//!   `use_bits` allocator keeps a per-segment next-free cursor and falls back
+//!   to the bitmap scan when the cursor is used or holds a hole.
 //! - When a segment's `nr_free_pages` and its `use_bits` disagree, the port
 //!   refuses the out-of-range page C hands out. C's `find_first_zero_bit`
 //!   (called from `page-map.c:71`) checks only
@@ -229,7 +236,6 @@
 //!   hanging the CI job.
 
 use ::core::ffi::c_int;
-use ::core::sync::atomic::{AtomicI32, Ordering};
 use std::cell::{OnceCell, RefCell};
 use std::thread::JoinHandle;
 
@@ -271,20 +277,30 @@ pub const PAGE_FTL_IOCTL_TRIM: c_int = 0;
 /// logical pages mapped into the segment, oldest first. Both are owned `Vec`s
 /// where C used `malloc` (see `page_ftl_segment_data_init`, now
 /// [`core::segment_data_init`]). The last element of `lpn_list` is C's
-/// list head, the most recent page, which the GC walk reads first.
+/// list head, the most recent page, which the GC walk reads first. The list
+/// reserves room for a whole segment on its first push, and clearing it on
+/// erase keeps that capacity.
 ///
-/// The counters are `AtomicI32` because the GC thread and callers both reach
-/// them, where C used `__atomic_*` builtins.
+/// `nr_free_pages` and `nr_valid_pages` are plain counts protected by the
+/// `PageFtlHandle` state mutex, or by the exclusive `&mut PageFtl` borrow in
+/// direct tests. The collector thread and client calls take the same lock.
+/// Restore an atomic if a future shared read touches a counter without the
+/// exclusive guard.
+///
+/// `next_free_page` is the sequential allocation cursor, checked before
+/// `use_bits` and reset to zero when the segment is erased.
 #[derive(Debug)]
 pub struct PageFtlSegment {
     /// Pages not yet programmed in this segment.
-    pub nr_free_pages: AtomicI32,
+    pub nr_free_pages: i32,
     /// Pages currently mapped by an LPN.
-    pub nr_valid_pages: AtomicI32,
+    pub nr_valid_pages: i32,
     /// Bitmap of programmed pages.
     pub use_bits: Vec<u64>,
     /// LPNs currently mapped into this segment, oldest first.
     pub lpn_list: Vec<usize>,
+    /// Next candidate page for sequential allocation.
+    pub next_free_page: usize,
 }
 
 impl PageFtlSegment {
@@ -294,10 +310,11 @@ impl PageFtlSegment {
     #[must_use]
     pub fn new(use_bits: Vec<u64>, free_pages: i32) -> Self {
         PageFtlSegment {
-            nr_free_pages: AtomicI32::new(free_pages),
-            nr_valid_pages: AtomicI32::new(0),
+            nr_free_pages: free_pages,
+            nr_valid_pages: 0,
             use_bits,
             lpn_list: Vec::new(),
+            next_free_page: 0,
         }
     }
 
@@ -312,11 +329,19 @@ impl PageFtlSegment {
         crate::bits::get_bit(&self.use_bits, page)
     }
 
-    /// Atomically read `nr_free_pages`, mirroring C's `__atomic_load_n(...,
-    /// __ATOMIC_SEQ_CST)`.
+    /// Push `lpn` onto this segment's list, reserving room for one whole
+    /// segment on the first push.
+    pub fn push_lpn(&mut self, lpn: usize, pages_per_segment: usize) {
+        if self.lpn_list.capacity() == 0 {
+            self.lpn_list.reserve_exact(pages_per_segment);
+        }
+        self.lpn_list.push(lpn);
+    }
+
+    /// Read `nr_free_pages`.
     #[must_use]
     pub fn free_pages(&self) -> i32 {
-        self.nr_free_pages.load(Ordering::SeqCst)
+        self.nr_free_pages
     }
 }
 
@@ -360,6 +385,9 @@ pub struct PageFtl {
     /// Clean read-through cache of mapped pages, sized by
     /// [`PAGE_FTL_CACHE_PAGES`] at open.
     pub(crate) cache: RefCell<PageCache>,
+    /// Reusable GC copy page buffer and victim LPN snapshot, held for the
+    /// FTL's lifetime and cleared on close.
+    pub(crate) gc_scratch: gc::GcScratch,
 }
 
 impl PageFtl {
@@ -379,6 +407,7 @@ impl PageFtl {
             reserved_segments: 0,
             journal: None,
             cache: RefCell::new(PageCache::default()),
+            gc_scratch: gc::GcScratch::default(),
         }
     }
 

@@ -1,4 +1,3 @@
-use core::sync::atomic::Ordering;
 use std::collections::HashSet;
 use std::io;
 
@@ -361,9 +360,8 @@ impl RecoveryState {
             .for_each(|(segnum, &used_slots)| {
                 page::core::segment_data_init(pgftl, segnum);
                 let segment = &mut pgftl.segments[segnum];
-                segment
-                    .nr_free_pages
-                    .store((pages - used_slots) as i32, Ordering::SeqCst);
+                segment.nr_free_pages = (pages - used_slots) as i32;
+                segment.next_free_page = if used_slots < pages { used_slots } else { 0 };
                 (0..used_slots).for_each(|page| {
                     bits::set_bit(&mut segment.use_bits, page as u64);
                 });
@@ -389,8 +387,8 @@ impl RecoveryState {
         mapped.into_iter().for_each(|(lpn, paddr)| {
             let (segnum, _) = codec::paddr_parts(paddr);
             let segment = &mut pgftl.segments[segnum];
-            segment.nr_valid_pages.fetch_add(1, Ordering::SeqCst);
-            segment.lpn_list.push(lpn);
+            segment.nr_valid_pages += 1;
+            segment.push_lpn(lpn, pages);
         });
         pgftl.alloc_segnum = self.alloc;
         pgftl.gc_list.clear();
@@ -399,7 +397,7 @@ impl RecoveryState {
             .iter()
             .enumerate()
             .filter_map(|(segnum, segment)| {
-                let valid = segment.nr_valid_pages.load(Ordering::SeqCst);
+                let valid = segment.nr_valid_pages;
                 (segment.free_pages() == 0 && valid < pages as i32).then_some(segnum)
             })
             .collect::<Vec<_>>()

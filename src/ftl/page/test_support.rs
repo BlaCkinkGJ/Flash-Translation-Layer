@@ -9,7 +9,7 @@ use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::CStr;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::bits;
 use crate::device::ramdisk::Ramdisk;
@@ -39,6 +39,8 @@ pub struct TestFaults {
     pub short_write: AtomicBool,
     /// Keep the board geometry installed before open.
     pub keep_geometry: AtomicBool,
+    /// Payload addresses observed by backend writes, oldest first.
+    pub write_data_ptrs: Mutex<Vec<usize>>,
 }
 
 impl TestFaults {
@@ -77,6 +79,11 @@ impl DeviceBackend for TestBackend {
     }
 
     fn write(&mut self, board: &Board, paddr: device_address, data: &[u8]) -> isize {
+        self.faults
+            .write_data_ptrs
+            .lock()
+            .expect("write pointer log lock")
+            .push(data.as_ptr() as usize);
         if TestFaults::enabled(&self.faults.short_write) {
             return board.page_size() as isize - 1;
         }
@@ -176,9 +183,7 @@ impl Fixture {
     /// Valid page count of segment `segnum`.
     #[must_use]
     pub fn valid(&self, segnum: usize) -> i32 {
-        self.pgftl.segments[segnum]
-            .nr_valid_pages
-            .load(Ordering::SeqCst)
+        self.pgftl.segments[segnum].nr_valid_pages
     }
 
     /// Number of LPNs in segment `segnum`'s list.

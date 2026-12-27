@@ -81,8 +81,10 @@ lock.
 
 `src/ftl/page/mod.rs` defines the `PageFtl` structure, constants and
 `PageRequest`. Its fields are the L2P table, segments, allocation cursor,
-collector queue, reserved segment count, journal state and the `OnceCell<Device>`
-installed once during construction.
+collector queue, reusable GC scratch storage, reserved segment count, journal
+state and the `OnceCell<Device>` installed once during construction. Segment
+counters are plain fields because every access holds the `PageFtlHandle` state
+mutex or an exclusive `&mut PageFtl` borrow.
 
 `src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
 owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`
@@ -222,7 +224,9 @@ count, and zero disables the cache.
    `page::core::submit_request`.
 2. `page::write::write_page` validates the LPN and page bounds, allocates a free
    physical page through `page::map::get_free_page`, and for an already mapped
-   LPN reads the old page into a reusable buffer.
+   LPN reads the old page into a reusable buffer. `get_free_page` tries the
+   segment's next-free cursor first and falls back to the `use_bits` scan for
+   holes.
 3. The new bytes are spliced into the whole-page buffer. A whole-page request
    uses the caller's slice directly.
 4. `Device::write_page` calls the backend and maps a short write to `EIO`.
@@ -241,7 +245,9 @@ count, and zero disables the cache.
 pins its free page count, copies each valid page through the read and write
 paths, records erase begin, erases the segment through
 `Device::erase_segment`, flushes the journal, resets segment metadata and the
-GC bit, then records erase done. Recovery repeats an interrupted erase before
+GC bit, then records erase done. The copy loop reuses one page-sized buffer and
+one victim LPN snapshot held on `PageFtl` for the FTL's lifetime instead of
+allocating per live page. Recovery repeats an interrupted erase before
 installing the mapping.
 
 The collector thread sleeps for one-second intervals, checks the per-handle
