@@ -9,7 +9,7 @@ use std::io;
 
 use crate::bits;
 use crate::device::device_address;
-use crate::ftl::PageFtl;
+use crate::ftl::page::PageFtl;
 use crate::{pr_err, pr_warn};
 
 /// Pick the next free physical page.
@@ -96,7 +96,7 @@ mod tests {
         ramdisk::Ramdisk, Device, Geometry, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS,
         DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE, PADDR_EMPTY,
     };
-    use crate::ftl::PageFtlSegment;
+    use crate::ftl::page::PageFtlSegment;
 
     const NR_SEGMENTS: usize = 3;
     const PAGES_PER_SEGMENT: usize = 16;

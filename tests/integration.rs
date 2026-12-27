@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use ftl_rust::device::DeviceModule;
 use ftl_rust::flash::FlashHandle;
-use ftl_rust::ftl::PAGE_FTL_IOCTL_TRIM;
+use ftl_rust::ftl::page::PAGE_FTL_IOCTL_TRIM;
 use ftl_rust::module::{self, PAGE_FTL_MODULE};
 
 /// C's `BLOCK_SIZE`, the transfer size of every request

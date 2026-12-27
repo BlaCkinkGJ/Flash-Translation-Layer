@@ -3,8 +3,8 @@
 The page FTL keeps its L2P table and allocator state in the trailing device
 segments. Recovery stays on the device, so no host filesystem is required.
 This document covers the on-device layout, record formats, write ordering and
-open-time recovery. The source is `src/ftl/journal.rs` and
-`src/ftl/journal/`.
+open-time recovery. The source is `src/ftl/page/journal.rs` and
+`src/ftl/page/journal/`.
 
 ## Device layout
 
@@ -235,10 +235,10 @@ previously programmed pages.
 
 | File | Responsibility |
 | --- | --- |
-| `src/ftl/journal.rs` | facade, `JournalState`, shared constants |
-| `src/ftl/journal/layout.rs` | slot placement and capacity search |
-| `src/ftl/journal/codec.rs` | record and checkpoint encoding and validation |
-| `src/ftl/journal/write.rs` | append, checkpoint write and compaction |
-| `src/ftl/journal/recovery.rs` | checkpoint selection, replay, state rebuild |
-| `src/ftl/journal/storage.rs` | page read, page write, erase and device flush |
-| `src/ftl/journal/noop.rs` | no-op entry points for `no-journal` builds |
+| `src/ftl/page/journal.rs` | facade, `JournalState`, shared constants |
+| `src/ftl/page/journal/layout.rs` | slot placement and capacity search |
+| `src/ftl/page/journal/codec.rs` | record and checkpoint encoding and validation |
+| `src/ftl/page/journal/write.rs` | append, checkpoint write and compaction |
+| `src/ftl/page/journal/recovery.rs` | checkpoint selection, replay, state rebuild |
+| `src/ftl/page/journal/storage.rs` | page read, page write, erase and device flush |
+| `src/ftl/page/journal/noop.rs` | no-op entry points for `no-journal` builds |
