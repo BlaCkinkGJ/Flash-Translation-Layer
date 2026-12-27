@@ -303,6 +303,8 @@ block. A whole-page write programs the caller's bytes directly. Each log
 append advances `next_page` after the program attempt and updates
 `page_map[offset]` only on success.
 
+![Block FTL active log block and page map](figures/block-ftl-log-block.svg)
+
 `merge::merge_lbn` reserves a free segment, copies offsets `0..P` in increasing
 order into the target, then switches `block_map`, clears the log block and
 erases the old data and log segments. A read or program failure erases the
