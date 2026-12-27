@@ -12,7 +12,7 @@ use crate::bits;
 use crate::device::{device_address, DeviceDirection};
 use crate::ftl::page;
 use crate::ftl::page::journal;
-use crate::ftl::page::{PageFtl, PageRequest};
+use crate::ftl::page::{PageFtl, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
 use crate::{pr_debug, pr_err};
 
 /// Sort the GC list, unlink its head and pin the victim's free page count to
@@ -75,7 +75,7 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
     let page_size = pgftl.dev().page_size();
     let data = &mut buffer[..page_size];
     let mut request = PageRequest::new(DeviceDirection::Write, lpn * page_size, data);
-    let ret = match page::write::write_page(pgftl, &mut request) {
+    let ret = match page::write::write_page_no_collect(pgftl, &mut request) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
     };
@@ -113,11 +113,19 @@ fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
 /// Garbage collect one segment.
 ///
 /// # Errors
-/// The copy's error when a valid page cannot be relocated, then the erase's
-/// error. Both leave the victim unlinked and its GC bit set.
+/// `EFAULT` when free pages outside the victim cannot hold its live pages, the
+/// copy's error when a valid page cannot be relocated, then the erase's error.
+/// Copy and erase errors leave the victim unlinked and its GC bit set.
 pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
-    let Some(segnum) = pick_gc_target(pgftl) else {
+    if pgftl.gc_list.is_empty() {
         pr_debug!("gc target segment doesn't exist");
+        return Ok(());
+    }
+    if !can_collect(pgftl) {
+        pr_err!("gc relocation reserve is exhausted");
+        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+    }
+    let Some(segnum) = pick_gc_target(pgftl) else {
         return Ok(());
     };
     pr_debug!("current segnum: {}", segnum);
@@ -143,7 +151,7 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
 }
 
 /// Garbage collect up to `gc_ratio * nr_segments` segments, stopping when the
-/// list is empty.
+/// list is empty or the relocation reserve runs out.
 ///
 /// # Errors
 /// The dispatch error, unchanged.
@@ -161,6 +169,10 @@ pub fn gc_from_list(
             let ControlFlow::Continue(idx) = state else {
                 return Ok(state);
             };
+            if !can_collect(pgftl) {
+                pr_err!("garbage collection stopped at the relocation reserve");
+                return Ok(ControlFlow::Break(idx as isize));
+            }
             let ret = page::core::submit_request(pgftl, request)?;
             if ret != 0 {
                 pr_err!("garbage collection from list failed");

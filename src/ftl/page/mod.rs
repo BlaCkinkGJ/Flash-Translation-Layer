@@ -162,9 +162,15 @@
 //!   The port splits it into `gc_thread_iteration` and `gc_pass` so a test can
 //!   drive one turn, and builds the erase request per pass where C reuses one
 //!   (`:38-42`). `page_ftl_do_gc` never reads the request.
-//! - The thread's pause is `std::thread::sleep`. C asserts `nanosleep` returns 0
-//!   (`page-core.c:55`), so an interrupting signal aborts the process there,
-//!   while the port resumes the pause.
+//! - C's fixed one-second sleep (`page-core.c:35`, `:55`) is gone. The collector
+//!   parks until a wakeup signal from a threshold crossing, a newly queued
+//!   segment, a synchronous collection, or close. One wakeup loops bounded
+//!   passes until free pages recover above the watermark or the GC list empties.
+//! - A write that reaches the one-segment relocation reserve runs one bounded
+//!   collection pass before allocating. GC refuses to copy a victim whose live
+//!   pages do not fit in the free pages outside the victim, so exhaustion fails
+//!   at the reserve instead of leaving a half-copied victim. A small geometry
+//!   still collects at least one segment per pass.
 //! - The page FTL keeps an on-device journal and two alternating checkpoint
 //!   slots in the last reserved segments. Data allocation, GC and the mapping
 //!   table stop at `user_segments`. A slot takes one segment for ramdisk and

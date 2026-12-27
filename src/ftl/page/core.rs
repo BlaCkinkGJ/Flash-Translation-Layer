@@ -4,8 +4,10 @@
 //! `open_without_collector`, `close_with_status` and [`submit_request`] mirror C's `page_ftl_open`,
 //! `page_ftl_close` and `page_ftl_submit_request`. The statics mirror the
 //! file's: `alloc_bitmap`, `init_segment`, `init_map`, the GC thread's
-//! `gc_thread_iteration` turn and `gc_pass` body. C's
-//! `page_ftl_segment_data_init` lives here as [`segment_data_init`], which
+//! `gc_thread_iteration` turn and `gc_pass` body. The collector parks instead of
+//! sleeping one second and runs bounded passes until free pages recover or the
+//! GC list empties. C's `page_ftl_segment_data_init` lives here as
+//! [`segment_data_init`], which
 //! [`crate::ftl::page::gc`] calls. `page_ftl_free_segments` and
 //! `page_ftl_init_bus_lock` have no port: the buffers are owned here and the
 //! lock array is deleted (see the deviations in [`crate::ftl::page`]).
@@ -17,7 +19,6 @@
 use core::ffi::c_int;
 use core::mem;
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::time::Duration;
 use std::ffi::CStr;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -30,15 +31,8 @@ use crate::device::{DeviceDirection, PADDR_EMPTY};
 use crate::ftl::page;
 use crate::ftl::page::cache::PageCache;
 use crate::ftl::page::journal;
-use crate::ftl::page::{
-    PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_RATIO,
-    PAGE_FTL_GC_THRESHOLD,
-};
+use crate::ftl::page::{PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_CACHE_PAGES};
 use crate::{pr_debug, pr_err, pr_warn};
-
-/// C's `req.tv_sec = 1` (`ftl/page/page-core.c:35`), the pause between two GC
-/// thread turns.
-const GC_THREAD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// C's `BITS_TO_UINT64_ALIGN`: the bytes one bitmap of `bits` bits takes, one
 /// `u64` bucket per 64 bits.
@@ -152,24 +146,36 @@ pub fn submit_request(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Res
 }
 
 /// C's GC thread loop body (`ftl/page/page-core.c:57-71`): skip while more than
-/// [`PAGE_FTL_GC_THRESHOLD`] of the pages are free, otherwise collect up to
-/// [`PAGE_FTL_GC_RATIO`] of the segments. `page_ftl_do_gc` never reads its
-/// request, so this builds one per pass where C reused one.
+/// [`crate::ftl::page::PAGE_FTL_GC_THRESHOLD`] of the pages are free, otherwise
+/// collect one bounded pass. `page_ftl_do_gc` never reads its request, so this
+/// builds one per pass where C reused one.
 fn gc_pass(pgftl: &mut PageFtl) -> io::Result<isize> {
-    let total_pages = pgftl.user_segments() * pgftl.dev().pages_per_segment();
     let free_pages = pgftl.free_pages();
-    if free_pages as f64 > total_pages as f64 * PAGE_FTL_GC_THRESHOLD {
+    if !page::gc::threshold_reached(pgftl, free_pages) {
         return Ok(0);
     }
-
-    let mut request = PageRequest::erase();
-    page::gc::gc_from_list(pgftl, &mut request, PAGE_FTL_GC_RATIO)
+    page::gc::run_gc_pass(pgftl)
 }
 
-/// One turn of C's GC thread loop after the sleep (`ftl/page/page-core.c:55-70`):
-/// run one pass and stop when it fails. Returns whether the loop continues. The
-/// thread checks the exit request before taking the lock, so this runs only
-/// when no exit is asked.
+/// Whether the collector has a collectible segment while free pages are under
+/// the trigger watermark.
+fn collector_work_pending(pgftl: &PageFtl) -> bool {
+    !pgftl.gc_list.is_empty()
+        && page::gc::threshold_reached(pgftl, pgftl.free_pages())
+        && page::gc::can_collect(pgftl)
+}
+
+/// Wake the collector when this FTL has a running collector thread.
+pub(crate) fn wake_collector(pgftl: &PageFtl) {
+    if let Some(handle) = pgftl.gc_thread.as_ref() {
+        handle.thread().unpark();
+    }
+}
+
+/// One turn of the GC thread loop (`ftl/page/page-core.c:55-70`): run one pass
+/// and stop when it fails. Returns whether the loop continues. The thread
+/// checks the exit request before taking the lock, so this runs only when no
+/// exit is asked.
 fn gc_thread_iteration(pgftl: &mut PageFtl) -> bool {
     match gc_pass(pgftl) {
         Ok(_) => true,
@@ -197,21 +203,31 @@ pub(crate) fn spawn_collector(
         .spawn(move || gc_thread_main(state, stop))
 }
 
-/// C's `page_ftl_gc_thread` (`ftl/page/page-core.c:33`): sleep, then run one
-/// [`gc_thread_iteration`] until the stop flag is raised or a pass fails.
+/// C's `page_ftl_gc_thread` (`ftl/page/page-core.c:33`): wait for a wakeup,
+/// then run bounded passes until free pages recover or the GC list empties.
 fn gc_thread_main(state: Arc<Mutex<PageFtl>>, stop: Arc<AtomicBool>) {
-    std::iter::repeat_with(|| {
-        std::thread::sleep(GC_THREAD_INTERVAL);
+    loop {
         if stop.load(Ordering::SeqCst) {
-            return false;
+            return;
         }
-        let mut pgftl = crate::ftl::lock_recover(&state);
-        gc_thread_iteration(&mut pgftl)
-    })
-    .take_while(|&keep_going| keep_going)
-    .for_each(drop);
+        let keep_going = {
+            let mut pgftl = crate::ftl::lock_recover(&state);
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if collector_work_pending(&pgftl) {
+                gc_thread_iteration(&mut pgftl)
+            } else {
+                drop(pgftl);
+                std::thread::park();
+                true
+            }
+        };
+        if !keep_going {
+            return;
+        }
+    }
 }
-
 /// C's `page_ftl_open` setup without a collector thread.
 ///
 /// The shared page FTL handle spawns the collector under its state mutex after

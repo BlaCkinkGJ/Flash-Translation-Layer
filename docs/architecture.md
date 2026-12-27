@@ -260,9 +260,15 @@ paths, records erase begin, erases the segment through
 GC bit, then records erase done. Recovery repeats an interrupted erase before
 installing the mapping.
 
-The collector thread sleeps for one-second intervals, checks the per-handle
-stop flag, locks the shared `PageFtl` state mutex, and calls `gc_pass` while
-free pages are under `PAGE_FTL_GC_THRESHOLD`. `PAGE_FTL_IOCTL_TRIM` drives
+The collector thread parks until a signal, checks the per-handle stop flag, and
+locks the shared `PageFtl` state mutex. It wakes when a write crosses
+`PAGE_FTL_GC_THRESHOLD`, an invalidate queues a segment, or a synchronous
+collection leaves more work. Each turn runs bounded passes, capped by
+`PAGE_FTL_GC_RATIO` with a one-segment floor, until free pages recover above
+the threshold or the GC list empties. A write that reaches the relocation
+reserve (one segment of free pages) runs one bounded collection pass before
+allocating, and refuses collection when the queued victim's live pages would
+not fit in the remaining free pages. `PAGE_FTL_IOCTL_TRIM` drives
 `page::gc::gc_from_list` directly under the same state mutex.
 
 ## 8. Geometry and configuration
