@@ -668,3 +668,52 @@ fn crash_after_merge_begin_rolls_back_target_and_keeps_log_data() {
     fixture.write_at(0, &page(0xB1)).unwrap();
     assert_eq!(read_page(&mut fixture, 0, 0), page(0xB1));
 }
+
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn checkpoint_compaction_alternates_slots_and_recovery_picks_newest() {
+    let mut fixture = BlockFixture::new(8, 4);
+    assert_eq!(fixture.open(None), 0);
+    fixture.write_at(0, &page(0xA1)).unwrap();
+    crate::ftl::block::journal::compact(&mut fixture.ftl).unwrap();
+    let first = fixture.ftl.journal.as_ref().unwrap();
+    assert_eq!(first.active_slot, Some(0));
+    assert_eq!(first.generation, 1);
+
+    fixture.write_at(0, &page(0xB1)).unwrap();
+    crate::ftl::block::journal::compact(&mut fixture.ftl).unwrap();
+    let second = fixture.ftl.journal.as_ref().unwrap();
+    assert_eq!(second.active_slot, Some(1));
+    assert_eq!(second.generation, 2);
+
+    assert_eq!(fixture.open(None), 0);
+    let recovered = fixture.ftl.journal.as_ref().unwrap();
+    assert_eq!(recovered.active_slot, Some(1));
+    assert_eq!(recovered.generation, 2);
+    assert_eq!(read_page(&mut fixture, 0, 0), page(0xB1));
+}
+
+#[cfg(not(feature = "no-journal"))]
+#[test]
+fn recovery_quarantines_a_pending_segment_when_erase_fails() {
+    let mut fixture = BlockFixture::new(8, 4);
+    assert_eq!(fixture.open(None), 0);
+    fixture.write_at(0, &page(0xA1)).unwrap();
+    fixture.fail_meta_write_in(1);
+    assert!(fixture.trim().is_err());
+    let target = fixture
+        .ftl
+        .segments
+        .iter()
+        .position(|&kind| kind == SegmentKind::Pending)
+        .expect("pending merge target") as u32;
+
+    fixture.fail_erase_in(0);
+    assert_eq!(fixture.open(None), 0);
+    assert_eq!(
+        fixture.ftl.segments[target as usize],
+        SegmentKind::Quarantined
+    );
+    assert!(bits::get_bit(&fixture.ftl.quarantine, target as u64));
+    assert_eq!(read_page(&mut fixture, 0, 0), page(0xA1));
+}
