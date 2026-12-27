@@ -209,10 +209,47 @@ close compaction, so the next `open()` replays the journal. A failed
 compaction marks the journal broken and also leaves the last durable
 checkpoint and journal for the next `open()` to recover.
 
+## Block FTL journal
+
+`BlockFtl` uses the same trailing layout: two alternating checkpoint slots
+and one append-only journal segment. Its layout search accounts for the larger
+checkpoint body, which stores one byte per user segment kind, the block map
+and every log block page map. The user segment count is the device segment
+count minus `2 * slot_segments + 1`.
+
+| Value | Kind | Payload | Replay effect |
+| ---: | --- | --- | --- |
+| 1 | `LogActivate` | LBN, log block index, segment | Activate a log block |
+| 2 | `LogClaim` | LBN, offset, page | Advance `next_page` before programming |
+| 3 | `LogCommit` | LBN, offset, page | Set the log page map entry |
+| 4 | `MergeBegin` | LBN, target | Reserve the merge target as pending |
+| 5 | `MergeCommit` | LBN, target | Switch the block and retire old segments |
+| 6 | `EraseDone` | segment | Release a pending segment to the free list |
+| 7 | `Quarantine` | segment | Mark a pending segment quarantined |
+
+A log write claims the next page and flushes the claim record before the
+device program. After the program and device flush it appends a commit record.
+A failed program leaves the claimed page unavailable and keeps the previous
+mapping. A merge records its target before copying pages, flushes the target
+pages, then appends the commit record. A crash before that commit rolls back
+the target and keeps the old mapping and log block. Old data and log segments
+become pending at commit and are erased before release or quarantine.
+
+A block checkpoint body holds the complete segment-kind array, the block map
+and each log block header with its page map. The body pages are written in
+increasing page order, then the header page, with a device flush after each
+phase. The inactive slot is erased first, so the previous generation stays
+valid until the new header is durable. Recovery selects the highest valid
+generation, replays complete records after its end sequence, stops at a torn
+tail and rejects a later valid record behind that tail. Corrupt checkpoint
+state with no valid slot fails `open`. Pending segments replayed from the
+journal or checkpoint are erased and journaled as completed before `open`
+returns.
+
 ## Disabling the journal
 
-Build with the `no-journal` feature to remove the journal and checkpoint layer
-for volatile performance measurements:
+Build with the `no-journal` feature to remove the page and block journal and
+checkpoint layers for volatile performance measurements:
 
 ```bash
 cargo test --lib --features no-journal
@@ -242,3 +279,6 @@ previously programmed pages.
 | `src/ftl/page/journal/recovery.rs` | checkpoint choice, replay, rebuild |
 | `src/ftl/page/journal/storage.rs` | page I/O, erase and device flush |
 | `src/ftl/page/journal/noop.rs` | no-op entry points for `no-journal` builds |
+| `src/ftl/block/journal.rs` | block journal facade and shared state |
+| `src/ftl/block/journal/engine.rs` | block records, checkpoints and recovery |
+| `src/ftl/block/journal/noop.rs` | block no-op entry points |

@@ -7,7 +7,7 @@ re-run it.
 
 ## Header guards
 
-Each of the three headers wraps its declarations in `#ifndef FOO_H`. The guard
+Each of the four headers wraps its declarations in `#ifndef FOO_H`. The guard
 keeps a second include in the same translation unit from redefining a struct,
 prototype or macro.
 
@@ -16,8 +16,9 @@ prototype or macro.
 | `FLASH_H` | `include/flash.h` | `make consumer-check` |
 | `MODULE_H` | `include/module.h` | `make consumer-check` |
 | `PAGE_H` | `include/page.h` | `make consumer-check` |
+| `BLOCK_H` | `include/block.h` | `make consumer-check` |
 
-`make consumer-check` compiles all three headers with gcc at `-Werror`.
+`make consumer-check` compiles all four headers with gcc at `-Werror`.
 
 ## C++ wrappers
 
@@ -37,7 +38,7 @@ $ echo $?
 0
 ```
 
-with `all.cpp` including all three headers. It compiles, which exercises
+with `all.cpp` including all four headers. It compiles, which exercises
 the C++ half of every wrapper and every `static_assert` macro, and a probe
 that calls `ffi_module_init` leaves `U _ffi_module_init` in the object file,
 the unmangled name the archive exports.
@@ -110,7 +111,8 @@ feature is the Rust side of `-DENABLE_LOG_SILENT` and swaps `pr_info!`,
 (`.github/workflows/build.yml:78-79`). `legacy-random` drops the `getentropy`
 seed (`benchmark.rs:514-515`). The four backend features select a backend module
 into the tree through `src/device/mod.rs` and the page FTL factory.
-`no-journal` swaps the journal module for its no-op entry points, and `file`
+`no-journal` swaps both the page and block journal modules for their no-op
+entry points, and `file`
 adds the persistent file backend. The `nbd` feature only enables the `nbd-ftl`
 binary. File backend direct I/O comes from `backend.file.direct` in `ftl.yaml`,
 not from a cargo feature. It uses `O_DIRECT` on Linux and `F_NOCACHE` on macOS
@@ -215,6 +217,7 @@ real dependency cannot run on every machine.
 | `MemioApi` | `src/device/bluedbm.rs` | the libmemio entry points |
 | libmemio symbols | `src/device/bluedbm.rs` | the library in a test build |
 | `TestBackend`, `TestFaults` | `src/ftl/page/test_support.rs` | fault backend |
+| `BlockFixture` | `src/ftl/block/test_support.rs` | ordered backend |
 | `TestFlash` | `src/device/test_flash.rs` | persistent fault backend |
 | `BlockDevice` and `MockFtl` | `nbd-ftl.rs` | NBD FTL flush seam |
 
@@ -227,8 +230,10 @@ the NBD server's `BlockDevice` trait so flush commands and failures can be
 observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
-`Board::badseg_bitmap_len` in `src/device/mod.rs`, and the `RESERVED_SEGMENTS`
-constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`.
+`Board::badseg_bitmap_len` in `src/device/mod.rs`, the `RESERVED_SEGMENTS`
+constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`, and
+`total_segments_for_user` in `src/ftl/block/journal/engine.rs` and
+`src/ftl/block/journal/noop.rs` for the block fixture.
 
 `page::core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then

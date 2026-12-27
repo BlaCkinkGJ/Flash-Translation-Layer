@@ -1,7 +1,7 @@
 # The C ABI
 
 Every implementation in this tree is Rust. The archive the build produces is
-`libftl_rust.a`, and the C surface is the three headers under `include/`.
+`libftl_rust.a`, and the C surface is the four headers under `include/`.
 This document explains that boundary, what a consumer can call, and how the
 tree proves it still works.
 
@@ -9,19 +9,23 @@ tree proves it still works.
 
 The C surface is the flash module boundary:
 
-- `include/module.h`: `ffi_module_init` and `ffi_module_exit`.
+- `include/module.h`: `ffi_module_init`, `ffi_module_exit`,
+  `PAGE_FTL_MODULE` and `BLOCK_FTL_MODULE`.
 - `include/flash.h`: `struct flash_device`, `struct flash_operations`
   (`open`, `write`, `read`, `ioctl`, `close` and `flush`), and
   `ffi_flash_module_init` and `ffi_flash_module_exit`.
 - `include/page.h`: `PAGE_FTL_IOCTL_TRIM`, used with `flash->f_op->ioctl`.
+- `include/block.h`: `BLOCK_FTL_IOCTL_TRIM`, used with `flash->f_op->ioctl`.
 
 The internal `device.h`, `file.h`, backend headers, utility headers, generated
 geometry header and module entry points for the FTL and device layers were
-removed in issue #182. C consumers reach the page FTL only through
+removed in issue #182. C consumers reach the page and block FTLs only through
 `flash->f_op`, and device backends are selected by the flags passed to
 `ffi_module_init` (`module.h` defines the non-default flags, including
-`FILE_MODULE`). Rust callers use `module::init` and the safe `FlashHandle`
-methods. The C module and flash shims remain for compatibility.
+`FILE_MODULE`). `BLOCK_FTL_MODULE` selects the block mapping module while
+`PAGE_FTL_MODULE` remains the default. Rust callers use `module::init` and the
+safe `FlashHandle` methods. The C module and flash shims remain for
+compatibility.
 
 ## Why the headers still say `extern "C"`
 
@@ -59,11 +63,10 @@ asserted on both sides:
 mirrors in `src/ffi_flash.rs` and run under `make test`.
 
 Everything below the flash handle is a Rust type: `FlashHandle`, `Ftl`,
-`PageFtl`, `Device`, `Board`, `DeviceBackend`, `PageRequest`,
+`PageFtl`, `BlockFtl`, `Device`, `Board`, `DeviceBackend`, `PageRequest`,
 `FileDevice`, the journal state and the backend structs. They carry no
-`repr(C)` and cross no C prototype. Journal and
-checkpoint persistence stays on the device, so it adds no host checkpoint path
-and no C symbol.
+`repr(C)` and cross no C prototype. Journal and checkpoint persistence stays on
+the device, so it adds no host checkpoint path and no C symbol.
 
 ## Ownership and lifetime
 
@@ -79,7 +82,8 @@ and no C symbol.
   `#[repr(C)] flash_device` first.
 - `PageFtlHandle` owns `Arc<Mutex<PageFtl>>` and a collector stop flag. Its
   `Ftl` methods lock the state mutex, so the collector and callers share the
-  FTL without raw pointers. `PageFtl` owns `Device`, which owns `Board` and one
+  FTL without raw pointers. `BlockFtl` implements `Ftl` directly because it
+  has no background thread. Both own `Device`, which owns `Board` and one
   boxed `DeviceBackend`. Dropping the FTL drops the backend and its buffers.
   No C request type exists between the FTL and the backend.
 
@@ -108,7 +112,8 @@ inventory.
 compiles a C consumer with `-Wall -Wextra -Werror`, links it against
 `libftl_rust.a`, and runs it. The consumer calls `ffi_module_init` with
 `PAGE_FTL_MODULE` and `RAMDISK_MODULE`, calls `flash->f_op->open`, writes,
-reads, verifies the bytes, closes and calls `ffi_module_exit`.
+reads, verifies the bytes, closes and calls `ffi_module_exit`. It then opens
+`BLOCK_FTL_MODULE`, issues `BLOCK_FTL_IOCTL_TRIM`, closes and exits.
 `flash->f_op->flush` returns 0 after persisting pending writes or a negated
 errno. The `ffi_flash` unit tests exercise the shim and its NULL-handle
 rejection.
