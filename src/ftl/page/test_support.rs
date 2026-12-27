@@ -18,7 +18,7 @@ use crate::device::{
     PADDR_EMPTY,
 };
 use crate::ftl::page;
-use crate::ftl::{PageFtl, PageFtlSegment, PageRequest};
+use crate::ftl::page::{PageFtl, PageFtlSegment, PageRequest};
 
 /// `u64` words reserved for one segment's `use_bits` bitmap. Large enough for
 /// any geometry a test uses.
@@ -250,7 +250,7 @@ impl CoreFixture {
         dev.open(None, libc::O_CREAT | libc::O_RDWR)
             .expect("ramdisk open");
         dev.board_mut().set_geometry(narrow_geometry(
-            nr_segments + crate::ftl::journal::RESERVED_SEGMENTS,
+            nr_segments + crate::ftl::page::journal::RESERVED_SEGMENTS,
             pages_per_segment,
         ));
         faults.keep_geometry.store(true, Ordering::SeqCst);

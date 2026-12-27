@@ -1,7 +1,7 @@
 use std::io;
 
 use crate::device::device_address;
-use crate::ftl::PageFtl;
+use crate::ftl::page::PageFtl;
 
 use super::codec::{self, CheckpointBody, CheckpointHeader};
 use super::layout;

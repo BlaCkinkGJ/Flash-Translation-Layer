@@ -8,7 +8,7 @@
 //! `page_ftl_segment_data_init` lives here as [`segment_data_init`], which
 //! [`crate::ftl::page::gc`] calls. `page_ftl_free_segments` and
 //! `page_ftl_init_bus_lock` have no port: the buffers are owned here and the
-//! lock array is deleted (see the deviations in [`crate::ftl`]).
+//! lock array is deleted (see the deviations in [`crate::ftl::page`]).
 //!
 //! `open_without_collector` recovers the newest on-device checkpoint and journal through the
 //! journal module, and `close_with_status` compacts the journal into a new checkpoint
@@ -27,9 +27,11 @@ use crate::bits;
 #[cfg(test)]
 use crate::device::device_address;
 use crate::device::{DeviceDirection, PADDR_EMPTY};
-use crate::ftl::journal;
 use crate::ftl::page;
-use crate::ftl::{PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD};
+use crate::ftl::page::journal;
+use crate::ftl::page::{
+    PageFtl, PageFtlSegment, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// C's `req.tv_sec = 1` (`ftl/page/page-core.c:35`), the pause between two GC
@@ -357,7 +359,7 @@ mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
     use crate::ftl::page::interface::PageFtlHandle;
-    use crate::ftl::test_support::{CoreFixture, TestFaults};
+    use crate::ftl::page::test_support::{CoreFixture, TestFaults};
     use crate::ftl::Ftl;
     use std::sync::Arc;
 
