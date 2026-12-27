@@ -2,7 +2,7 @@
 //!
 //! The last `2 * slot_segments + 1` device segments are reserved: two
 //! alternating checkpoint slots followed by one append-only journal segment.
-//! The block map, log slots, segment roles and quarantine bits recover from the
+//! The block map, log blocks, segment roles and quarantine bits recover from the
 //! newest valid checkpoint plus the complete journal prefix after it. A clean
 //! close compacts the journal into a checkpoint and erases the journal.
 //!

@@ -1,10 +1,11 @@
-//! Block FTL segment allocation, log slot lookup and range checks.
+//! Block FTL segment allocation, log block lookup and range checks.
 
 use anyhow::{bail, Result};
 
 use crate::bits;
 use crate::device::PADDR_EMPTY;
-use crate::ftl::block::{os_error, BlockFtl, LogSlot, SegmentKind};
+use crate::ftl::block;
+use crate::ftl::block::{BlockFtl, LogBlock, SegmentKind};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// Take one erased segment from the free list.
@@ -14,7 +15,7 @@ use crate::{pr_debug, pr_err, pr_warn};
 pub(crate) fn allocate_segment(ftl: &mut BlockFtl) -> Result<u32> {
     ftl.free_segments.pop_front().ok_or_else(|| {
         pr_err!("block FTL has no free segment");
-        os_error(libc::ENOSPC)
+        block::os_error(libc::ENOSPC)
     })
 }
 
@@ -58,33 +59,33 @@ pub(crate) fn quarantine_segment(ftl: &mut BlockFtl, segment: u32) {
     }
 }
 
-/// Find the active log slot owned by `lbn`.
-pub(crate) fn active_slot_for(ftl: &BlockFtl, lbn: usize) -> Option<usize> {
-    let slot = *ftl.log_of.get(lbn)?;
-    if slot == PADDR_EMPTY {
+/// Find the active log block owned by `lbn`.
+pub(crate) fn active_log_block(ftl: &BlockFtl, lbn: usize) -> Option<usize> {
+    let log_block = *ftl.log_of.get(lbn)?;
+    if log_block == PADDR_EMPTY {
         return None;
     }
-    let index = slot as usize;
+    let index = log_block as usize;
     ftl.log_blocks
         .get(index)
         .filter(|block| block.owner == lbn as u32 && block.pbn != PADDR_EMPTY)
         .map(|_| index)
 }
 
-/// Find an inactive log slot.
-pub(crate) fn free_log_slot(ftl: &BlockFtl) -> Option<usize> {
+/// Find an inactive log block entry.
+pub(crate) fn free_log_block(ftl: &BlockFtl) -> Option<usize> {
     ftl.log_blocks
         .iter()
-        .position(|slot| slot.owner == PADDR_EMPTY && slot.pbn == PADDR_EMPTY)
+        .position(|log_block| log_block.owner == PADDR_EMPTY && log_block.pbn == PADDR_EMPTY)
 }
 
-/// Find the oldest active log slot, breaking age ties by slot index.
-pub(crate) fn oldest_active_slot(ftl: &BlockFtl) -> Option<usize> {
+/// Find the oldest active log block, breaking age ties by entry index.
+pub(crate) fn oldest_active_log_block(ftl: &BlockFtl) -> Option<usize> {
     ftl.log_blocks
         .iter()
         .enumerate()
-        .filter(|(_, slot)| slot.owner != PADDR_EMPTY)
-        .min_by_key(|(index, slot)| (slot.age, *index))
+        .filter(|(_, log_block)| log_block.owner != PADDR_EMPTY)
+        .min_by_key(|(index, log_block)| (log_block.age, *index))
         .map(|(index, _)| index)
 }
 
@@ -96,14 +97,15 @@ pub(crate) fn lookup(ftl: &BlockFtl, lbn: usize, offset: usize) -> Option<(u32, 
     if lbn >= ftl.logical_blocks || offset >= ftl.pages_per_segment() {
         return None;
     }
-    active_slot_for(ftl, lbn)
+    active_log_block(ftl, lbn)
         .and_then(|index| {
-            let slot = &ftl.log_blocks[index];
-            slot.page_map
+            let log_block = &ftl.log_blocks[index];
+            log_block
+                .page_map
                 .get(offset)
                 .copied()
                 .filter(|&page| page != PADDR_EMPTY)
-                .map(|page| (slot.pbn, page))
+                .map(|page| (log_block.pbn, page))
         })
         .or_else(|| {
             ftl.block_map
@@ -118,7 +120,7 @@ pub(crate) fn lookup(ftl: &BlockFtl, lbn: usize, offset: usize) -> Option<(u32, 
 pub(crate) fn checked_range(ftl: &BlockFtl, offset: usize, len: usize) -> Result<()> {
     if ftl.logical_blocks == 0 || ftl.block_map.len() != ftl.logical_blocks || ftl.capacity == 0 {
         pr_err!("block FTL is not open");
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     }
     if offset > ftl.capacity || len > ftl.capacity - offset {
         pr_err!(
@@ -127,7 +129,7 @@ pub(crate) fn checked_range(ftl: &BlockFtl, offset: usize, len: usize) -> Result
             len,
             ftl.capacity
         );
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     }
     Ok(())
 }
@@ -174,23 +176,23 @@ pub(crate) fn page_chunks(
     })
 }
 
-/// Mark a slot active and initialize its owner, age, cursor and page map.
-pub(crate) fn activate_log_slot(ftl: &mut BlockFtl, slot_index: usize, lbn: usize, pbn: u32) {
-    let slot: &mut LogSlot = &mut ftl.log_blocks[slot_index];
-    slot.pbn = pbn;
-    slot.owner = lbn as u32;
-    slot.age = ftl.next_age;
+/// Mark a log block active and initialize its owner, age, cursor and page map.
+pub(crate) fn activate_log_block(ftl: &mut BlockFtl, log_block_index: usize, lbn: usize, pbn: u32) {
+    let log_block: &mut LogBlock = &mut ftl.log_blocks[log_block_index];
+    log_block.pbn = pbn;
+    log_block.owner = lbn as u32;
+    log_block.age = ftl.next_age;
     ftl.next_age = ftl.next_age.wrapping_add(1);
-    slot.next_page = 0;
-    slot.page_map.fill(PADDR_EMPTY);
-    ftl.log_of[lbn] = slot_index as u32;
+    log_block.next_page = 0;
+    log_block.page_map.fill(PADDR_EMPTY);
+    ftl.log_of[lbn] = log_block_index as u32;
     ftl.segments[pbn as usize] = SegmentKind::Log;
     pr_debug!("allocated log block (lbn: {}, segment: {})", lbn, pbn);
 }
 
-/// Mark a slot inactive after its log block has been merged.
-pub(crate) fn deactivate_log_slot(ftl: &mut BlockFtl, slot_index: usize) {
-    ftl.log_blocks[slot_index].reset();
+/// Mark a log block inactive after it has been merged.
+pub(crate) fn deactivate_log_block(ftl: &mut BlockFtl, log_block_index: usize) {
+    ftl.log_blocks[log_block_index].reset();
 }
 
 /// Print a short warning when a merge leaves a quarantined segment behind.

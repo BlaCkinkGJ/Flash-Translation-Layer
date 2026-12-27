@@ -214,12 +214,12 @@ checkpoint and journal for the next `open()` to recover.
 `BlockFtl` uses the same trailing layout: two alternating checkpoint slots
 and one append-only journal segment. Its layout search accounts for the larger
 checkpoint body, which stores one byte per user segment kind, the block map
-and every log slot page map. The user segment count is the device segment
+and every log block page map. The user segment count is the device segment
 count minus `2 * slot_segments + 1`.
 
 | Value | Kind | Payload | Replay effect |
 | ---: | --- | --- | --- |
-| 1 | `LogActivate` | LBN, slot, segment | Initialize an active log slot |
+| 1 | `LogActivate` | LBN, log block index, segment | Activate a log block |
 | 2 | `LogClaim` | LBN, offset, page | Advance `next_page` before programming |
 | 3 | `LogCommit` | LBN, offset, page | Set the log page map entry |
 | 4 | `MergeBegin` | LBN, target | Reserve the merge target as pending |
@@ -232,11 +232,11 @@ device program. After the program and device flush it appends a commit record.
 A failed program leaves the claimed page unavailable and keeps the previous
 mapping. A merge records its target before copying pages, flushes the target
 pages, then appends the commit record. A crash before that commit rolls back
-the target and keeps the old mapping and log slot. Old data and log segments
+the target and keeps the old mapping and log block. Old data and log segments
 become pending at commit and are erased before release or quarantine.
 
 A block checkpoint body holds the complete segment-kind array, the block map
-and each log slot header with its page map. The body pages are written in
+and each log block header with its page map. The body pages are written in
 increasing page order, then the header page, with a device flush after each
 phase. The inactive slot is erased first, so the previous generation stays
 valid until the new header is durable. Recovery selects the highest valid

@@ -56,14 +56,14 @@ pub(crate) struct BackendState {
     pub(crate) fail_flush_in: Option<usize>,
 }
 
-fn consume_failure(slot: &mut Option<usize>) -> bool {
-    match slot {
+fn consume_failure(countdown: &mut Option<usize>) -> bool {
+    match countdown {
         Some(0) => {
-            *slot = None;
+            *countdown = None;
             true
         }
         Some(remaining) => {
-            *slot = Some(*remaining - 1);
+            *countdown = Some(*remaining - 1);
             false
         }
         None => false,

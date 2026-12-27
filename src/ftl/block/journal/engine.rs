@@ -5,10 +5,8 @@ use std::io;
 use crate::bits;
 use crate::crc32;
 use crate::device::{device_address, PADDR_EMPTY};
-use crate::ftl::block::{
-    os_error, try_collect, try_collect_deque, try_collect_results, try_vec, BlockFtl, LogSlot,
-    SegmentKind,
-};
+use crate::ftl::block;
+use crate::ftl::block::{BlockFtl, LogBlock, SegmentKind};
 use crate::pr_err;
 
 use super::{JournalState, Layout};
@@ -21,7 +19,7 @@ const RECORD_MAGIC: u32 = 0x4246_4a31;
 const RECORD_VERSION: u32 = 1;
 const RECORD_HEADER_BYTES: usize = 28;
 const CRC32_INIT: u32 = 0xffff_ffff;
-const SLOT_FIXED_BYTES: usize = 20;
+const LOG_BLOCK_FIXED_BYTES: usize = 20;
 
 const KIND_LOG_ACTIVATE: u32 = 1;
 const KIND_LOG_CLAIM: u32 = 2;
@@ -32,20 +30,20 @@ const KIND_ERASE_DONE: u32 = 6;
 const KIND_QUARANTINE: u32 = 7;
 
 fn block_geometry(user: usize) -> Option<(usize, usize)> {
-    let log_slots = (user / 8).max(1);
-    if user <= log_slots.checked_add(1)? {
+    let max_log_blocks = (user / 8).max(1);
+    if user <= max_log_blocks.checked_add(1)? {
         return None;
     }
-    Some((user - log_slots - 1, log_slots))
+    Some((user - max_log_blocks - 1, max_log_blocks))
 }
 
-fn slot_bytes(pages: usize) -> Option<usize> {
-    pages.checked_mul(4)?.checked_add(SLOT_FIXED_BYTES)
+fn log_block_bytes(pages: usize) -> Option<usize> {
+    pages.checked_mul(4)?.checked_add(LOG_BLOCK_FIXED_BYTES)
 }
 
-fn body_bytes(user: usize, logical: usize, log_slots: usize, pages: usize) -> Option<usize> {
+fn body_bytes(user: usize, logical: usize, max_log_blocks: usize, pages: usize) -> Option<usize> {
     user.checked_add(logical.checked_mul(4)?)?
-        .checked_add(log_slots.checked_mul(slot_bytes(pages)?)?)
+        .checked_add(max_log_blocks.checked_mul(log_block_bytes(pages)?)?)
 }
 
 fn slot_fits(
@@ -63,10 +61,10 @@ fn slot_fits(
     let Some(user) = total_segments.checked_sub(reserved) else {
         return false;
     };
-    let Some((logical, log_slots)) = block_geometry(user) else {
+    let Some((logical, max_log_blocks)) = block_geometry(user) else {
         return false;
     };
-    let Some(body) = body_bytes(user, logical, log_slots, pages_per_segment) else {
+    let Some(body) = body_bytes(user, logical, max_log_blocks, pages_per_segment) else {
         return false;
     };
     let body_pages = body.div_ceil(page_size);
@@ -150,11 +148,11 @@ fn checksum_parts(first: &[u8], second: &[u8]) -> u32 {
 }
 
 fn corrupted() -> anyhow::Error {
-    os_error(libc::EIO)
+    block::os_error(libc::EIO)
 }
 
 fn invalid_format() -> anyhow::Error {
-    os_error(libc::EINVAL)
+    block::os_error(libc::EINVAL)
 }
 
 fn split_prefix<'a>(
@@ -195,7 +193,7 @@ fn decode_kind(byte: u8) -> Option<SegmentKind> {
 struct State {
     block_map: Vec<u32>,
     log_of: Vec<u32>,
-    log_blocks: Vec<LogSlot>,
+    log_blocks: Vec<LogBlock>,
     segments: Vec<SegmentKind>,
     free_segments: VecDeque<u32>,
     quarantine: Vec<u64>,
@@ -205,14 +203,14 @@ struct State {
 fn empty_state(ftl: &BlockFtl) -> Result<State> {
     let quarantine_words = ftl.segments.len().div_ceil(64);
     Ok(State {
-        block_map: try_vec(ftl.logical_blocks, PADDR_EMPTY)?,
-        log_of: try_vec(ftl.logical_blocks, PADDR_EMPTY)?,
-        log_blocks: try_collect_results(
-            ftl.log_slots,
-            ftl.log_blocks.iter().map(LogSlot::clone).map(Ok),
+        block_map: block::try_vec(ftl.logical_blocks, PADDR_EMPTY)?,
+        log_of: block::try_vec(ftl.logical_blocks, PADDR_EMPTY)?,
+        log_blocks: block::try_collect_results(
+            ftl.max_log_blocks,
+            ftl.log_blocks.iter().map(LogBlock::clone).map(Ok),
         )?,
         segments: ftl.segments.clone(),
-        free_segments: try_collect_deque(
+        free_segments: block::try_collect_deque(
             ftl.segments.len(),
             ftl.segments
                 .iter()
@@ -221,7 +219,7 @@ fn empty_state(ftl: &BlockFtl) -> Result<State> {
                     (*kind == SegmentKind::Free).then_some(segment as u32)
                 }),
         )?,
-        quarantine: try_vec(quarantine_words, 0u64)?,
+        quarantine: block::try_vec(quarantine_words, 0u64)?,
         next_age: 0,
     })
 }
@@ -240,15 +238,15 @@ fn validate_state(ftl: &BlockFtl, state: &State) -> Result<()> {
     let user = state.segments.len();
     let pages = ftl.pages_per_segment();
     let logical = ftl.logical_blocks;
-    let log_slots = ftl.log_slots;
+    let max_log_blocks = ftl.max_log_blocks;
     ensure!(
         state.block_map.len() == logical,
         "checkpoint block map size"
     );
     ensure!(state.log_of.len() == logical, "checkpoint log map size");
     ensure!(
-        state.log_blocks.len() == log_slots,
-        "checkpoint log slot count"
+        state.log_blocks.len() == max_log_blocks,
+        "checkpoint log block count"
     );
     state
         .segments
@@ -308,46 +306,50 @@ fn validate_state(ftl: &BlockFtl, state: &State) -> Result<()> {
         .log_blocks
         .iter()
         .enumerate()
-        .try_for_each(|(slot_index, slot)| {
-            let active = slot.owner != PADDR_EMPTY;
+        .try_for_each(|(log_block_index, log_block)| {
+            let active = log_block.owner != PADDR_EMPTY;
             if !active {
                 ensure!(
-                    slot.pbn == PADDR_EMPTY
-                        && slot.next_page == 0
-                        && slot.page_map.len() == pages
-                        && slot.page_map.iter().all(|&entry| entry == PADDR_EMPTY),
-                    "inactive log slot carries active state"
+                    log_block.pbn == PADDR_EMPTY
+                        && log_block.next_page == 0
+                        && log_block.page_map.len() == pages
+                        && log_block.page_map.iter().all(|&entry| entry == PADDR_EMPTY),
+                    "inactive log block carries active state"
                 );
                 return Ok(());
             }
-            let owner = slot.owner as usize;
+            let owner = log_block.owner as usize;
             ensure!(owner < logical, "log owner is outside the logical map");
-            ensure!(slot.pbn != PADDR_EMPTY, "active log slot has no segment");
             ensure!(
-                (slot.next_page as usize) <= pages,
-                "log slot next page is outside the segment"
+                log_block.pbn != PADDR_EMPTY,
+                "active log block has no segment"
             );
             ensure!(
-                state.segments.get(slot.pbn as usize) == Some(&SegmentKind::Log),
-                "log slot points at a non-log segment"
+                (log_block.next_page as usize) <= pages,
+                "log block next page is outside the segment"
             );
             ensure!(
-                state.log_of.get(owner).copied() == Some(slot_index as u32),
-                "log map does not match the log slot"
+                state.segments.get(log_block.pbn as usize) == Some(&SegmentKind::Log),
+                "log block points at a non-log segment"
             );
-            ensure!(!owners[owner], "two log slots share one owner");
+            ensure!(
+                state.log_of.get(owner).copied() == Some(log_block_index as u32),
+                "log map does not match the log block"
+            );
+            ensure!(!owners[owner], "two log blocks share one owner");
             owners[owner] = true;
             ensure!(
-                log_segments.insert(slot.pbn),
-                "two log slots share one segment"
+                log_segments.insert(log_block.pbn),
+                "two log blocks share one segment"
             );
             ensure!(
-                slot.page_map.len() == pages,
-                "log slot page map has the wrong length"
+                log_block.page_map.len() == pages,
+                "log block page map has the wrong length"
             );
             let seen = HashSet::new();
             let seen =
-                slot.page_map
+                log_block
+                    .page_map
                     .iter()
                     .enumerate()
                     .try_fold(seen, |mut seen, (_, &page)| {
@@ -355,7 +357,7 @@ fn validate_state(ftl: &BlockFtl, state: &State) -> Result<()> {
                             return Ok(seen);
                         }
                         ensure!(
-                            page < slot.next_page,
+                            page < log_block.next_page,
                             "log page entry is at or past next_page"
                         );
                         ensure!(seen.insert(page), "two logical offsets share one log page");
@@ -363,7 +365,8 @@ fn validate_state(ftl: &BlockFtl, state: &State) -> Result<()> {
                     })?;
             debug_assert_eq!(
                 seen.len(),
-                slot.page_map
+                log_block
+                    .page_map
                     .iter()
                     .filter(|&&page| page != PADDR_EMPTY)
                     .count()
@@ -387,16 +390,16 @@ fn reconstruct_state(
     ftl: &BlockFtl,
     segments: Vec<SegmentKind>,
     block_map: Vec<u32>,
-    log_blocks: Vec<LogSlot>,
+    log_blocks: Vec<LogBlock>,
 ) -> Result<State> {
     let logical = ftl.logical_blocks;
     let log_of = log_blocks.iter().enumerate().try_fold(
         vec![PADDR_EMPTY; logical],
-        |mut log_of, (index, slot)| -> Result<_> {
-            if slot.owner == PADDR_EMPTY {
+        |mut log_of, (index, log_block)| -> Result<_> {
+            if log_block.owner == PADDR_EMPTY {
                 return Ok(log_of);
             }
-            let owner = slot.owner as usize;
+            let owner = log_block.owner as usize;
             ensure!(owner < logical, "log owner is outside the logical map");
             log_of[owner] = index as u32;
             Ok(log_of)
@@ -404,7 +407,7 @@ fn reconstruct_state(
     )?;
     let quarantine_words = segments.len().div_ceil(64);
     let quarantine = segments.iter().enumerate().try_fold(
-        try_vec(quarantine_words, 0u64)?,
+        block::try_vec(quarantine_words, 0u64)?,
         |mut quarantine, (segment, &kind)| -> Result<_> {
             if kind == SegmentKind::Quarantined {
                 bits::set_bit(&mut quarantine, segment as u64);
@@ -412,7 +415,7 @@ fn reconstruct_state(
             Ok(quarantine)
         },
     )?;
-    let free_segments = try_collect_deque(
+    let free_segments = block::try_collect_deque(
         segments.len(),
         segments
             .iter()
@@ -421,8 +424,8 @@ fn reconstruct_state(
     )?;
     let next_age = log_blocks
         .iter()
-        .filter(|slot| slot.owner != PADDR_EMPTY)
-        .map(|slot| slot.age)
+        .filter(|log_block| log_block.owner != PADDR_EMPTY)
+        .map(|log_block| log_block.age)
         .max()
         .map_or(0, |max_age| max_age.saturating_add(1));
     let state = State {
@@ -438,24 +441,24 @@ fn reconstruct_state(
     Ok(state)
 }
 
-fn parse_log_slot(chunk: &[u8], pages: usize) -> Result<LogSlot> {
-    let (pbn_bytes, rest) = split_prefix(chunk, 4, "log slot")?;
-    let (owner_bytes, rest) = split_prefix(rest, 4, "log slot")?;
-    let (age_bytes, rest) = split_prefix(rest, 8, "log slot")?;
-    let (next_page_bytes, rest) = split_prefix(rest, 4, "log slot")?;
+fn parse_log_block(chunk: &[u8], pages: usize) -> Result<LogBlock> {
+    let (pbn_bytes, rest) = split_prefix(chunk, 4, "log block")?;
+    let (owner_bytes, rest) = split_prefix(rest, 4, "log block")?;
+    let (age_bytes, rest) = split_prefix(rest, 8, "log block")?;
+    let (next_page_bytes, rest) = split_prefix(rest, 4, "log block")?;
     let map_len = pages
         .checked_mul(4)
         .ok_or_else(|| anyhow!("log map size"))?;
     let (page_map_bytes, rest) = split_prefix(rest, map_len, "log page map")?;
-    ensure!(rest.is_empty(), "trailing log slot bytes");
+    ensure!(rest.is_empty(), "trailing log block bytes");
     let next_page = read_u32(next_page_bytes, 0);
     let (chunks, remainder) = page_map_bytes.as_chunks::<4>();
     debug_assert!(remainder.is_empty());
-    let page_map = try_collect_results(
+    let page_map = block::try_collect_results(
         pages,
         chunks.iter().map(|chunk| Ok(u32::from_le_bytes(*chunk))),
     )?;
-    Ok(LogSlot {
+    Ok(LogBlock {
         pbn: read_u32(pbn_bytes, 0),
         owner: read_u32(owner_bytes, 0),
         age: read_u64(age_bytes, 0),
@@ -467,21 +470,27 @@ fn parse_log_slot(chunk: &[u8], pages: usize) -> Result<LogSlot> {
 fn encode_body(ftl: &BlockFtl) -> Result<Vec<u8>> {
     let user = ftl.segments.len();
     let logical = ftl.logical_blocks;
-    let log_slots = ftl.log_slots;
+    let max_log_blocks = ftl.max_log_blocks;
     let pages = ftl.pages_per_segment();
-    let len = body_bytes(user, logical, log_slots, pages).ok_or_else(invalid_format)?;
+    let len = body_bytes(user, logical, max_log_blocks, pages).ok_or_else(invalid_format)?;
     let kinds = ftl.segments.iter().map(|&kind| encode_kind(kind));
     let block_map = ftl.block_map.iter().flat_map(|entry| entry.to_le_bytes());
-    let logs = ftl.log_blocks.iter().flat_map(|slot| {
-        slot.pbn
+    let logs = ftl.log_blocks.iter().flat_map(|log_block| {
+        log_block
+            .pbn
             .to_le_bytes()
             .into_iter()
-            .chain(slot.owner.to_le_bytes())
-            .chain(slot.age.to_le_bytes())
-            .chain(slot.next_page.to_le_bytes())
-            .chain(slot.page_map.iter().flat_map(|entry| entry.to_le_bytes()))
+            .chain(log_block.owner.to_le_bytes())
+            .chain(log_block.age.to_le_bytes())
+            .chain(log_block.next_page.to_le_bytes())
+            .chain(
+                log_block
+                    .page_map
+                    .iter()
+                    .flat_map(|entry| entry.to_le_bytes()),
+            )
     });
-    let body = try_collect(len, kinds.chain(block_map).chain(logs))?;
+    let body = block::try_collect(len, kinds.chain(block_map).chain(logs))?;
     debug_assert_eq!(body.len(), len);
     Ok(body)
 }
@@ -502,7 +511,7 @@ fn encode_header(ftl: &BlockFtl, generation: u64, end_seq: u64, body: &[u8]) -> 
     prefix.extend_from_slice(&u32_of(ftl.pages_per_segment())?.to_le_bytes());
     prefix.extend_from_slice(&u32_of(ftl.page_size())?.to_le_bytes());
     prefix.extend_from_slice(&u32_of(ftl.logical_blocks)?.to_le_bytes());
-    prefix.extend_from_slice(&u32_of(ftl.log_slots)?.to_le_bytes());
+    prefix.extend_from_slice(&u32_of(ftl.max_log_blocks)?.to_le_bytes());
     prefix.extend_from_slice(&body_len.to_le_bytes());
     debug_assert_eq!(prefix.len(), CHECKPOINT_CRC_OFFSET);
     let crc = checksum_parts(&prefix, body);
@@ -530,7 +539,7 @@ fn decode_header(ftl: &BlockFtl, header: &[u8]) -> Result<(u32, usize, u64, u64)
     let pages = read_u32(header, 32) as usize;
     let page_size = read_u32(header, 36) as usize;
     let logical = read_u32(header, 40) as usize;
-    let log_slots = read_u32(header, 44) as usize;
+    let max_log_blocks = read_u32(header, 44) as usize;
     let body_len = read_u32(header, 48) as usize;
     let stored_crc = read_u32(header, CHECKPOINT_CRC_OFFSET);
     ensure!(
@@ -539,13 +548,13 @@ fn decode_header(ftl: &BlockFtl, header: &[u8]) -> Result<(u32, usize, u64, u64)
             && pages == ftl.pages_per_segment()
             && page_size == ftl.page_size()
             && logical == ftl.logical_blocks
-            && log_slots == ftl.log_slots,
+            && max_log_blocks == ftl.max_log_blocks,
         "checkpoint geometry mismatch"
     );
     let expected = body_bytes(
         ftl.segments.len(),
         ftl.logical_blocks,
-        ftl.log_slots,
+        ftl.max_log_blocks,
         ftl.pages_per_segment(),
     )
     .ok_or_else(invalid_format)?;
@@ -560,10 +569,10 @@ fn decode_body(ftl: &BlockFtl, header: &[u8], body: &[u8], stored_crc: u32) -> R
     );
     let user = ftl.segments.len();
     let logical = ftl.logical_blocks;
-    let log_slots = ftl.log_slots;
+    let max_log_blocks = ftl.max_log_blocks;
     let pages = ftl.pages_per_segment();
     let (kinds_bytes, rest) = split_prefix(body, user, "segment kinds")?;
-    let segments = try_collect_results(
+    let segments = block::try_collect_results(
         user,
         kinds_bytes
             .iter()
@@ -573,20 +582,20 @@ fn decode_body(ftl: &BlockFtl, header: &[u8], body: &[u8], stored_crc: u32) -> R
     let (map_bytes, rest) = split_prefix(rest, map_len, "block map")?;
     let (chunks, remainder) = map_bytes.as_chunks::<4>();
     debug_assert!(remainder.is_empty());
-    let block_map = try_collect_results(
+    let block_map = block::try_collect_results(
         logical,
         chunks.iter().map(|chunk| Ok(u32::from_le_bytes(*chunk))),
     )?;
-    let slot_size = slot_bytes(pages).ok_or_else(invalid_format)?;
-    let log_len = log_slots
-        .checked_mul(slot_size)
+    let log_block_size = log_block_bytes(pages).ok_or_else(invalid_format)?;
+    let log_len = max_log_blocks
+        .checked_mul(log_block_size)
         .ok_or_else(invalid_format)?;
-    let (log_bytes, rest) = split_prefix(rest, log_len, "log slots")?;
-    let log_blocks = try_collect_results(
-        log_slots,
+    let (log_bytes, rest) = split_prefix(rest, log_len, "log blocks")?;
+    let log_blocks = block::try_collect_results(
+        max_log_blocks,
         log_bytes
-            .chunks_exact(slot_size)
-            .map(|chunk| parse_log_slot(chunk, pages)),
+            .chunks_exact(log_block_size)
+            .map(|chunk| parse_log_block(chunk, pages)),
     )?;
     ensure!(rest.is_empty(), "trailing checkpoint bytes");
     reconstruct_state(ftl, segments, block_map, log_blocks)
@@ -619,7 +628,7 @@ fn write_checkpoint(
         body_pages
             .checked_add(1)
             .is_some_and(|need| need <= slot_segments.saturating_mul(pages)),
-        os_error(libc::ENOSPC)
+        block::os_error(libc::ENOSPC)
     );
     let header = encode_header(ftl, generation, end_seq, &body)?;
     (slot_start..slot_start + slot_segments).try_for_each(|segment| storage_erase(ftl, segment))?;
@@ -629,9 +638,9 @@ fn write_checkpoint(
         .try_for_each(|(index, chunk)| {
             let Some((segment, page)) = slot_location(slot_start, slot_segments, pages, index)
             else {
-                return Err(os_error(libc::ENOSPC));
+                return Err(block::os_error(libc::ENOSPC));
             };
-            let buffer = try_collect(
+            let buffer = block::try_collect(
                 page_size,
                 chunk
                     .iter()
@@ -642,14 +651,14 @@ fn write_checkpoint(
             Ok(())
         })?;
     storage_flush(ftl)?;
-    let header_page = try_collect(
+    let header_page = block::try_collect(
         page_size,
         header
             .into_iter()
             .chain(std::iter::repeat_n(0, page_size - CHECKPOINT_HEADER_BYTES)),
     )?;
     let Some((segment, page)) = slot_location(slot_start, slot_segments, pages, body_pages) else {
-        return Err(os_error(libc::ENOSPC));
+        return Err(block::os_error(libc::ENOSPC));
     };
     storage_write(ftl, segment, page, &header_page)?;
     storage_flush(ftl)?;
@@ -705,8 +714,13 @@ fn read_checkpoint(ftl: &mut BlockFtl, layout: &Layout, slot: usize) -> Result<S
     let pages = ftl.pages_per_segment();
     let page_size = ftl.page_size();
     let slot_start = layout.checkpoint_slots[slot];
-    let expected_body = body_bytes(ftl.segments.len(), ftl.logical_blocks, ftl.log_slots, pages)
-        .ok_or_else(invalid_format)?;
+    let expected_body = body_bytes(
+        ftl.segments.len(),
+        ftl.logical_blocks,
+        ftl.max_log_blocks,
+        pages,
+    )
+    .ok_or_else(invalid_format)?;
     let expected_body_pages = expected_body.div_ceil(page_size);
     let Some((header_segment, header_page)) =
         slot_location(slot_start, layout.slot_segments, pages, expected_body_pages)
@@ -838,7 +852,7 @@ fn parse_record(page: &[u8]) -> std::result::Result<RecordRef<'_>, ParseRecordEr
 enum Payload {
     LogActivate {
         lbn: usize,
-        slot: usize,
+        log_block: usize,
         pbn: u32,
     },
     LogClaim {
@@ -889,10 +903,10 @@ fn payload_triple(payload: &[u8]) -> Result<(u32, u32, u32)> {
 fn decode_payload(kind: u32, payload: &[u8]) -> Result<Payload> {
     match kind {
         KIND_LOG_ACTIVATE => {
-            let (lbn, slot, pbn) = payload_triple(payload)?;
+            let (lbn, log_block, pbn) = payload_triple(payload)?;
             Ok(Payload::LogActivate {
                 lbn: lbn as usize,
-                slot: slot as usize,
+                log_block: log_block as usize,
                 pbn,
             })
         }
@@ -955,12 +969,12 @@ fn take_free(state: &mut State, segment: u32) -> Result<()> {
     Ok(())
 }
 
-fn active_slot(state: &State, lbn: usize) -> Option<usize> {
-    let slot = state.log_of.get(lbn).copied()?;
-    if slot == PADDR_EMPTY {
+fn active_log_block(state: &State, lbn: usize) -> Option<usize> {
+    let log_block = state.log_of.get(lbn).copied()?;
+    if log_block == PADDR_EMPTY {
         return None;
     }
-    let index = slot as usize;
+    let index = log_block as usize;
     state
         .log_blocks
         .get(index)
@@ -971,9 +985,16 @@ fn active_slot(state: &State, lbn: usize) -> Option<usize> {
 impl State {
     fn apply(&mut self, payload: Payload, pages: usize) -> Result<()> {
         match payload {
-            Payload::LogActivate { lbn, slot, pbn } => {
+            Payload::LogActivate {
+                lbn,
+                log_block,
+                pbn,
+            } => {
                 ensure!(lbn < self.log_of.len(), "log activation LBN");
-                ensure!(slot < self.log_blocks.len(), "log activation slot");
+                ensure!(
+                    log_block < self.log_blocks.len(),
+                    "log activation log block"
+                );
                 ensure!(self.log_of[lbn] == PADDR_EMPTY, "LBN already has a log");
                 let segment = state_segment(self, pbn)?;
                 ensure!(
@@ -981,50 +1002,51 @@ impl State {
                     "log segment is not free"
                 );
                 ensure!(
-                    self.log_blocks[slot].owner == PADDR_EMPTY
-                        && self.log_blocks[slot].pbn == PADDR_EMPTY,
-                    "log slot is already active"
+                    self.log_blocks[log_block].owner == PADDR_EMPTY
+                        && self.log_blocks[log_block].pbn == PADDR_EMPTY,
+                    "log block is already active"
                 );
                 take_free(self, pbn)?;
                 let age = self.next_age;
                 self.next_age = self.next_age.wrapping_add(1);
-                let entry = &mut self.log_blocks[slot];
+                let entry = &mut self.log_blocks[log_block];
                 entry.pbn = pbn;
                 entry.owner = lbn as u32;
                 entry.age = age;
                 entry.next_page = 0;
                 entry.page_map.fill(PADDR_EMPTY);
-                self.log_of[lbn] = slot as u32;
+                self.log_of[lbn] = log_block as u32;
                 self.segments[segment] = SegmentKind::Log;
                 Ok(())
             }
             Payload::LogClaim { lbn, offset, page } => {
                 ensure!(lbn < self.log_of.len(), "log claim LBN");
-                let slot_index = active_slot(self, lbn).ok_or_else(corrupted)?;
-                let slot = &mut self.log_blocks[slot_index];
-                ensure!(offset < slot.page_map.len(), "log claim offset");
+                let log_block_index = active_log_block(self, lbn).ok_or_else(corrupted)?;
+                let log_block = &mut self.log_blocks[log_block_index];
+                ensure!(offset < log_block.page_map.len(), "log claim offset");
                 ensure!(page < pages as u32, "log claim page");
-                ensure!(page == slot.next_page, "log claim is out of order");
-                slot.next_page = page + 1;
+                ensure!(page == log_block.next_page, "log claim is out of order");
+                log_block.next_page = page + 1;
                 Ok(())
             }
             Payload::LogCommit { lbn, offset, page } => {
                 ensure!(lbn < self.log_of.len(), "log commit LBN");
-                let slot_index = active_slot(self, lbn).ok_or_else(corrupted)?;
-                let slot = &mut self.log_blocks[slot_index];
-                ensure!(offset < slot.page_map.len(), "log commit offset");
+                let log_block_index = active_log_block(self, lbn).ok_or_else(corrupted)?;
+                let log_block = &mut self.log_blocks[log_block_index];
+                ensure!(offset < log_block.page_map.len(), "log commit offset");
                 ensure!(
-                    page < pages as u32 && page < slot.next_page,
+                    page < pages as u32 && page < log_block.next_page,
                     "log commit page"
                 );
                 ensure!(
-                    slot.page_map
+                    log_block
+                        .page_map
                         .iter()
                         .enumerate()
                         .all(|(index, &entry)| index == offset || entry != page),
                     "log page is mapped at two offsets"
                 );
-                slot.page_map[offset] = page;
+                log_block.page_map[offset] = page;
                 Ok(())
             }
             Payload::MergeBegin { lbn, target } => {
@@ -1045,9 +1067,9 @@ impl State {
                     self.segments[target_index] == SegmentKind::Pending,
                     "merge target is not pending"
                 );
-                let slot_index = active_slot(self, lbn).ok_or_else(corrupted)?;
+                let log_block_index = active_log_block(self, lbn).ok_or_else(corrupted)?;
                 let old_data = self.block_map[lbn];
-                let old_log = self.log_blocks[slot_index].pbn;
+                let old_log = self.log_blocks[log_block_index].pbn;
                 ensure!(
                     old_data != target && old_log != target,
                     "merge target is live"
@@ -1064,7 +1086,7 @@ impl State {
                 self.block_map[lbn] = target;
                 self.segments[target_index] = SegmentKind::Data;
                 self.log_of[lbn] = PADDR_EMPTY;
-                self.log_blocks[slot_index].reset();
+                self.log_blocks[log_block_index].reset();
                 if old_data != PADDR_EMPTY {
                     self.segments[old_data as usize] = SegmentKind::Pending;
                 }
@@ -1346,7 +1368,10 @@ fn mark_broken(ftl: &mut BlockFtl) {
 fn compact_inner(ftl: &mut BlockFtl) -> Result<()> {
     let pages = ftl.pages_per_segment();
     let (checkpoint_slots, slot_segments, journal_segment, active_slot, generation, last_seq) = {
-        let journal = ftl.journal.as_ref().ok_or_else(|| os_error(libc::EIO))?;
+        let journal = ftl
+            .journal
+            .as_ref()
+            .ok_or_else(|| block::os_error(libc::EIO))?;
         (
             journal.checkpoint_slots,
             journal.slot_segments,
@@ -1369,11 +1394,17 @@ fn compact_inner(ftl: &mut BlockFtl) -> Result<()> {
         next_generation,
         last_seq,
     )?;
-    let journal = ftl.journal.as_mut().ok_or_else(|| os_error(libc::EIO))?;
+    let journal = ftl
+        .journal
+        .as_mut()
+        .ok_or_else(|| block::os_error(libc::EIO))?;
     journal.active_slot = Some(slot);
     journal.generation = next_generation;
     let result = storage_erase(ftl, journal_segment).and_then(|()| storage_flush(ftl));
-    let journal = ftl.journal.as_mut().ok_or_else(|| os_error(libc::EIO))?;
+    let journal = ftl
+        .journal
+        .as_mut()
+        .ok_or_else(|| block::os_error(libc::EIO))?;
     journal.next_page = if result.is_ok() { 0 } else { pages };
     journal.dirty = false;
     result.map_err(Into::into)
@@ -1405,9 +1436,12 @@ fn append_inner(ftl: &mut BlockFtl, kind: u32, payload: &[u8]) -> Result<()> {
     let pages = ftl.pages_per_segment();
     let page_size = ftl.page_size();
     let needs_compact = {
-        let journal = ftl.journal.as_ref().ok_or_else(|| os_error(libc::EIO))?;
+        let journal = ftl
+            .journal
+            .as_ref()
+            .ok_or_else(|| block::os_error(libc::EIO))?;
         if journal.broken {
-            return Err(os_error(libc::EIO));
+            return Err(block::os_error(libc::EIO));
         }
         journal.next_page >= pages
     };
@@ -1415,7 +1449,10 @@ fn append_inner(ftl: &mut BlockFtl, kind: u32, payload: &[u8]) -> Result<()> {
         compact(ftl)?;
     }
     let (journal_segment, page, seq) = {
-        let journal = ftl.journal.as_ref().ok_or_else(|| os_error(libc::EIO))?;
+        let journal = ftl
+            .journal
+            .as_ref()
+            .ok_or_else(|| block::os_error(libc::EIO))?;
         (
             journal.journal_segment,
             journal.next_page,
@@ -1424,8 +1461,8 @@ fn append_inner(ftl: &mut BlockFtl, kind: u32, payload: &[u8]) -> Result<()> {
     };
     let record = encode_record(seq, kind, payload)?;
     let record_len = record.len();
-    ensure!(record_len <= page_size, os_error(libc::EINVAL));
-    let buffer = try_collect(
+    ensure!(record_len <= page_size, block::os_error(libc::EINVAL));
+    let buffer = block::try_collect(
         page_size,
         record
             .into_iter()
@@ -1433,7 +1470,10 @@ fn append_inner(ftl: &mut BlockFtl, kind: u32, payload: &[u8]) -> Result<()> {
     )?;
     storage_write(ftl, journal_segment, page, &buffer)?;
     storage_flush(ftl)?;
-    let journal = ftl.journal.as_mut().ok_or_else(|| os_error(libc::EIO))?;
+    let journal = ftl
+        .journal
+        .as_mut()
+        .ok_or_else(|| block::os_error(libc::EIO))?;
     journal.next_page = page + 1;
     journal.last_seq = seq;
     journal.dirty = true;
@@ -1469,10 +1509,10 @@ fn payload2(a: usize, b: u32) -> Result<Vec<u8>> {
 pub(crate) fn append_log_activate(
     ftl: &mut BlockFtl,
     lbn: usize,
-    slot: usize,
+    log_block: usize,
     pbn: u32,
 ) -> Result<()> {
-    append(ftl, KIND_LOG_ACTIVATE, &payload3(lbn, slot, pbn)?)
+    append(ftl, KIND_LOG_ACTIVATE, &payload3(lbn, log_block, pbn)?)
 }
 
 pub(crate) fn append_log_claim(

@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 
 use super::{device_io, read};
 use crate::device::PADDR_EMPTY;
-use crate::ftl::block::{journal, map, os_error, BlockFtl, SegmentKind};
+use crate::ftl::block;
+use crate::ftl::block::{journal, map, BlockFtl, SegmentKind};
 use crate::{pr_debug, pr_err};
 
 /// Merge every active log block in oldest-first order.
@@ -31,8 +32,8 @@ fn oldest_first_active_owners(ftl: &BlockFtl) -> Vec<usize> {
         .log_blocks
         .iter()
         .enumerate()
-        .filter(|(_, slot)| slot.owner != PADDR_EMPTY)
-        .map(|(index, slot)| (slot.age, index, slot.owner as usize))
+        .filter(|(_, log_block)| log_block.owner != PADDR_EMPTY)
+        .map(|(index, log_block)| (log_block.age, index, log_block.owner as usize))
         .collect();
     active.sort_unstable_by_key(|(age, index, _)| (*age, *index));
     active.into_iter().map(|(_, _, owner)| owner).collect()
@@ -43,15 +44,15 @@ fn oldest_first_active_owners(ftl: &BlockFtl) -> Vec<usize> {
 /// Pages are copied in increasing offset order into a reserved free segment.
 /// The new `block_map` entry becomes visible only after every page is
 /// programmed. A failed read or program erases the target and leaves the old
-/// mapping and log slot intact. A failed erase of an old segment quarantines
+/// mapping and log block intact. A failed erase of an old segment quarantines
 /// that segment after the mapping has already switched.
 pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> Result<()> {
     if lbn >= ftl.logical_blocks {
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     }
-    let Some(slot_index) = map::active_slot_for(ftl, lbn) else {
+    let Some(log_block_index) = map::active_log_block(ftl, lbn) else {
         pr_err!("no active log block for lbn {}", lbn);
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     };
 
     let target = map::allocate_segment(ftl)?;
@@ -62,7 +63,7 @@ pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> Result<()> {
     }
     map::mark_pending(ftl, target);
     let old_data = ftl.block_map[lbn];
-    let old_log = ftl.log_blocks[slot_index].pbn;
+    let old_log = ftl.log_blocks[log_block_index].pbn;
     let pages = ftl.pages_per_segment();
     let page_size = ftl.page_size();
     debug_assert_ne!(old_data, target);
@@ -87,7 +88,7 @@ pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> Result<()> {
     ftl.block_map[lbn] = target;
     ftl.segments[target as usize] = SegmentKind::Data;
     ftl.log_of[lbn] = PADDR_EMPTY;
-    map::deactivate_log_slot(ftl, slot_index);
+    map::deactivate_log_block(ftl, log_block_index);
     if old_data != PADDR_EMPTY {
         ftl.segments[old_data as usize] = SegmentKind::Pending;
     }
@@ -112,11 +113,11 @@ pub(crate) fn merge_lbn(ftl: &mut BlockFtl, lbn: usize) -> Result<()> {
 
 /// Merge the oldest active log block.
 pub(crate) fn merge_oldest(ftl: &mut BlockFtl) -> Result<()> {
-    let Some(slot_index) = map::oldest_active_slot(ftl) else {
+    let Some(log_block_index) = map::oldest_active_log_block(ftl) else {
         pr_err!("no active log block can be selected as a merge victim");
-        bail!(os_error(libc::EIO));
+        bail!(block::os_error(libc::EIO));
     };
-    let lbn = ftl.log_blocks[slot_index].owner as usize;
+    let lbn = ftl.log_blocks[log_block_index].owner as usize;
     merge_lbn(ftl, lbn)
 }
 

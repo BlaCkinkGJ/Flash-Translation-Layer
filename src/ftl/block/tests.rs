@@ -2,15 +2,16 @@
 
 use crate::bits;
 use crate::device::{DeviceModule, PADDR_EMPTY};
+use crate::ftl::block;
 use crate::ftl::block::test_support::{BlockFixture, TestConfig};
-use crate::ftl::block::{optional_errno, SegmentKind, BLOCK_FTL_IOCTL_TRIM};
+use crate::ftl::block::{SegmentKind, BLOCK_FTL_IOCTL_TRIM};
 use crate::ftl::Ftl;
 use crate::module::{self, BLOCK_FTL_MODULE};
 
 const PAGE: usize = 64;
 
 fn errno(error: &anyhow::Error) -> Option<i32> {
-    optional_errno(error)
+    block::optional_errno(error)
 }
 
 fn page(byte: u8) -> Vec<u8> {
@@ -59,7 +60,7 @@ fn open_derives_the_space_split_and_closes_cleanly() {
     let mut fixture = BlockFixture::new(64, 2);
     assert_eq!(fixture.open(None), 0);
     assert_eq!(fixture.ftl.logical_blocks(), 55);
-    assert_eq!(fixture.ftl.log_slots(), 8);
+    assert_eq!(fixture.ftl.max_log_blocks(), 8);
     assert_eq!(fixture.ftl.capacity(), 55 * 2 * PAGE);
     assert_eq!(fixture.ftl.block_map.len(), 55);
     assert_eq!(fixture.ftl.log_of.len(), 55);
@@ -77,8 +78,9 @@ fn open_derives_the_space_split_and_closes_cleanly() {
         .iter()
         .all(|entry| *entry == PADDR_EMPTY));
     assert!(fixture.ftl.log_of.iter().all(|entry| *entry == PADDR_EMPTY));
-    assert!(fixture.ftl.log_blocks.iter().all(|slot| {
-        slot.page_map.len() == 2 && slot.page_map.iter().all(|entry| *entry == PADDR_EMPTY)
+    assert!(fixture.ftl.log_blocks.iter().all(|log_block| {
+        log_block.page_map.len() == 2
+            && log_block.page_map.iter().all(|entry| *entry == PADDR_EMPTY)
     }));
 
     assert_eq!(fixture.close(), 0);
@@ -99,7 +101,7 @@ fn open_rejects_small_geometry_and_bad_segments_reduce_usable_space() {
     let mut with_bad = BlockFixture::with_config(TestConfig::new(4, 2).bad_segment(3));
     assert_eq!(with_bad.open(None), 0);
     assert_eq!(with_bad.ftl.logical_blocks(), 1);
-    assert_eq!(with_bad.ftl.log_slots(), 1);
+    assert_eq!(with_bad.ftl.max_log_blocks(), 1);
     assert_eq!(with_bad.ftl.capacity(), 2 * PAGE);
     assert_eq!(with_bad.ftl.segments[3], SegmentKind::Bad);
     assert_eq!(with_bad.ftl.free_segments.len(), 3);
@@ -206,7 +208,7 @@ fn repeated_overwrites_reuse_a_log_block_and_ignore_stale_log_pages_on_merge() {
 fn trim_merges_every_active_log_block() {
     let mut fixture = BlockFixture::new(16, 2);
     assert_eq!(fixture.open(None), 0);
-    assert_eq!(fixture.ftl.log_slots(), 2);
+    assert_eq!(fixture.ftl.max_log_blocks(), 2);
 
     let block = fixture.ftl.segment_size();
     fixture.write_at(0, &page(0xA0)).unwrap();
@@ -221,7 +223,7 @@ fn trim_merges_every_active_log_block() {
         .ftl
         .log_blocks
         .iter()
-        .all(|slot| slot.owner == PADDR_EMPTY && slot.pbn == PADDR_EMPTY));
+        .all(|log_block| log_block.owner == PADDR_EMPTY && log_block.pbn == PADDR_EMPTY));
     assert_eq!(read_page(&mut fixture, 0, 0), page(0xA0));
     assert_eq!(read_page(&mut fixture, 1, 0), page(0xB1));
 }
@@ -245,7 +247,7 @@ fn trim_continues_other_logs_after_an_erase_failure() {
         .ftl
         .log_blocks
         .iter()
-        .all(|slot| slot.owner == PADDR_EMPTY && slot.pbn == PADDR_EMPTY));
+        .all(|log_block| log_block.owner == PADDR_EMPTY && log_block.pbn == PADDR_EMPTY));
     assert_eq!(
         fixture.ftl.segments[first_log as usize],
         SegmentKind::Quarantined
@@ -281,15 +283,15 @@ fn log_program_failure_keeps_the_previous_log_mapping() {
     let mut fixture = BlockFixture::new(4, 2);
     assert_eq!(fixture.open(None), 0);
     fixture.write_at(0, &page(0xA1)).unwrap();
-    let slot = fixture.ftl.log_of[0] as usize;
-    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 1);
-    assert_eq!(fixture.ftl.log_blocks[slot].page_map[0], 0);
+    let log_block = fixture.ftl.log_of[0] as usize;
+    assert_eq!(fixture.ftl.log_blocks[log_block].next_page, 1);
+    assert_eq!(fixture.ftl.log_blocks[log_block].page_map[0], 0);
 
     fixture.fail_write_in(0);
     let err = fixture.write_at(0, &page(0xB1)).unwrap_err();
     assert_eq!(errno(&err), Some(libc::EIO));
-    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
-    assert_eq!(fixture.ftl.log_blocks[slot].page_map[0], 0);
+    assert_eq!(fixture.ftl.log_blocks[log_block].next_page, 2);
+    assert_eq!(fixture.ftl.log_blocks[log_block].page_map[0], 0);
     assert_eq!(fixture.writes(), 1);
     assert_eq!(read_page(&mut fixture, 0, 0), page(0xA1));
 }
@@ -299,17 +301,17 @@ fn retry_after_failed_log_program_appends_to_the_next_page() {
     let mut fixture = BlockFixture::new(4, 3);
     assert_eq!(fixture.open(None), 0);
     fixture.write_at(0, &page(0xA1)).unwrap();
-    let slot = fixture.ftl.log_of[0] as usize;
+    let log_block = fixture.ftl.log_of[0] as usize;
     fixture.fail_write_in(0);
     assert_eq!(
         errno(&fixture.write_at(0, &page(0xB1)).unwrap_err()),
         Some(libc::EIO)
     );
-    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
-    assert_eq!(fixture.ftl.log_blocks[slot].page_map[0], 0);
+    assert_eq!(fixture.ftl.log_blocks[log_block].next_page, 2);
+    assert_eq!(fixture.ftl.log_blocks[log_block].page_map[0], 0);
     fixture.write_at(0, &page(0xC1)).unwrap();
-    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 3);
-    assert_eq!(fixture.ftl.log_blocks[slot].page_map[0], 2);
+    assert_eq!(fixture.ftl.log_blocks[log_block].next_page, 3);
+    assert_eq!(fixture.ftl.log_blocks[log_block].page_map[0], 2);
     assert_eq!(read_page(&mut fixture, 0, 0), page(0xC1));
 }
 
@@ -319,15 +321,15 @@ fn merge_program_failure_rolls_back_the_target_and_keeps_log_data() {
     assert_eq!(fixture.open(None), 0);
     fixture.write_at(0, &page(0xA1)).unwrap();
     fixture.write_at(PAGE, &page(0xB1)).unwrap();
-    let slot = fixture.ftl.log_of[0] as usize;
-    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
+    let log_block = fixture.ftl.log_of[0] as usize;
+    assert_eq!(fixture.ftl.log_blocks[log_block].next_page, 2);
 
     fixture.fail_write_in(0);
     let err = fixture.write_at(0, &page(0xC1)).unwrap_err();
     assert_eq!(errno(&err), Some(libc::EIO));
     assert_eq!(fixture.ftl.block_map[0], PADDR_EMPTY);
-    assert_eq!(fixture.ftl.log_of[0] as usize, slot);
-    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
+    assert_eq!(fixture.ftl.log_of[0] as usize, log_block);
+    assert_eq!(fixture.ftl.log_blocks[log_block].next_page, 2);
     assert_eq!(fixture.writes(), 2);
     assert_eq!(fixture.erases(), 1);
     assert_eq!(fixture.ftl.free_segments.len(), 3);
@@ -578,15 +580,15 @@ fn unclean_reopen_after_failed_log_program_skips_the_claimed_page() {
         errno(&fixture.write_at(0, &page(0xB1)).unwrap_err()),
         Some(libc::EIO)
     );
-    let slot = fixture.ftl.log_of[0] as usize;
-    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
+    let log_block = fixture.ftl.log_of[0] as usize;
+    assert_eq!(fixture.ftl.log_blocks[log_block].next_page, 2);
 
     assert_eq!(fixture.open(None), 0);
-    let slot = fixture.ftl.log_of[0] as usize;
-    assert_eq!(fixture.ftl.log_blocks[slot].next_page, 2);
+    let log_block = fixture.ftl.log_of[0] as usize;
+    assert_eq!(fixture.ftl.log_blocks[log_block].next_page, 2);
     assert_eq!(read_page(&mut fixture, 0, 0), page(0xA1));
     fixture.write_at(0, &page(0xC1)).unwrap();
-    assert_eq!(fixture.ftl.log_blocks[slot].page_map[0], 2);
+    assert_eq!(fixture.ftl.log_blocks[log_block].page_map[0], 2);
     assert_eq!(read_page(&mut fixture, 0, 0), page(0xC1));
 }
 
@@ -601,13 +603,13 @@ fn corrupt_checkpoint_fails_open_instead_of_starting_empty() {
     let page_size = fixture.ftl.page_size();
     let layout = crate::ftl::block::journal::layout_for(total, pages, page_size).unwrap();
     let user = layout.user_segments;
-    let log_slots = (user / 8).max(1);
-    let logical = user - log_slots - 1;
-    let body_len = user + logical * 4 + log_slots * (20 + pages * 4);
+    let max_log_blocks = (user / 8).max(1);
+    let logical = user - max_log_blocks - 1;
+    let body_len = user + logical * 4 + max_log_blocks * (20 + pages * 4);
     let header_page = body_len.div_ceil(page_size);
     assert_eq!(fixture.close(), 0);
-    layout.checkpoint_slots.iter().for_each(|&slot| {
-        assert!(fixture.corrupt_byte(slot as u32, header_page as u32, 8));
+    layout.checkpoint_slots.iter().for_each(|&checkpoint_slot| {
+        assert!(fixture.corrupt_byte(checkpoint_slot as u32, header_page as u32, 8));
     });
     assert_ne!(fixture.open(None), 0);
 }

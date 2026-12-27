@@ -90,7 +90,7 @@ lock.
 `PageRequest`. Its fields are the L2P table, segments, allocation cursor,
 collector queue, reserved segment count, journal state and the `OnceCell<Device>`
 installed once during construction. `src/ftl/block/mod.rs` defines `BlockFtl`,
-its block map, log slots, segment roles, reserved segment count and journal
+its block map, log blocks, segment roles, reserved segment count and journal
 state.
 
 `src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
@@ -282,12 +282,12 @@ C consumers link `libftl_rust.a` and use the headers in `include/`. See
 ## 9. Block FTL module
 
 `src/ftl/block/` is the second module (`BLOCK_FTL_MODULE = 1`). `BlockFtl`
-keeps `block_map[L]`, `log_of[L]`, `M` log slots, one `SegmentKind` per user
+keeps `block_map[L]`, `log_of[L]`, `M` log blocks, one `SegmentKind` per user
 segment, a free-segment deque, a quarantine bitmap and the block journal
 state. The physical block is one device segment. The trailing journal and
 checkpoint segments live outside the user segment array.
 
-`core::derive_geometry` computes `M = max(1, N / 8)` log slots and
+`core::derive_geometry` computes `M = max(1, N / 8)` log blocks and
 `L = N - M - 1` logical blocks, where `N` is the usable segment count. Logical
 capacity is `L * pages_per_segment * page_size`. `open` rejects zero page
 size or pages per segment, a segment count past the block address field,
@@ -295,7 +295,7 @@ fewer than `M + 2` usable segments, and arithmetic overflow. Quarantined
 segments still count in `N` and stay out of the free list, so later merges can
 return `ENOSPC`.
 
-A lookup checks the LBN's active log slot `page_map[offset]` first, then the
+A lookup checks the LBN's active log block `page_map[offset]` first, then the
 data segment page at `offset`. Unmapped reads zero fill. A partial write
 reads the newest logical page through the same lookup into a reusable worker
 buffer, splices the new bytes and programs the whole page into the LBN's log
@@ -304,11 +304,11 @@ append advances `next_page` after the program attempt and updates
 `page_map[offset]` only on success.
 
 `merge::merge_lbn` reserves a free segment, copies offsets `0..P` in increasing
-order into the target, then switches `block_map`, clears the log slot and
+order into the target, then switches `block_map`, clears the log block and
 erases the old data and log segments. A read or program failure erases the
 target and returns it to the free list, or quarantines it if that erase fails.
 An erase failure after the mapping switch quarantines the old segment and is
-returned to the caller. `trim_all` merges every active log slot oldest-first,
+returned to the caller. `trim_all` merges every active log block oldest-first,
 continues after a failure and returns the first error. Segment pages are
 always programmed in increasing order within an erase cycle.
 
@@ -317,7 +317,7 @@ two alternating checkpoint slots and one append-only journal segment. The
 slot size is the smallest that holds the fixed block checkpoint body for the
 geometry. On the default ramdisk this reserves three segments, reducing `M`
 from 8 to 7 and `L` from 55 to 53. The block geometry still splits the usable
-user segments into `M = max(1, N / 8)` log slots and `L = N - M - 1` logical
+user segments into `M = max(1, N / 8)` log blocks and `L = N - M - 1` logical
 blocks.
 
 Each journal record is one page with a magic, version, sequence number, kind,
@@ -327,7 +327,7 @@ quarantine. A log page is claimed before it is programmed and committed after
 the device flush. A merge begin reserves and marks the target pending, and a
 merge commit becomes durable only after every target page is flushed. Pending
 segments found during recovery are erased before being released. The block
-checkpoint stores segment kinds, the block map and every log slot with a
+checkpoint stores segment kinds, the block map and every log block with a
 CRC32. Two slots alternate by generation, read the body pages before the
 header page, flush each phase and preserve the previous checkpoint until the
 new header is durable. Corrupt durable block state fails `open` instead of

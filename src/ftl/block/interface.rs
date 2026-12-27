@@ -7,7 +7,8 @@
 use ::core::ffi::{c_int, c_uint};
 use std::ffi::CStr;
 
-use crate::ftl::block::{core, errno, merge, read, write, BlockFtl, BLOCK_FTL_IOCTL_TRIM};
+use crate::ftl::block;
+use crate::ftl::block::{core, merge, read, write, BlockFtl, BLOCK_FTL_IOCTL_TRIM};
 use crate::ftl::page::interface::device_from_flags;
 use crate::ftl::Ftl;
 use crate::pr_err;
@@ -37,7 +38,7 @@ impl Ftl for BlockFtl {
             return -(libc::EINVAL as isize);
         }
         write::write_range(self, offset, buffer)
-            .map_or_else(|err| -(errno(&err) as isize), |len| len as isize)
+            .map_or_else(|err| -(block::errno(&err) as isize), |len| len as isize)
     }
 
     fn read(&self, buffer: &mut [u8], offset: usize) -> isize {
@@ -49,7 +50,7 @@ impl Ftl for BlockFtl {
             return -(libc::EINVAL as isize);
         }
         read::read_range(self, offset, buffer)
-            .map_or_else(|err| -(errno(&err) as isize), |len| len as isize)
+            .map_or_else(|err| -(block::errno(&err) as isize), |len| len as isize)
     }
 
     fn ioctl(&mut self, request: c_uint) -> c_int {
@@ -57,7 +58,7 @@ impl Ftl for BlockFtl {
             pr_err!("invalid block FTL command (command: {})", request);
             return -libc::EINVAL;
         }
-        merge::trim_all(self).map_or_else(|err| -errno(&err), |()| 0)
+        merge::trim_all(self).map_or_else(|err| -block::errno(&err), |()| 0)
     }
 
     fn close(&mut self) -> c_int {

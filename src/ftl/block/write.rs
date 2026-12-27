@@ -55,21 +55,21 @@ fn return_page_buffer(buffer: Vec<u8>) {
     WORKER_PAGE_BUFFER.with(|cell| cell.set(Some(buffer)));
 }
 
-/// Ensure `lbn` has an active log slot with room for one more page.
-fn ensure_log_slot(ftl: &mut BlockFtl, lbn: usize) -> Result<usize> {
+/// Ensure `lbn` has an active log block with room for one more page.
+fn ensure_log_block(ftl: &mut BlockFtl, lbn: usize) -> Result<usize> {
     let pages = ftl.pages_per_segment();
-    match map::active_slot_for(ftl, lbn) {
-        Some(slot_index) if (ftl.log_blocks[slot_index].next_page as usize) < pages => {
-            Ok(slot_index)
+    match map::active_log_block(ftl, lbn) {
+        Some(log_block_index) if (ftl.log_blocks[log_block_index].next_page as usize) < pages => {
+            Ok(log_block_index)
         }
-        Some(_) => merge::merge_lbn(ftl, lbn).and_then(|()| ensure_log_slot(ftl, lbn)),
-        None => match map::free_log_slot(ftl) {
-            Some(slot_index) => {
+        Some(_) => merge::merge_lbn(ftl, lbn).and_then(|()| ensure_log_block(ftl, lbn)),
+        None => match map::free_log_block(ftl) {
+            Some(log_block_index) => {
                 let pbn = map::allocate_segment(ftl)?;
-                match journal::append_log_activate(ftl, lbn, slot_index, pbn) {
+                match journal::append_log_activate(ftl, lbn, log_block_index, pbn) {
                     Ok(()) => {
-                        map::activate_log_slot(ftl, slot_index, lbn, pbn);
-                        Ok(slot_index)
+                        map::activate_log_block(ftl, log_block_index, lbn, pbn);
+                        Ok(log_block_index)
                     }
                     Err(err) => {
                         map::restore_allocated(ftl, pbn);
@@ -77,21 +77,21 @@ fn ensure_log_slot(ftl: &mut BlockFtl, lbn: usize) -> Result<usize> {
                     }
                 }
             }
-            None => merge::merge_oldest(ftl).and_then(|()| ensure_log_slot(ftl, lbn)),
+            None => merge::merge_oldest(ftl).and_then(|()| ensure_log_block(ftl, lbn)),
         },
     }
 }
 
-/// Append one whole logical page to `lbn`'s log slot.
+/// Append one whole logical page to `lbn`'s log block.
 fn append_page(ftl: &mut BlockFtl, lbn: usize, offset: usize, data: &[u8]) -> Result<()> {
-    let slot_index = ensure_log_slot(ftl, lbn)?;
+    let log_block_index = ensure_log_block(ftl, lbn)?;
     let (pbn, log_page) = {
-        let slot = &ftl.log_blocks[slot_index];
-        (slot.pbn, slot.next_page)
+        let log_block = &ftl.log_blocks[log_block_index];
+        (log_block.pbn, log_block.next_page)
     };
 
     journal::append_log_claim(ftl, lbn, offset, log_page)?;
-    ftl.log_blocks[slot_index].next_page = log_page + 1;
+    ftl.log_blocks[log_block_index].next_page = log_page + 1;
     device_io::write_page(ftl, pbn, log_page, data).inspect_err(|err| {
         pr_err!(
             "log page program failed (lbn: {}, segment: {}, page: {}, offset: {}): {:#}",
@@ -104,7 +104,7 @@ fn append_page(ftl: &mut BlockFtl, lbn: usize, offset: usize, data: &[u8]) -> Re
     })?;
     journal::flush_device(ftl)?;
     journal::append_log_commit(ftl, lbn, offset, log_page)?;
-    ftl.log_blocks[slot_index].page_map[offset] = log_page;
+    ftl.log_blocks[log_block_index].page_map[offset] = log_page;
     Ok(())
 }
 

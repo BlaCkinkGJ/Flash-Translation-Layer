@@ -8,10 +8,10 @@
 //! the crate.
 //!
 //! One log block pool is shared by every LBN. It has
-//! `M = max(1, N / 8)` slots, where `N` is the number of usable user
+//! `M = max(1, N / 8)` entries, where `N` is the number of usable user
 //! segments after the trailing journal and checkpoint area is reserved. The
 //! logical capacity is `L = N - M - 1` logical blocks, leaving one segment
-//! reserved so a merge target is always available while every log slot is
+//! reserved so a merge target is always available while every log block is
 //! active. Quarantined segments still count in `N` and stay out of the free
 //! list, so a later merge can return `ENOSPC`.
 //!
@@ -48,7 +48,7 @@ pub const BLOCK_FTL_IOCTL_TRIM: c_int = 0;
 
 /// One logical block owns one data segment, and one log block owns one
 /// update segment per active LBN.
-pub const LOG_SLOTS_DIVISOR: usize = 8;
+pub const LOG_BLOCKS_DIVISOR: usize = 8;
 
 /// One physical segment is one data block or one log block.
 pub const RESERVED_SEGMENTS: usize = 1;
@@ -70,23 +70,23 @@ pub enum SegmentKind {
     Pending,
 }
 
-/// One log block slot. A slot is inactive when `owner == PADDR_EMPTY`.
+/// State of one log block entry. An entry is inactive when `owner == PADDR_EMPTY`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogSlot {
+pub struct LogBlock {
     /// Physical segment holding this log block, or `PADDR_EMPTY`.
     pub pbn: u32,
     /// Logical block that owns this log block, or `PADDR_EMPTY`.
     pub owner: u32,
     /// Allocation age used to choose the oldest active log block as a victim.
     pub age: u64,
-    /// Next page index to program in `pbn`. The slot is full at `P`.
+    /// Next page index to program in `pbn`. The log block is full at `P`.
     pub next_page: u32,
     /// Newest log page index for each logical page offset, or `PADDR_EMPTY`.
     pub page_map: Vec<u32>,
 }
 
-impl LogSlot {
-    /// Reset this slot after its log block has been merged and erased.
+impl LogBlock {
+    /// Reset this entry after its log block has been merged and erased.
     pub fn reset(&mut self) {
         self.pbn = crate::device::PADDR_EMPTY;
         self.owner = crate::device::PADDR_EMPTY;
@@ -100,10 +100,10 @@ impl LogSlot {
 pub struct BlockFtl {
     /// LBN to data segment mapping, [`crate::device::PADDR_EMPTY`] when unmapped.
     pub block_map: Vec<u32>,
-    /// LBN to log slot index, [`crate::device::PADDR_EMPTY`] when no active log.
+    /// LBN to active log block index, [`crate::device::PADDR_EMPTY`] when none.
     pub log_of: Vec<u32>,
-    /// Shared pool of `M` log block slots.
-    pub log_blocks: Vec<LogSlot>,
+    /// Shared pool of `M` log block entries.
+    pub log_blocks: Vec<LogBlock>,
     /// State of each device segment.
     pub segments: Vec<SegmentKind>,
     /// Erased segments available for a data or log block, in allocation order.
@@ -112,9 +112,9 @@ pub struct BlockFtl {
     pub quarantine: Vec<u64>,
     /// Number of logical blocks, `L = N - M - 1`.
     pub logical_blocks: usize,
-    /// Number of log block slots, `M = max(1, N / 8)`.
-    pub log_slots: usize,
-    /// Next allocation age assigned to a log slot.
+    /// Maximum number of log blocks, `M = max(1, N / 8)`.
+    pub max_log_blocks: usize,
+    /// Next allocation age assigned to a log block.
     pub next_age: u64,
     /// Logical capacity in bytes, `L * pages_per_segment * page_size`.
     pub capacity: usize,
@@ -140,7 +140,7 @@ impl BlockFtl {
             free_segments: VecDeque::new(),
             quarantine: Vec::new(),
             logical_blocks: 0,
-            log_slots: 0,
+            max_log_blocks: 0,
             next_age: 0,
             capacity: 0,
             reserved_segments: 0,
@@ -212,10 +212,10 @@ impl BlockFtl {
         self.logical_blocks
     }
 
-    /// Number of log block slots in the shared pool.
+    /// Maximum number of log blocks in the shared pool.
     #[must_use]
-    pub fn log_slots(&self) -> usize {
-        self.log_slots
+    pub fn max_log_blocks(&self) -> usize {
+        self.max_log_blocks
     }
 
     /// Logical capacity in bytes.

@@ -6,10 +6,8 @@ use std::collections::VecDeque;
 use std::ffi::CStr;
 
 use crate::device::{DEVICE_NR_BLOCKS_BITS, PADDR_EMPTY};
-use crate::ftl::block::{
-    errno, journal, os_error, try_collect, try_collect_deque, try_collect_results, try_vec,
-    BlockFtl, LogSlot, SegmentKind,
-};
+use crate::ftl::block;
+use crate::ftl::block::{journal, BlockFtl, LogBlock, SegmentKind};
 use crate::{pr_debug, pr_err, pr_warn};
 
 /// Open the block FTL on its device, initialize geometry, and recover the
@@ -19,7 +17,7 @@ use crate::{pr_debug, pr_err, pr_warn};
 /// device again and leaves no mapping state. Corrupt durable state fails open
 /// rather than starting empty.
 pub(crate) fn open(ftl: &mut BlockFtl, name: Option<&CStr>, flags: c_int) -> c_int {
-    open_impl(ftl, name, flags).map_or_else(|err| -errno(&err), |()| 0)
+    open_impl(ftl, name, flags).map_or_else(|err| -block::errno(&err), |()| 0)
 }
 
 /// Close the block FTL: compact a dirty journal into a checkpoint, clear all
@@ -55,13 +53,13 @@ pub(crate) fn flush(ftl: &mut BlockFtl) -> c_int {
     } else {
         ftl.dev_mut().flush().map_err(anyhow::Error::from)
     };
-    result.map_or_else(|err| -errno(&err), |()| 0)
+    result.map_or_else(|err| -block::errno(&err), |()| 0)
 }
 
 /// Derived geometry for a block FTL over a device.
 #[derive(Debug, PartialEq, Eq)]
 struct Geometry {
-    log_slots: usize,
+    max_log_blocks: usize,
     logical_blocks: usize,
     segment_size: usize,
     capacity: usize,
@@ -70,7 +68,7 @@ struct Geometry {
 fn open_impl(ftl: &mut BlockFtl, name: Option<&CStr>, flags: c_int) -> Result<()> {
     if ftl.dev.get().is_none() {
         pr_err!("block FTL has no device");
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     }
     if flags & libc::O_CREAT == 0 {
         pr_warn!("current version needs to O_CREAT flag");
@@ -78,7 +76,7 @@ fn open_impl(ftl: &mut BlockFtl, name: Option<&CStr>, flags: c_int) -> Result<()
 
     if let Err(err) = ftl.dev_mut().open(name, flags) {
         pr_err!("device open failed (errno: {})", err);
-        bail!(os_error(if err < 0 { -err } else { libc::EINVAL }));
+        bail!(block::os_error(if err < 0 { -err } else { libc::EINVAL }));
     }
 
     let total_segments = ftl.dev().nr_segments();
@@ -92,25 +90,25 @@ fn open_impl(ftl: &mut BlockFtl, name: Option<&CStr>, flags: c_int) -> Result<()
             page_size
         );
         cleanup_open(ftl);
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     };
     if (layout.user_segments..total_segments).any(|segment| ftl.dev().is_bad_segment(segment)) {
         pr_err!("a reserved block journal segment is marked bad");
         cleanup_open(ftl);
-        bail!(os_error(libc::EIO));
+        bail!(block::os_error(libc::EIO));
     }
 
     clear_state(ftl);
     ftl.o_flags = flags;
     ftl.reserved_segments = total_segments - layout.user_segments;
     init_empty(ftl, layout.user_segments).inspect_err(|err| {
-        pr_err!("block FTL setup failed (errno: {})", errno(err));
+        pr_err!("block FTL setup failed (errno: {})", block::errno(err));
         cleanup_open(ftl);
     })?;
     journal::recover(ftl).inspect_err(|err| {
         pr_err!(
             "block FTL recovery failed (errno: {}, err: {:#})",
-            errno(err),
+            block::errno(err),
             err
         );
         cleanup_open(ftl);
@@ -136,7 +134,7 @@ fn derive_geometry(
             nr_segments,
             max_segments
         );
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     }
     if pages_per_segment == 0 || pages_per_segment > u32::MAX as usize || page_size == 0 {
         pr_err!(
@@ -144,29 +142,29 @@ fn derive_geometry(
             pages_per_segment,
             page_size
         );
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     }
 
-    let log_slots = (usable_segments / crate::ftl::block::LOG_SLOTS_DIVISOR).max(1);
-    if usable_segments <= log_slots.saturating_add(crate::ftl::block::RESERVED_SEGMENTS) {
+    let max_log_blocks = (usable_segments / crate::ftl::block::LOG_BLOCKS_DIVISOR).max(1);
+    if usable_segments <= max_log_blocks.saturating_add(crate::ftl::block::RESERVED_SEGMENTS) {
         pr_err!(
-            "not enough usable segments for block FTL (usable: {}, log slots: {})",
+            "not enough usable segments for block FTL (usable: {}, log blocks: {})",
             usable_segments,
-            log_slots
+            max_log_blocks
         );
-        bail!(os_error(libc::EINVAL));
+        bail!(block::os_error(libc::EINVAL));
     }
-    let logical_blocks = usable_segments - log_slots - crate::ftl::block::RESERVED_SEGMENTS;
+    let logical_blocks = usable_segments - max_log_blocks - crate::ftl::block::RESERVED_SEGMENTS;
     let segment_size = pages_per_segment.checked_mul(page_size).ok_or_else(|| {
         pr_err!("block FTL segment size overflows");
-        os_error(libc::EINVAL)
+        block::os_error(libc::EINVAL)
     })?;
     let capacity = logical_blocks.checked_mul(segment_size).ok_or_else(|| {
         pr_err!("block FTL capacity overflows");
-        os_error(libc::EINVAL)
+        block::os_error(libc::EINVAL)
     })?;
     Ok(Geometry {
-        log_slots,
+        max_log_blocks,
         logical_blocks,
         segment_size,
         capacity,
@@ -181,7 +179,7 @@ fn clear_state(ftl: &mut BlockFtl) {
     ftl.free_segments = VecDeque::new();
     ftl.quarantine = Vec::new();
     ftl.logical_blocks = 0;
-    ftl.log_slots = 0;
+    ftl.max_log_blocks = 0;
     ftl.next_age = 0;
     ftl.capacity = 0;
     ftl.reserved_segments = 0;
@@ -198,11 +196,11 @@ fn init_empty(ftl: &mut BlockFtl, user_segments: usize) -> Result<()> {
         .filter(|&segment| !dev.is_bad_segment(segment))
         .count();
     let geometry = derive_geometry(nr_segments, usable_segments, pages_per_segment, page_size)?;
-    let log_slots = geometry.log_slots;
+    let max_log_blocks = geometry.max_log_blocks;
     let logical_blocks = geometry.logical_blocks;
     let capacity = geometry.capacity;
 
-    let segments = try_collect(
+    let segments = block::try_collect(
         user_segments,
         (0..user_segments).map(|segment| {
             if dev.is_bad_segment(segment) {
@@ -212,28 +210,28 @@ fn init_empty(ftl: &mut BlockFtl, user_segments: usize) -> Result<()> {
             }
         }),
     )?;
-    let free_segments = try_collect_deque(
+    let free_segments = block::try_collect_deque(
         user_segments,
         segments
             .iter()
             .enumerate()
             .filter_map(|(segment, kind)| (*kind == SegmentKind::Free).then_some(segment as u32)),
     )?;
-    let log_blocks = try_collect_results(
-        log_slots,
-        (0..log_slots).map(|_| -> Result<LogSlot> {
-            Ok(LogSlot {
+    let log_blocks = block::try_collect_results(
+        max_log_blocks,
+        (0..max_log_blocks).map(|_| -> Result<LogBlock> {
+            Ok(LogBlock {
                 pbn: PADDR_EMPTY,
                 owner: PADDR_EMPTY,
                 age: 0,
                 next_page: 0,
-                page_map: try_vec(pages_per_segment, PADDR_EMPTY)?,
+                page_map: block::try_vec(pages_per_segment, PADDR_EMPTY)?,
             })
         }),
     )?;
-    let quarantine = try_vec(user_segments.div_ceil(64), 0u64)?;
-    let block_map = try_vec(logical_blocks, PADDR_EMPTY)?;
-    let log_of = try_vec(logical_blocks, PADDR_EMPTY)?;
+    let quarantine = block::try_vec(user_segments.div_ceil(64), 0u64)?;
+    let block_map = block::try_vec(logical_blocks, PADDR_EMPTY)?;
+    let log_of = block::try_vec(logical_blocks, PADDR_EMPTY)?;
 
     ftl.block_map = block_map;
     ftl.log_of = log_of;
@@ -242,14 +240,14 @@ fn init_empty(ftl: &mut BlockFtl, user_segments: usize) -> Result<()> {
     ftl.free_segments = free_segments;
     ftl.quarantine = quarantine;
     ftl.logical_blocks = logical_blocks;
-    ftl.log_slots = log_slots;
+    ftl.max_log_blocks = max_log_blocks;
     ftl.next_age = 0;
     ftl.capacity = capacity;
 
     pr_debug!(
-        "block FTL geometry: usable segments {}, log slots {}, logical blocks {}, capacity {}",
+        "block FTL geometry: usable segments {}, log blocks {}, logical blocks {}, capacity {}",
         usable_segments,
-        log_slots,
+        max_log_blocks,
         logical_blocks,
         capacity
     );
@@ -266,14 +264,13 @@ fn cleanup_open(ftl: &mut BlockFtl) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ftl::block::optional_errno;
 
     #[test]
     fn geometry_splits_capacity_and_rejects_invalid_values() {
         assert_eq!(
             derive_geometry(4, 4, 2, 64).unwrap(),
             Geometry {
-                log_slots: 1,
+                max_log_blocks: 1,
                 logical_blocks: 2,
                 segment_size: 128,
                 capacity: 256,
@@ -282,7 +279,7 @@ mod tests {
         assert_eq!(
             derive_geometry(64, 64, 2048, 8192).unwrap(),
             Geometry {
-                log_slots: 8,
+                max_log_blocks: 8,
                 logical_blocks: 55,
                 segment_size: 16 * 1024 * 1024,
                 capacity: 55 * 16 * 1024 * 1024,
@@ -291,19 +288,19 @@ mod tests {
 
         let too_many = (1usize << DEVICE_NR_BLOCKS_BITS).saturating_add(1);
         assert_eq!(
-            optional_errno(&derive_geometry(too_many, 3, 2, 64).unwrap_err()),
+            block::optional_errno(&derive_geometry(too_many, 3, 2, 64).unwrap_err()),
             Some(libc::EINVAL)
         );
         assert_eq!(
-            optional_errno(&derive_geometry(4, 4, 0, 64).unwrap_err()),
+            block::optional_errno(&derive_geometry(4, 4, 0, 64).unwrap_err()),
             Some(libc::EINVAL)
         );
         assert_eq!(
-            optional_errno(&derive_geometry(4, 4, 2, 0).unwrap_err()),
+            block::optional_errno(&derive_geometry(4, 4, 2, 0).unwrap_err()),
             Some(libc::EINVAL)
         );
         assert_eq!(
-            optional_errno(&derive_geometry(4, 2, 2, 64).unwrap_err()),
+            block::optional_errno(&derive_geometry(4, 2, 2, 64).unwrap_err()),
             Some(libc::EINVAL)
         );
     }
