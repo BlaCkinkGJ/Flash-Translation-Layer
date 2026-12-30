@@ -210,16 +210,20 @@ fn gc_thread_main(state: Arc<Mutex<PageFtl>>, stop: Arc<AtomicBool>) {
         if stop.load(Ordering::SeqCst) {
             return false;
         }
-        let mut guard = crate::ftl::lock_recover(&state);
+        // `pgftl` is a MutexGuard over the shared PageFtl.
+        let mut pgftl = crate::ftl::lock_recover(&state);
         if stop.load(Ordering::SeqCst) {
             return false;
         }
-        if collector_work_pending(&guard) {
-            gc_thread_iteration(&mut guard)
+        if collector_work_pending(&pgftl) {
+            gc_thread_iteration(&mut pgftl)
         } else {
             #[cfg(test)]
-            guard.collector_parks.fetch_add(1, Ordering::SeqCst);
-            drop(guard);
+            pgftl.collector_parks.fetch_add(1, Ordering::SeqCst);
+            // Release the state mutex before parking. An unpark that arrives
+            // before park sets the thread token, so the next park returns
+            // immediately.
+            drop(pgftl);
             std::thread::park();
             true
         }
@@ -431,31 +435,31 @@ mod tests {
         let (mut handle, _faults) = opened_handle();
 
         {
-            let guard = crate::ftl::lock_recover(&handle.state);
+            let pgftl = crate::ftl::lock_recover(&handle.state);
             // The device is open: its backend filled the store, bad segment
             // bitmap and geometry the FTL then read.
-            assert_eq!(guard.dev().board().badseg_bitmap_len(), 1);
+            assert_eq!(pgftl.dev().board().badseg_bitmap_len(), 1);
             assert_eq!(
-                guard.dev().nr_segments(),
+                pgftl.dev().nr_segments(),
                 NR_SEGMENTS + journal::RESERVED_SEGMENTS
             );
-            assert_eq!(guard.dev().pages_per_segment(), PAGES_PER_SEGMENT);
+            assert_eq!(pgftl.dev().pages_per_segment(), PAGES_PER_SEGMENT);
 
-            assert!(!guard.trans_map.is_empty());
-            assert_eq!(guard.map_entries(), NR_SEGMENTS * PAGES_PER_SEGMENT + 1);
-            assert_eq!(guard.trans_map[0], PADDR_EMPTY);
-            assert_eq!(guard.trans_map[guard.map_entries() - 1], PADDR_EMPTY);
-            assert!(!guard.segments.is_empty());
-            assert!(!guard.gc_seg_bits.is_empty());
-            assert!(guard.gc_list.is_empty());
-            assert_eq!(guard.alloc_segnum, 0);
-            assert_eq!(guard.o_flags, FLAGS);
+            assert!(!pgftl.trans_map.is_empty());
+            assert_eq!(pgftl.map_entries(), NR_SEGMENTS * PAGES_PER_SEGMENT + 1);
+            assert_eq!(pgftl.trans_map[0], PADDR_EMPTY);
+            assert_eq!(pgftl.trans_map[pgftl.map_entries() - 1], PADDR_EMPTY);
+            assert!(!pgftl.segments.is_empty());
+            assert!(!pgftl.gc_seg_bits.is_empty());
+            assert!(pgftl.gc_list.is_empty());
+            assert_eq!(pgftl.alloc_segnum, 0);
+            assert_eq!(pgftl.o_flags, FLAGS);
             assert_eq!(
-                guard.cache.borrow().capacity(),
+                pgftl.cache.borrow().capacity(),
                 PAGE_FTL_CACHE_PAGES.min(NR_SEGMENTS * PAGES_PER_SEGMENT)
             );
-            assert!(guard.cache.borrow().is_empty());
-            assert!(guard.gc_thread.is_some(), "the GC thread is running");
+            assert!(pgftl.cache.borrow().is_empty());
+            assert!(pgftl.gc_thread.is_some(), "the GC thread is running");
         }
         assert!(!handle.stop.load(Ordering::SeqCst));
 
@@ -463,17 +467,17 @@ mod tests {
 
         // Everything the open allocated is gone again and the thread is joined.
         {
-            let guard = crate::ftl::lock_recover(&handle.state);
-            assert!(guard.trans_map.is_empty());
-            assert!(guard.segments.is_empty());
-            assert!(guard.gc_seg_bits.is_empty());
-            assert!(guard.gc_list.is_empty());
-            assert!(guard.cache.borrow().is_empty());
-            assert_eq!(guard.cache.borrow().capacity(), 0);
-            assert!(guard.gc_thread.is_none());
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(pgftl.trans_map.is_empty());
+            assert!(pgftl.segments.is_empty());
+            assert!(pgftl.gc_seg_bits.is_empty());
+            assert!(pgftl.gc_list.is_empty());
+            assert!(pgftl.cache.borrow().is_empty());
+            assert_eq!(pgftl.cache.borrow().capacity(), 0);
+            assert!(pgftl.gc_thread.is_none());
 
             // The device is closed too: the ramdisk released its bitmap.
-            assert_eq!(guard.dev().board().badseg_bitmap_len(), 0);
+            assert_eq!(pgftl.dev().board().badseg_bitmap_len(), 0);
         }
 
         // A second lifecycle without `O_CREAT`, which C warns about and
@@ -482,11 +486,11 @@ mod tests {
         let (mut reopened, _) = into_handle(reopened);
         assert_eq!(reopened.open(None, libc::O_RDWR), 0);
         {
-            let guard = crate::ftl::lock_recover(&reopened.state);
-            assert_eq!(guard.o_flags, libc::O_RDWR);
-            assert!(!guard.trans_map.is_empty());
-            assert!(!guard.segments.is_empty());
-            assert!(guard.gc_thread.is_some());
+            let pgftl = crate::ftl::lock_recover(&reopened.state);
+            assert_eq!(pgftl.o_flags, libc::O_RDWR);
+            assert!(!pgftl.trans_map.is_empty());
+            assert!(!pgftl.segments.is_empty());
+            assert!(pgftl.gc_thread.is_some());
         }
         assert_eq!(reopened.close(), 0);
         assert!(crate::ftl::lock_recover(&reopened.state)
@@ -825,12 +829,12 @@ mod tests {
         );
 
         {
-            let mut guard = crate::ftl::lock_recover(&handle.state);
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
             for lpn in 0..FILL {
                 let mut payload = vec![0x11u8; LEN];
                 let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
                 assert_eq!(
-                    page::write::write_page_no_collect(&mut guard, &mut rq).unwrap(),
+                    page::write::write_page_no_collect(&mut pgftl, &mut rq).unwrap(),
                     LEN
                 );
             }
@@ -838,12 +842,12 @@ mod tests {
                 let mut payload = vec![0x22u8; LEN];
                 let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
                 assert_eq!(
-                    page::write::write_page_no_collect(&mut guard, &mut rq).unwrap(),
+                    page::write::write_page_no_collect(&mut pgftl, &mut rq).unwrap(),
                     LEN
                 );
             }
-            assert!(page::gc::threshold_reached(&guard, guard.free_pages()));
-            assert!(!guard.gc_list.is_empty());
+            assert!(page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+            assert!(!pgftl.gc_list.is_empty());
         }
 
         assert!(
@@ -851,10 +855,10 @@ mod tests {
             "the collector did not run and park again"
         );
         {
-            let guard = crate::ftl::lock_recover(&handle.state);
-            assert!(!page::gc::threshold_reached(&guard, guard.free_pages()));
-            assert!(guard.gc_list.is_empty());
-            assert_eq!(guard.segments[0].free_pages(), PAGES as i32);
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+            assert!(pgftl.gc_list.is_empty());
+            assert_eq!(pgftl.segments[0].free_pages(), PAGES as i32);
         }
         assert_eq!(handle.close(), 0);
     }
@@ -875,20 +879,20 @@ mod tests {
         // Queue segment 0 while free pages stay above the threshold, then let
         // the wake from that queue drain so the collector parks again.
         {
-            let mut guard = crate::ftl::lock_recover(&handle.state);
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
             for lpn in 0..PAGES {
                 let mut payload = vec![0x11u8; LEN];
                 let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
                 assert_eq!(
-                    page::write::write_page_no_collect(&mut guard, &mut rq).unwrap(),
+                    page::write::write_page_no_collect(&mut pgftl, &mut rq).unwrap(),
                     LEN
                 );
             }
             let mut payload = vec![0x22u8; LEN];
             let mut rq = request(DeviceDirection::Write, 0, &mut payload);
-            assert_eq!(page::write::write_page(&mut guard, &mut rq).unwrap(), LEN);
-            assert!(!page::gc::threshold_reached(&guard, guard.free_pages()));
-            assert_eq!(guard.gc_list.len(), 1);
+            assert_eq!(page::write::write_page(&mut pgftl, &mut rq).unwrap(), LEN);
+            assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+            assert_eq!(pgftl.gc_list.len(), 1);
         }
         assert!(
             wait_for_collector_parks(&handle, 2),
@@ -898,19 +902,19 @@ mod tests {
         // Fresh unmapped writes invalidate nothing. The crossing write is the
         // only signal the parked collector receives.
         {
-            let mut guard = crate::ftl::lock_recover(&handle.state);
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
             let mut lpn = PAGES;
-            while !page::gc::threshold_reached(&guard, guard.free_pages()) {
+            while !page::gc::threshold_reached(&pgftl, pgftl.free_pages()) {
                 let mut payload = vec![0x33u8; LEN];
                 let mut rq = request(DeviceDirection::Write, lpn * DEVICE_PAGE_SIZE, &mut payload);
-                assert_eq!(page::write::write_page(&mut guard, &mut rq).unwrap(), LEN);
+                assert_eq!(page::write::write_page(&mut pgftl, &mut rq).unwrap(), LEN);
                 lpn += 1;
             }
             assert!(
-                guard.free_pages() > page::gc::relocation_reserve_pages(&guard),
+                pgftl.free_pages() > page::gc::relocation_reserve_pages(&pgftl),
                 "the crossing write reached the relocation reserve"
             );
-            assert_eq!(guard.gc_list.len(), 1);
+            assert_eq!(pgftl.gc_list.len(), 1);
         }
 
         assert!(
@@ -918,10 +922,10 @@ mod tests {
             "the threshold crossing did not wake the collector"
         );
         {
-            let guard = crate::ftl::lock_recover(&handle.state);
-            assert!(!page::gc::threshold_reached(&guard, guard.free_pages()));
-            assert!(guard.gc_list.is_empty());
-            assert_eq!(guard.segments[0].free_pages(), PAGES as i32);
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
+            assert!(pgftl.gc_list.is_empty());
+            assert_eq!(pgftl.segments[0].free_pages(), PAGES as i32);
         }
         assert_eq!(handle.close(), 0);
     }
@@ -940,15 +944,15 @@ mod tests {
         );
 
         {
-            let guard = crate::ftl::lock_recover(&handle.state);
-            for (segnum, segment) in guard.segments.iter().enumerate() {
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            for (segnum, segment) in pgftl.segments.iter().enumerate() {
                 let free = match segnum {
                     0 | 1 => PAGES as i32,
                     _ => 0,
                 };
                 segment.nr_free_pages.store(free, Ordering::SeqCst);
             }
-            assert!(!page::gc::threshold_reached(&guard, guard.free_pages()));
+            assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
         }
 
         faults.short_write.store(true, Ordering::SeqCst);
@@ -956,8 +960,8 @@ mod tests {
         let written = Ftl::write(&mut handle, &mut payload, 0);
         assert_eq!(written, 0, "the injected short write must fail");
         {
-            let guard = crate::ftl::lock_recover(&handle.state);
-            assert!(page::gc::threshold_reached(&guard, guard.free_pages()));
+            let pgftl = crate::ftl::lock_recover(&handle.state);
+            assert!(page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
         }
         assert!(
             wait_for_collector_parks(&handle, 2),
