@@ -162,9 +162,17 @@
 //!   The port splits it into `gc_thread_iteration` and `gc_pass` so a test can
 //!   drive one turn, and builds the erase request per pass where C reuses one
 //!   (`:38-42`). `page_ftl_do_gc` never reads the request.
-//! - The thread's pause is `std::thread::sleep`. C asserts `nanosleep` returns 0
-//!   (`page-core.c:55`), so an interrupting signal aborts the process there,
-//!   while the port resumes the pause.
+//! - C's fixed one-second sleep (`page-core.c:35`, `:55`) is gone. The collector
+//!   parks until a wakeup signal from a threshold crossing, a newly queued
+//!   segment, a synchronous collection, or close. One wakeup loops bounded
+//!   passes until free pages recover above the watermark or the GC list empties.
+//! - User allocation stops at the `PAGE_FTL_GC_RESERVE_SEGMENTS` relocation
+//!   reserve. A write that reaches it runs one bounded collection pass and
+//!   fails with `EFAULT` when free pages remain at or below the reserve. GC
+//!   refuses to copy a victim whose live pages do not fit in the free pages
+//!   outside the victim, so exhaustion fails at the reserve instead of leaving
+//!   a half-copied victim. A small geometry still collects at least one
+//!   segment per pass.
 //! - The page FTL keeps an on-device journal and two alternating checkpoint
 //!   slots in the last reserved segments. Data allocation, GC and the mapping
 //!   table stop at `user_segments`. A slot takes one segment for ramdisk and
@@ -259,7 +267,8 @@ pub(crate) mod test_support;
 /// GC tuning values generated from `ftl.yaml` by `tools/gen_config.py`
 /// (`make config` regenerates, `make check-config` verifies them).
 pub use crate::ftl_config::{
-    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_RESERVE_SEGMENTS,
+    PAGE_FTL_GC_THRESHOLD,
 };
 
 /// C's `enum { PAGE_FTL_IOCTL_TRIM = 0 }`.
@@ -360,6 +369,9 @@ pub struct PageFtl {
     /// Clean read-through cache of mapped pages, sized by
     /// [`PAGE_FTL_CACHE_PAGES`] at open.
     pub(crate) cache: RefCell<PageCache>,
+    /// Test-only count of collector turns that ended parked.
+    #[cfg(test)]
+    pub(crate) collector_parks: ::core::sync::atomic::AtomicUsize,
 }
 
 impl PageFtl {
@@ -379,6 +391,8 @@ impl PageFtl {
             reserved_segments: 0,
             journal: None,
             cache: RefCell::new(PageCache::default()),
+            #[cfg(test)]
+            collector_parks: ::core::sync::atomic::AtomicUsize::new(0),
         }
     }
 

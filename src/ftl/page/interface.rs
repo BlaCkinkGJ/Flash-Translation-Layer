@@ -166,7 +166,11 @@ impl Ftl for PageFtlHandle {
         self.stop.store(true, Ordering::SeqCst);
         let collector = {
             let mut state = crate::ftl::lock_recover(&self.state);
-            state.gc_thread.take()
+            let collector = state.gc_thread.take();
+            if let Some(handle) = collector.as_ref() {
+                handle.thread().unpark();
+            }
+            collector
         };
         let panicked = collector.is_some_and(|handle| handle.join().is_err());
         let mut state = crate::ftl::lock_recover(&self.state);

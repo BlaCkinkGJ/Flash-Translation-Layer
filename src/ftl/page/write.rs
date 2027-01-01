@@ -36,6 +36,44 @@ fn return_page_buffer(buffer: Vec<u8>) {
     WORKER_PAGE_BUFFER.with(|cell| cell.set(Some(buffer)));
 }
 
+/// Keep user allocation out of the relocation reserve, running one bounded
+/// collection pass when the free count reaches it.
+fn prepare_allocation(pgftl: &mut PageFtl, free_before: usize) -> io::Result<()> {
+    let reserve = page::gc::relocation_reserve_pages(pgftl);
+    if free_before > reserve {
+        return Ok(());
+    }
+    if !pgftl.gc_list.is_empty() && page::gc::can_collect(pgftl) {
+        let _ = page::gc::run_gc_pass(pgftl)?;
+        if !pgftl.gc_list.is_empty() {
+            page::core::wake_collector(pgftl);
+        }
+    }
+    if pgftl.free_pages() > reserve {
+        Ok(())
+    } else {
+        pr_err!("the gc relocation reserve is exhausted");
+        Err(io::Error::from_raw_os_error(libc::EFAULT))
+    }
+}
+
+/// Allocate one free page or report `EFAULT`.
+fn allocate_page(pgftl: &mut PageFtl) -> io::Result<device_address> {
+    page::map::get_free_page(pgftl).ok_or_else(|| {
+        pr_err!("cannot allocate the valid page from device");
+        io::Error::from_raw_os_error(libc::EFAULT)
+    })
+}
+
+/// Signal the collector when an allocation crosses the GC threshold.
+fn wake_after_allocation(pgftl: &PageFtl, free_before: usize) {
+    if !page::gc::threshold_reached(pgftl, free_before)
+        && page::gc::threshold_reached(pgftl, pgftl.free_pages())
+    {
+        page::core::wake_collector(pgftl);
+    }
+}
+
 /// Drop the mapping of `lpn`, unlink it from its segment and queue that
 /// segment for GC once it has no free page left.
 fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
@@ -53,6 +91,7 @@ fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
     if nr_free_pages == 0 && !bits::get_bit(&pgftl.gc_seg_bits, segnum as u64) {
         pgftl.gc_list.insert(0, segnum);
         bits::set_bit(&mut pgftl.gc_seg_bits, segnum as u64);
+        page::core::wake_collector(pgftl);
     }
 }
 
@@ -89,12 +128,34 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
 /// # Errors
 /// `EINVAL` for a logical page past the L2P table, a write running past the
 /// end of its page, or a request without a payload. `EFAULT` when no free page
-/// is left or the read for overwrite fails. A failed device write returns the
-/// device's error code.
+/// is left, the relocation reserve cannot be reclaimed, or the read for
+/// overwrite fails. A failed device write returns the device's error code.
 ///
 /// # Panics
 /// When the FTL has no backing device.
 pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<usize> {
+    write_page_with(pgftl, request, true)
+}
+
+/// Write one page for the GC copy path without running nested collection.
+///
+/// # Errors
+/// The same errors as [`write_page`], minus the collection guard.
+///
+/// # Panics
+/// When the FTL has no backing device.
+pub(crate) fn write_page_no_collect(
+    pgftl: &mut PageFtl,
+    request: &mut PageRequest,
+) -> io::Result<usize> {
+    write_page_with(pgftl, request, false)
+}
+
+fn write_page_with(
+    pgftl: &mut PageFtl,
+    request: &mut PageRequest,
+    allow_collect: bool,
+) -> io::Result<usize> {
     let page_size = pgftl.dev().page_size();
     let write_size = request.data_len();
     let sector = request.sector();
@@ -115,10 +176,14 @@ pub fn write_page(pgftl: &mut PageFtl, request: &mut PageRequest) -> io::Result<
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
 
-    let Some(paddr) = page::map::get_free_page(pgftl) else {
-        pr_err!("cannot allocate the valid page from device");
-        return Err(io::Error::from_raw_os_error(libc::EFAULT));
-    };
+    let free_before = if allow_collect { pgftl.free_pages() } else { 0 };
+    if allow_collect {
+        prepare_allocation(pgftl, free_before)?;
+    }
+    let paddr = allocate_page(pgftl)?;
+    if allow_collect {
+        wake_after_allocation(pgftl, free_before);
+    }
 
     journal::append_claim(pgftl, paddr).inspect_err(|_| pr_err!("journal claim failed"))?;
 
@@ -296,7 +361,9 @@ mod tests {
 
     #[test]
     fn filling_a_segment_queues_it_for_gc_once() {
-        let mut f = new_fixture();
+        // Leave one extra segment so the relocation reserve stays clear while
+        // the first two segments fill.
+        let mut f = Fixture::new(NR_SEGMENTS + 1, PAGES_PER_SEGMENT);
         for lpn in 0..PAGES_PER_SEGMENT {
             let mut payload = vec![lpn as u8; 8];
             assert_eq!(
@@ -336,9 +403,11 @@ mod tests {
     }
 
     #[test]
-    fn free_page_exhaustion_returns_efault() {
+    fn relocation_reserve_stops_user_allocation() {
         let mut f = new_fixture();
-        for lpn in 0..TOTAL_PAGES {
+        let reserve_pages = page::gc::relocation_reserve_pages(&f.pgftl);
+        let writable = TOTAL_PAGES - reserve_pages;
+        for lpn in 0..writable {
             let mut payload = vec![0x5au8; 8];
             assert_eq!(
                 test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
@@ -346,12 +415,15 @@ mod tests {
             );
         }
         assert_eq!(f.free(0), 0);
-        assert_eq!(f.free(1), 0);
+        assert_eq!(f.free(1), PAGES_PER_SEGMENT as i32);
+        assert_eq!(f.pgftl.free_pages(), reserve_pages);
 
         let mut payload = vec![0x99u8; 8];
-        let err = test_support::write_at(&mut f, 0, &mut payload).unwrap_err();
+        let err =
+            test_support::write_at(&mut f, writable * DEVICE_PAGE_SIZE, &mut payload).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
-        assert_eq!(f.pgftl.trans_map[0], 0);
+        assert_eq!(f.pgftl.trans_map[writable], PADDR_EMPTY);
+        assert_eq!(f.pgftl.free_pages(), reserve_pages);
         assert_eq!(f.valid(0), PAGES_PER_SEGMENT as i32);
         assert_eq!(f.gc_list_len(), 0);
     }
@@ -454,6 +526,81 @@ mod tests {
             .with_short_write(|f| test_support::write_at(f, 0, &mut data))
             .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert_eq!(f.pgftl.trans_map[0], PADDR_EMPTY);
+    }
+
+    #[test]
+    fn write_path_collects_before_free_pages_reach_zero() {
+        const SEGMENTS: usize = 4;
+        const PAGES: usize = 8;
+        const WORKING_SET: usize = 2 * PAGES;
+
+        let mut f = Fixture::new(SEGMENTS, PAGES);
+        for lpn in 0..WORKING_SET {
+            let mut payload = [0x11u8; 16];
+            assert_eq!(
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                16
+            );
+        }
+        for cycle in 0..4 {
+            for lpn in 0..WORKING_SET {
+                let mut payload = [0x22u8; 16];
+                assert_eq!(
+                    test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                    16,
+                    "cycle {cycle} lpn {lpn}"
+                );
+                assert!(
+                    f.pgftl.free_pages() >= page::gc::relocation_reserve_pages(&f.pgftl),
+                    "cycle {cycle} lpn {lpn} crossed the relocation reserve"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_collects_on_demand_at_the_relocation_reserve() {
+        let mut f = new_fixture();
+        f.pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.gc_list.insert(0, 0);
+        bits::set_bit(&mut f.pgftl.gc_seg_bits, 0);
+        assert_eq!(
+            f.pgftl.free_pages(),
+            page::gc::relocation_reserve_pages(&f.pgftl)
+        );
+
+        let mut payload = [0x5au8; 16];
+        assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 16);
+
+        assert_eq!(f.pgftl.trans_map[0], 0);
+        assert_eq!(f.free(0), PAGES_PER_SEGMENT as i32 - 1);
+        assert_eq!(f.free(1), PAGES_PER_SEGMENT as i32);
+        assert_eq!(f.gc_list_len(), 0);
+        assert!(!f.gc_bit(0));
+    }
+
+    #[test]
+    fn write_fails_at_the_relocation_reserve_without_touching_the_victim() {
+        let mut f = new_fixture();
+        f.pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.segments[0]
+            .nr_valid_pages
+            .store(1, Ordering::SeqCst);
+        f.pgftl.segments[0].lpn_list.push(0);
+        f.pgftl.segments[1].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.gc_list.insert(0, 0);
+        bits::set_bit(&mut f.pgftl.gc_seg_bits, 0);
+
+        let mut payload = [0x5au8; 16];
+        let err = test_support::write_at(&mut f, 0, &mut payload).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
+        assert_eq!(f.gc_list_len(), 1);
+        assert_eq!(f.valid(0), 1);
+        assert_eq!(f.lpn_list_len(0), 1);
+        assert_eq!(f.free(0), 0);
+        assert_eq!(f.free(1), 0);
+        assert!(f.gc_bit(0));
         assert_eq!(f.pgftl.trans_map[0], PADDR_EMPTY);
     }
 }
