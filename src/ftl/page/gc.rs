@@ -3,8 +3,12 @@
 //! [`do_gc`] picks the queued segment with the fewest valid pages, copies its
 //! live pages elsewhere, erases it, reinitializes its metadata and clears its
 //! GC bit. [`gc_from_list`] runs up to `gc_ratio * nr_segments` passes.
+//!
+//! `GcScratch` holds the reusable page buffer and victim LPN snapshot on the
+//! collector for the FTL's lifetime. Each relocated page still journals through
+//! `write_page`, and batching those claim and commit records belongs to issue
+//! #188.
 
-use core::sync::atomic::Ordering;
 use std::io;
 use std::ops::ControlFlow;
 
@@ -16,6 +20,20 @@ use crate::ftl::page::{
     PageFtl, PageRequest, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_RESERVE_SEGMENTS, PAGE_FTL_GC_THRESHOLD,
 };
 use crate::{pr_debug, pr_err};
+
+/// Reusable GC copy storage held on [`PageFtl`].
+///
+/// `page` holds one device page and `lpns` holds the victim's live logical
+/// pages while a copy invalidates entries in the victim's `lpn_list`. Both
+/// stay allocated across collector passes and are released when the FTL
+/// closes.
+#[derive(Debug, Default)]
+pub(crate) struct GcScratch {
+    /// One page-sized read and write buffer reused per relocated page.
+    pub(crate) page: Vec<u8>,
+    /// Victim LPN snapshot kept apart from the mutated `lpn_list`.
+    pub(crate) lpns: Vec<usize>,
+}
 
 /// Free pages kept for relocation when no other segment can donate space.
 ///
@@ -64,14 +82,11 @@ pub(crate) fn can_collect(pgftl: &PageFtl) -> bool {
         .gc_list
         .iter()
         .copied()
-        .min_by_key(|&segnum| pgftl.segments[segnum].nr_valid_pages.load(Ordering::SeqCst))
+        .min_by_key(|&segnum| pgftl.segments[segnum].nr_valid_pages)
     else {
         return true;
     };
-    let valid_pages = pgftl.segments[segnum]
-        .nr_valid_pages
-        .load(Ordering::SeqCst)
-        .max(0) as usize;
+    let valid_pages = pgftl.segments[segnum].nr_valid_pages.max(0) as usize;
     let victim_free_pages = pgftl.segments[segnum].free_pages().max(0) as usize;
     pgftl.free_pages().saturating_sub(victim_free_pages) >= valid_pages
 }
@@ -98,18 +113,16 @@ fn pick_gc_target(pgftl: &mut PageFtl) -> Option<usize> {
     let segments = &pgftl.segments;
     pgftl
         .gc_list
-        .sort_by_key(|&segnum| segments[segnum].nr_valid_pages.load(Ordering::SeqCst));
+        .sort_by_key(|&segnum| segments[segnum].nr_valid_pages);
     let segnum = pgftl.gc_list.remove(0);
 
     pr_debug!(
         "gc target: {} (valid: {}) => {:p}",
         segnum,
-        pgftl.segments[segnum].nr_valid_pages.load(Ordering::SeqCst),
+        pgftl.segments[segnum].nr_valid_pages,
         &pgftl.segments[segnum]
     );
-    pgftl.segments[segnum]
-        .nr_free_pages
-        .store(0, Ordering::SeqCst);
+    pgftl.segments[segnum].nr_free_pages = 0;
     Some(segnum)
 }
 
@@ -123,11 +136,10 @@ fn segment_erase(pgftl: &mut PageFtl, paddr: device_address) -> io::Result<()> {
     })
 }
 
-/// Read the whole page `lpn` is mapped to.
-fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
+/// Read the whole page `lpn` is mapped to into `buffer`.
+fn read_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::Result<()> {
     let page_size = pgftl.dev().page_size();
-    let mut buffer = vec![0u8; page_size];
-    let mut request = PageRequest::new(DeviceDirection::Read, lpn * page_size, &mut buffer);
+    let mut request = PageRequest::new(DeviceDirection::Read, lpn * page_size, buffer);
     let ret = match page::read::read_page(pgftl, &mut request, false) {
         Ok(len) => len as isize,
         Err(err) => -(err.raw_os_error().unwrap_or(libc::EIO) as isize),
@@ -140,7 +152,7 @@ fn read_valid_page(pgftl: &mut PageFtl, lpn: usize) -> io::Result<Vec<u8>> {
         );
         return Err(io::Error::from_raw_os_error(libc::EFAULT));
     }
-    Ok(buffer)
+    Ok(())
 }
 
 /// Write `buffer` to a fresh page as `lpn`.
@@ -164,13 +176,19 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
 }
 
 /// Move every valid page of `segnum` to a free page elsewhere.
-fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
-    let lpns: Vec<usize> = pgftl.segments[segnum].lpn_list.clone();
-    lpns.into_iter().try_for_each(|lpn| {
-        let mut buffer = read_valid_page(pgftl, lpn).inspect_err(|_| {
+fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize, scratch: &mut GcScratch) -> io::Result<()> {
+    let page_size = pgftl.dev().page_size();
+    scratch.page.resize(page_size, 0);
+    scratch.lpns.clear();
+    scratch
+        .lpns
+        .extend(pgftl.segments[segnum].lpn_list.iter().copied());
+    let GcScratch { page, lpns } = scratch;
+    lpns.iter().copied().try_for_each(|lpn| {
+        read_valid_page(pgftl, lpn, page.as_mut_slice()).inspect_err(|_| {
             pr_err!("read valid page failed");
         })?;
-        write_valid_page(pgftl, lpn, &mut buffer).inspect_err(|_| {
+        write_valid_page(pgftl, lpn, page.as_mut_slice()).inspect_err(|_| {
             pr_err!("write valid page failed");
         })?;
         debug_assert!(!pgftl.segments[segnum].lpn_list.contains(&lpn));
@@ -198,7 +216,10 @@ pub fn do_gc(pgftl: &mut PageFtl) -> io::Result<()> {
     };
     pr_debug!("current segnum: {}", segnum);
 
-    if let Err(err) = valid_page_copy(pgftl, segnum) {
+    let mut scratch = core::mem::take(&mut pgftl.gc_scratch);
+    let copy_result = valid_page_copy(pgftl, segnum, &mut scratch);
+    pgftl.gc_scratch = scratch;
+    if let Err(err) = copy_result {
         pr_err!("valid page copy failed");
         return Err(err);
     }
@@ -530,14 +551,66 @@ mod tests {
     }
 
     #[test]
+    fn gc_copy_reuses_one_page_buffer_and_snapshot() {
+        let mut f = Fixture::new(3, PAGES_PER_SEGMENT);
+        for lpn in 0..PAGES_PER_SEGMENT {
+            let mut payload = untouched_page(lpn);
+            assert_eq!(
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                LEN
+            );
+        }
+        let mut payload = overwrite_bytes(0);
+        assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 8);
+        assert_eq!(f.valid(0), 3);
+        assert_eq!(f.gc_list_len(), 1);
+
+        f.faults.write_data_ptrs.lock().unwrap().clear();
+        f.faults.read_data_ptrs.lock().unwrap().clear();
+        assert!(do_gc(&mut f.pgftl).is_ok());
+
+        let buffer_ptr = f.pgftl.gc_scratch.page.as_ptr() as usize;
+        let written: Vec<usize> = f.faults.write_data_ptrs.lock().unwrap().clone();
+        assert_eq!(written.len(), 3, "one backend write per relocated page");
+        assert!(
+            written.iter().all(|&ptr| ptr == buffer_ptr),
+            "every relocated page used the collector's page buffer"
+        );
+        let read: Vec<usize> = f.faults.read_data_ptrs.lock().unwrap().clone();
+        assert_eq!(read.len(), 3, "one backend read per relocated page");
+        assert!(
+            read.iter().all(|&ptr| ptr == buffer_ptr),
+            "every relocated page read into the collector's page buffer"
+        );
+        assert_eq!(f.pgftl.gc_scratch.page.len(), DEVICE_PAGE_SIZE);
+        assert_eq!(f.pgftl.gc_scratch.lpns.len(), 3);
+        let snapshot_ptr = f.pgftl.gc_scratch.lpns.as_ptr();
+
+        let mut payload = overwrite_bytes(1);
+        assert_eq!(
+            test_support::write_at(&mut f, DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+            8
+        );
+        assert_eq!(f.gc_list_len(), 1);
+        f.faults.write_data_ptrs.lock().unwrap().clear();
+        f.faults.read_data_ptrs.lock().unwrap().clear();
+        assert!(do_gc(&mut f.pgftl).is_ok());
+        assert_eq!(f.pgftl.gc_scratch.lpns.as_ptr(), snapshot_ptr);
+        let written: Vec<usize> = f.faults.write_data_ptrs.lock().unwrap().clone();
+        assert_eq!(written.len(), 3);
+        assert!(written.iter().all(|&ptr| ptr == buffer_ptr));
+        let read: Vec<usize> = f.faults.read_data_ptrs.lock().unwrap().clone();
+        assert_eq!(read.len(), 3);
+        assert!(read.iter().all(|&ptr| ptr == buffer_ptr));
+    }
+
+    #[test]
     fn gc_refuses_to_copy_without_relocation_space() {
         let mut f = Fixture::new(2, PAGES_PER_SEGMENT);
-        f.pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
-        f.pgftl.segments[0]
-            .nr_valid_pages
-            .store(1, Ordering::SeqCst);
+        f.pgftl.segments[0].nr_free_pages = 0;
+        f.pgftl.segments[0].nr_valid_pages = 1;
         f.pgftl.segments[0].lpn_list.push(0);
-        f.pgftl.segments[1].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.segments[1].nr_free_pages = 0;
         queue_segment(&mut f, 0);
 
         let err = do_gc(&mut f.pgftl).unwrap_err();

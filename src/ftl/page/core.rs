@@ -58,10 +58,8 @@ pub fn segment_data_init(pgftl: &mut PageFtl, segnum: usize) {
     let pages_per_segment = pgftl.dev().pages_per_segment();
     let segment = &mut pgftl.segments[segnum];
 
-    segment
-        .nr_free_pages
-        .store(pages_per_segment as i32, Ordering::SeqCst);
-    segment.nr_valid_pages.store(0, Ordering::SeqCst);
+    segment.nr_free_pages = pages_per_segment as i32;
+    segment.nr_valid_pages = 0;
     segment.use_bits.fill(0);
     segment.lpn_list.clear();
 }
@@ -371,6 +369,7 @@ pub(crate) fn close_with_status(pgftl: &mut PageFtl, collector_panicked: bool) -
     pgftl.journal = None;
     pgftl.reserved_segments = 0;
     pgftl.cache.borrow_mut().clear();
+    pgftl.gc_scratch = Default::default();
 
     if pgftl.has_device() {
         return pgftl.dev_mut().close();
@@ -456,7 +455,7 @@ mod tests {
         let (mut handle, _faults) = opened_handle();
 
         {
-            let pgftl = crate::ftl::lock_recover(&handle.state);
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
             // The device is open: its backend filled the store, bad segment
             // bitmap and geometry the FTL then read.
             assert_eq!(pgftl.dev().board().badseg_bitmap_len(), 1);
@@ -484,6 +483,10 @@ mod tests {
             );
             assert!(pgftl.cache.borrow().is_empty());
             assert!(pgftl.gc_thread.is_some(), "the GC thread is running");
+            pgftl.gc_scratch.page = vec![0u8; DEVICE_PAGE_SIZE];
+            pgftl.gc_scratch.lpns = vec![0usize; PAGES_PER_SEGMENT];
+            assert!(!pgftl.gc_scratch.page.is_empty());
+            assert!(!pgftl.gc_scratch.lpns.is_empty());
         }
         assert!(!handle.stop.load(Ordering::SeqCst));
 
@@ -499,6 +502,8 @@ mod tests {
             assert!(pgftl.gc_list.is_empty());
             assert!(pgftl.cache.borrow().is_empty());
             assert_eq!(pgftl.cache.borrow().capacity(), 0);
+            assert_eq!(pgftl.gc_scratch.page.capacity(), 0);
+            assert_eq!(pgftl.gc_scratch.lpns.capacity(), 0);
             assert!(pgftl.gc_thread.is_none());
 
             // The device is closed too: the ramdisk released its bitmap.
@@ -555,7 +560,7 @@ mod tests {
         for segment in &pgftl.segments[..=NR_SEGMENTS] {
             assert!(!segment.use_bits.is_empty());
             assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32);
-            assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 0);
+            assert_eq!(segment.nr_valid_pages, 0);
             assert!(segment.lpn_list.is_empty());
             assert!(use_bits_clear(segment), "the bitmap starts zeroed");
             bitmaps.push(segment.use_bits.as_ptr() as usize);
@@ -566,10 +571,8 @@ mod tests {
 
         // The C ABI entry point resets a segment the way the erase path does.
         pgftl.segments[0].set_use_bit(3);
-        pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
-        pgftl.segments[0]
-            .nr_valid_pages
-            .store(PAGES_PER_SEGMENT as i32, Ordering::SeqCst);
+        pgftl.segments[0].nr_free_pages = 0;
+        pgftl.segments[0].nr_valid_pages = PAGES_PER_SEGMENT as i32;
         pgftl.segments[0].lpn_list.push(1);
 
         let segment = &pgftl.segments[0];
@@ -578,7 +581,7 @@ mod tests {
 
         let segment = &pgftl.segments[0];
         assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32);
-        assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 0);
+        assert_eq!(segment.nr_valid_pages, 0);
         assert!(use_bits_clear(segment));
         assert!(segment.lpn_list.is_empty());
     }
@@ -597,7 +600,7 @@ mod tests {
             device_address::from_segment_page(0, 0).lpn
         );
         assert_eq!(pgftl.segments[0].free_pages(), PAGES_PER_SEGMENT as i32 - 1);
-        assert_eq!(pgftl.segments[0].nr_valid_pages.load(Ordering::SeqCst), 1);
+        assert_eq!(pgftl.segments[0].nr_valid_pages, 1);
 
         // A read of the same logical page comes back through the read path.
         let mut buf = vec![0u8; LEN];
@@ -609,7 +612,7 @@ mod tests {
         let mut erase_rq = PageRequest::erase();
         assert_eq!(submit_request(pgftl, &mut erase_rq).unwrap(), 0);
         assert_eq!(pgftl.segments[0].free_pages(), PAGES_PER_SEGMENT as i32 - 1);
-        assert_eq!(pgftl.segments[0].nr_valid_pages.load(Ordering::SeqCst), 1);
+        assert_eq!(pgftl.segments[0].nr_valid_pages, 1);
 
         // An undefined flag is C's `-EINVAL` (`page-core.c:372-374`).
         let mut bad_rq = PageRequest::from_parts(None, 0, None, 0);
@@ -630,7 +633,7 @@ mod tests {
 
         // The write landed on a fresh page of the same segment.
         assert_eq!(pgftl.segments[0].free_pages(), PAGES_PER_SEGMENT as i32 - 2);
-        assert_eq!(pgftl.segments[0].nr_valid_pages.load(Ordering::SeqCst), 2);
+        assert_eq!(pgftl.segments[0].nr_valid_pages, 2);
     }
 
     #[test]
@@ -660,7 +663,7 @@ mod tests {
 
         let victim = &pgftl.segments[0];
         assert_eq!(victim.free_pages(), PAGES_PER_SEGMENT as i32);
-        assert_eq!(victim.nr_valid_pages.load(Ordering::SeqCst), 0);
+        assert_eq!(victim.nr_valid_pages, 0);
         assert!(use_bits_clear(victim));
         assert!(victim.lpn_list.is_empty());
         assert!(pgftl.gc_list.is_empty());
@@ -669,7 +672,7 @@ mod tests {
         // Every logical page still resolves to its payload.
         let other = &pgftl.segments[1];
         assert_eq!(other.free_pages(), 0);
-        assert_eq!(other.nr_valid_pages.load(Ordering::SeqCst), 4);
+        assert_eq!(other.nr_valid_pages, 4);
         for lpn in 0..PAGES_PER_SEGMENT {
             let mut buf = vec![0u8; LEN];
             let mut rq = request(DeviceDirection::Read, lpn * DEVICE_PAGE_SIZE, &mut buf);
@@ -723,7 +726,7 @@ mod tests {
         // The victim was drained, relocated into the free tail and reset.
         let victim = &pgftl.segments[0];
         assert_eq!(victim.free_pages(), PAGES_PER_SEGMENT as i32);
-        assert_eq!(victim.nr_valid_pages.load(Ordering::SeqCst), 0);
+        assert_eq!(victim.nr_valid_pages, 0);
         assert!(victim.lpn_list.is_empty());
         assert!(pgftl.gc_list.is_empty());
         assert_eq!(pgftl.gc_seg_bits[0], 0, "the gc bit is cleared");
@@ -736,15 +739,15 @@ mod tests {
         // the mapping still holds and pin the counters under the threshold so
         // the pass reaches the copy.
         pgftl.segments[0].lpn_list.push(1);
-        pgftl.segments[0].nr_valid_pages.store(1, Ordering::SeqCst);
+        pgftl.segments[0].nr_valid_pages = 1;
         pgftl.gc_list.insert(0, 0);
         bits::set_bit(&mut pgftl.gc_seg_bits, 0);
-        for segment in &pgftl.segments[..SEGMENTS] {
-            segment.nr_free_pages.store(0, Ordering::SeqCst);
+        for segment in &mut pgftl.segments[..SEGMENTS] {
+            segment.nr_free_pages = 0;
         }
         // One free page outside the victim satisfies the relocation reserve,
         // so the pass reaches the copy and fails on the injected read.
-        pgftl.segments[1].nr_free_pages.store(1, Ordering::SeqCst);
+        pgftl.segments[1].nr_free_pages = 1;
         assert!(!f.with_failing_read(|f| gc_thread_iteration(f.pgftl.as_mut())));
 
         // The pass stopped where it failed: the victim was unlinked, its gc
@@ -752,8 +755,7 @@ mod tests {
         assert!(f.pgftl.gc_list.is_empty());
         assert_eq!(f.pgftl.gc_seg_bits[0] & 1, 1, "the gc bit stays raised");
         assert_eq!(
-            f.pgftl.segments[0].nr_free_pages.load(Ordering::SeqCst),
-            0,
+            f.pgftl.segments[0].nr_free_pages, 0,
             "the victim's free pages stay pinned"
         );
     }
@@ -971,13 +973,13 @@ mod tests {
         );
 
         {
-            let pgftl = crate::ftl::lock_recover(&handle.state);
-            for (segnum, segment) in pgftl.segments.iter().enumerate() {
+            let mut pgftl = crate::ftl::lock_recover(&handle.state);
+            for (segnum, segment) in pgftl.segments.iter_mut().enumerate() {
                 let free = match segnum {
                     0 | 1 => PAGES as i32,
                     _ => 0,
                 };
-                segment.nr_free_pages.store(free, Ordering::SeqCst);
+                segment.nr_free_pages = free;
             }
             assert!(!page::gc::threshold_reached(&pgftl, pgftl.free_pages()));
         }
@@ -1122,7 +1124,7 @@ mod tests {
         // The device never saw a request: the segments are untouched.
         for segment in &pgftl.segments[..NR_SEGMENTS] {
             assert_eq!(segment.free_pages(), PAGES_PER_SEGMENT as i32);
-            assert_eq!(segment.nr_valid_pages.load(Ordering::SeqCst), 0);
+            assert_eq!(segment.nr_valid_pages, 0);
         }
     }
 }

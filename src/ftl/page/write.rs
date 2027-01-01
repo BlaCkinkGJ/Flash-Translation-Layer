@@ -10,7 +10,6 @@
 //! programs a whole physical page because NAND cannot rewrite part of a page.
 
 use core::cell::Cell;
-use core::sync::atomic::Ordering;
 use std::io;
 
 use crate::bits;
@@ -91,7 +90,7 @@ fn invalidate(pgftl: &mut PageFtl, lpn: usize) {
             .lpn_reverse_index
             .update_lpn_list_index(moved_lpn, lpn_list_index as u16);
     }
-    segment.nr_valid_pages.fetch_sub(1, Ordering::SeqCst);
+    segment.nr_valid_pages -= 1;
     let nr_free_pages = segment.free_pages();
     pgftl.trans_map[lpn] = PADDR_EMPTY;
 
@@ -120,10 +119,9 @@ fn update_metadata(pgftl: &mut PageFtl, paddr: device_address, sector: usize) {
         pr_debug!("invalidate address: {} => {}", lpn, pgftl.trans_map[lpn]);
     }
 
+    let pages_per_segment = pgftl.dev().pages_per_segment();
     let segment = &mut pgftl.segments[paddr.block() as usize];
-    debug_assert!(segment.lpn_list.len() < usize::from(u16::MAX));
-    let lpn_list_index = segment.lpn_list.len() as u16;
-    segment.lpn_list.push(lpn);
+    let lpn_list_index = segment.push_lpn(lpn, pages_per_segment);
     pgftl.lpn_reverse_index.insert(lpn, lpn_list_index);
     let _ = page::map::update_map(pgftl, sector, paddr.lpn);
     pr_debug!(
@@ -248,6 +246,7 @@ mod tests {
     use super::*;
     use crate::device::DEVICE_PAGE_SIZE;
     use crate::ftl::page::test_support::{self, Fixture};
+    use core::sync::atomic::Ordering;
 
     const NR_SEGMENTS: usize = 2;
     const PAGES_PER_SEGMENT: usize = 4;
@@ -440,6 +439,30 @@ mod tests {
     }
 
     #[test]
+    fn lpn_list_reserves_segment_capacity_on_first_push() {
+        let mut f = new_fixture();
+        let mut payload = [0u8; 8];
+        assert_eq!(test_support::write_at(&mut f, 0, &mut payload).unwrap(), 8);
+        let capacity = f.pgftl.segments[0].lpn_list.capacity();
+        let first_ptr = f.pgftl.segments[0].lpn_list.as_ptr();
+        assert!(
+            capacity >= PAGES_PER_SEGMENT,
+            "the first push reserves room for the whole segment"
+        );
+
+        for lpn in 1..PAGES_PER_SEGMENT {
+            let mut payload = [0u8; 8];
+            assert_eq!(
+                test_support::write_at(&mut f, lpn * DEVICE_PAGE_SIZE, &mut payload).unwrap(),
+                8
+            );
+        }
+        assert_eq!(f.lpn_list_len(0), PAGES_PER_SEGMENT);
+        assert_eq!(f.pgftl.segments[0].lpn_list.capacity(), capacity);
+        assert_eq!(f.pgftl.segments[0].lpn_list.as_ptr(), first_ptr);
+    }
+
+    #[test]
     fn out_of_range_and_overflowing_writes_are_rejected() {
         let mut f = new_fixture();
         let entries = f.pgftl.map_entries();
@@ -573,7 +596,7 @@ mod tests {
     #[test]
     fn write_collects_on_demand_at_the_relocation_reserve() {
         let mut f = new_fixture();
-        f.pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.segments[0].nr_free_pages = 0;
         f.pgftl.gc_list.insert(0, 0);
         bits::set_bit(&mut f.pgftl.gc_seg_bits, 0);
         assert_eq!(
@@ -594,12 +617,10 @@ mod tests {
     #[test]
     fn write_fails_at_the_relocation_reserve_without_touching_the_victim() {
         let mut f = new_fixture();
-        f.pgftl.segments[0].nr_free_pages.store(0, Ordering::SeqCst);
-        f.pgftl.segments[0]
-            .nr_valid_pages
-            .store(1, Ordering::SeqCst);
+        f.pgftl.segments[0].nr_free_pages = 0;
+        f.pgftl.segments[0].nr_valid_pages = 1;
         f.pgftl.segments[0].lpn_list.push(0);
-        f.pgftl.segments[1].nr_free_pages.store(0, Ordering::SeqCst);
+        f.pgftl.segments[1].nr_free_pages = 0;
         f.pgftl.gc_list.insert(0, 0);
         bits::set_bit(&mut f.pgftl.gc_seg_bits, 0);
 
@@ -698,10 +719,7 @@ mod tests {
                 })
                 .count();
             assert_eq!(segment.lpn_list.len(), mapped);
-            assert_eq!(
-                segment.nr_valid_pages.load(Ordering::SeqCst) as usize,
-                mapped
-            );
+            assert_eq!(segment.nr_valid_pages as usize, mapped);
         }
     }
 }
