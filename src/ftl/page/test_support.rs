@@ -18,7 +18,7 @@ use crate::device::{
     PADDR_EMPTY,
 };
 use crate::ftl::page;
-use crate::ftl::page::{PageFtl, PageFtlSegment, PageRequest};
+use crate::ftl::page::{segment_of_lpn, LpnReverseIndex, PageFtl, PageFtlSegment, PageRequest};
 
 /// `u64` words reserved for one segment's `use_bits` bitmap. Large enough for
 /// any geometry a test uses.
@@ -134,6 +134,93 @@ fn narrow_geometry(nr_segments: usize, pages_per_segment: usize) -> Geometry {
     }
 }
 
+/// Fill `lpn_reverse_index` for a hand-built FTL whose `trans_map` is already
+/// set.
+pub fn init_lpn_reverse_index(pgftl: &mut PageFtl) {
+    pgftl.lpn_reverse_index =
+        LpnReverseIndex::try_new(pgftl.trans_map.len()).expect("allocate the reverse index");
+}
+
+/// Assert `lpn_list`, `nr_valid_pages`, `trans_map` and `lpn_reverse_index`
+/// agree.
+///
+/// # Panics
+/// When a mapped LPN has no matching reverse index entry, an unmapped LPN
+/// keeps a stale entry, or the valid counts disagree with the lists.
+pub fn assert_lpn_reverse_index_consistent(pgftl: &PageFtl) {
+    assert_eq!(
+        pgftl.lpn_reverse_index.len(),
+        pgftl.trans_map.len(),
+        "reverse index size"
+    );
+    let mapped = pgftl
+        .trans_map
+        .iter()
+        .filter(|&&paddr| paddr != PADDR_EMPTY)
+        .count();
+    pgftl
+        .trans_map
+        .iter()
+        .enumerate()
+        .for_each(|(lpn, &paddr)| {
+            if paddr == PADDR_EMPTY {
+                assert!(
+                    pgftl.lpn_reverse_index.locate(lpn).is_none(),
+                    "unmapped lpn {lpn} has a reverse index entry"
+                );
+                return;
+            }
+            let segnum = segment_of_lpn(&pgftl.trans_map, lpn)
+                .unwrap_or_else(|| panic!("mapped lpn {lpn} has no segment"));
+            let entry = pgftl
+                .lpn_reverse_index
+                .locate(lpn)
+                .unwrap_or_else(|| panic!("mapped lpn {lpn} has no reverse index entry"));
+            let lpn_list_index = usize::from(entry.lpn_list_index);
+            assert_eq!(
+                pgftl.segments[segnum].lpn_list.get(lpn_list_index),
+                Some(&lpn),
+                "lpn {lpn} index {lpn_list_index} in segment {segnum}"
+            );
+        });
+    let listed: usize = pgftl
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(segnum, segment)| {
+            let valid = segment.nr_valid_pages as usize;
+            assert_eq!(
+                segment.lpn_list.len(),
+                valid,
+                "segment {segnum} valid count"
+            );
+            segment
+                .lpn_list
+                .iter()
+                .enumerate()
+                .for_each(|(lpn_list_index, &lpn)| {
+                    assert_ne!(pgftl.trans_map[lpn], PADDR_EMPTY, "listed lpn {lpn}");
+                    let entry = pgftl
+                        .lpn_reverse_index
+                        .locate(lpn)
+                        .unwrap_or_else(|| panic!("listed lpn {lpn} has no reverse index entry"));
+                    assert_eq!(
+                        usize::from(entry.lpn_list_index),
+                        lpn_list_index,
+                        "listed lpn {lpn} index"
+                    );
+                    assert_eq!(
+                        segment_of_lpn(&pgftl.trans_map, lpn),
+                        Some(segnum),
+                        "listed lpn {lpn} segment"
+                    );
+                });
+            segment.lpn_list.len()
+        })
+        .sum();
+    assert_eq!(listed, mapped, "mapped entries and listed lpn count");
+}
+
 /// A ramdisk device plus the page FTL state the page paths need.
 pub struct Fixture {
     /// The FTL's L2P table, segment array, bitmaps and GC bookkeeping.
@@ -161,6 +248,7 @@ impl Fixture {
         let mut pgftl = Box::new(PageFtl::new());
         pgftl.install_device(dev);
         pgftl.trans_map = vec![PADDR_EMPTY; nr_segments * pages_per_segment + 1];
+        init_lpn_reverse_index(&mut pgftl);
         pgftl.segments = (0..nr_segments)
             .map(|_| PageFtlSegment::new(vec![0u64; WORDS_PER_SEGMENT], pages_per_segment as i32))
             .collect();

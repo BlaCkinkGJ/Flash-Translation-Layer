@@ -171,9 +171,17 @@
 //!   The port splits it into `gc_thread_iteration` and `gc_pass` so a test can
 //!   drive one turn, and builds the erase request per pass where C reuses one
 //!   (`:38-42`). `page_ftl_do_gc` never reads the request.
-//! - The thread's pause is `std::thread::sleep`. C asserts `nanosleep` returns 0
-//!   (`page-core.c:55`), so an interrupting signal aborts the process there,
-//!   while the port resumes the pause.
+//! - C's fixed one-second sleep (`page-core.c:35`, `:55`) is gone. The collector
+//!   parks until a wakeup signal from a threshold crossing, a newly queued
+//!   segment, a synchronous collection, or close. One wakeup loops bounded
+//!   passes until free pages recover above the watermark or the GC list empties.
+//! - User allocation stops at the `PAGE_FTL_GC_RESERVE_SEGMENTS` relocation
+//!   reserve. A write that reaches it runs one bounded collection pass and
+//!   fails with `EFAULT` when free pages remain at or below the reserve. GC
+//!   refuses to copy a victim whose live pages do not fit in the free pages
+//!   outside the victim, so exhaustion fails at the reserve instead of leaving
+//!   a half-copied victim. A small geometry still collects at least one
+//!   segment per pass.
 //! - The page FTL keeps an on-device journal and two alternating checkpoint
 //!   slots in the last reserved segments. Data allocation, GC and the mapping
 //!   table stop at `user_segments`. A slot takes one segment for ramdisk and
@@ -241,7 +249,7 @@ use ::core::ffi::c_int;
 use std::cell::{OnceCell, RefCell};
 use std::thread::JoinHandle;
 
-use crate::device::Device;
+use crate::device::{device_address, Device, PADDR_EMPTY};
 use crate::ftl::page::cache::PageCache;
 
 pub mod cache;
@@ -267,21 +275,123 @@ pub(crate) mod test_support;
 /// GC tuning values generated from `ftl.yaml` by `tools/gen_config.py`
 /// (`make config` regenerates, `make check-config` verifies them).
 pub use crate::ftl_config::{
-    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_THRESHOLD,
+    PAGE_FTL_CACHE_PAGES, PAGE_FTL_GC_ALL, PAGE_FTL_GC_RATIO, PAGE_FTL_GC_RESERVE_SEGMENTS,
+    PAGE_FTL_GC_THRESHOLD,
 };
 
 /// C's `enum { PAGE_FTL_IOCTL_TRIM = 0 }`.
 pub const PAGE_FTL_IOCTL_TRIM: c_int = 0;
 
+const _: () = assert!(
+    (1usize
+        << (crate::device::DEVICE_NR_BUS_BITS
+            + crate::device::DEVICE_NR_CHIPS_BITS
+            + crate::device::DEVICE_NR_PAGES_BITS))
+        <= u16::MAX as usize,
+    "pages_per_segment must fit in u16"
+);
+
+/// Index of a mapped LPN inside its segment's `lpn_list`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LpnReverseIndexEntry {
+    /// Index of the LPN inside that segment's `lpn_list`.
+    pub(crate) lpn_list_index: u16,
+}
+
+/// State of one LPN in the reverse index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LpnLocation {
+    /// The LPN is not mapped to any segment.
+    Unmapped,
+    /// The LPN is mapped at this `lpn_list` index.
+    Mapped(LpnReverseIndexEntry),
+}
+
+/// Segment index holding `lpn`, or `None` when `trans_map[lpn]` is empty.
+#[must_use]
+pub(crate) fn segment_of_lpn(trans_map: &[u32], lpn: usize) -> Option<usize> {
+    let paddr = *trans_map.get(lpn)?;
+    (paddr != PADDR_EMPTY).then(|| device_address::from(paddr).block() as usize)
+}
+
+/// Per-LPN reverse index into segment `lpn_list`s.
+#[derive(Debug, Default)]
+pub(crate) struct LpnReverseIndex {
+    entries: Vec<LpnLocation>,
+}
+
+impl LpnReverseIndex {
+    /// Allocate a table with `entries` unmapped LPN slots.
+    #[must_use]
+    pub(crate) fn try_new(entries: usize) -> Option<Self> {
+        let mut locations: Vec<LpnLocation> = Vec::new();
+        locations.try_reserve_exact(entries).ok()?;
+        locations.resize(entries, LpnLocation::Unmapped);
+        Some(Self { entries: locations })
+    }
+
+    /// Number of LPN slots in the table.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the table has no slots.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Return the mapped location of `lpn`, or `None` when unmapped.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn locate(&self, lpn: usize) -> Option<LpnReverseIndexEntry> {
+        match self.entries.get(lpn) {
+            Some(LpnLocation::Mapped(entry)) => Some(*entry),
+            _ => None,
+        }
+    }
+
+    /// Record `lpn` as mapped at `lpn_list_index`.
+    pub(crate) fn insert(&mut self, lpn: usize, lpn_list_index: u16) {
+        debug_assert!(matches!(self.entries[lpn], LpnLocation::Unmapped));
+        self.entries[lpn] = LpnLocation::Mapped(LpnReverseIndexEntry { lpn_list_index });
+    }
+
+    /// Clear `lpn` and return the entry it held.
+    ///
+    /// # Panics
+    /// When `lpn` is not mapped.
+    pub(crate) fn remove(&mut self, lpn: usize) -> LpnReverseIndexEntry {
+        match ::core::mem::replace(&mut self.entries[lpn], LpnLocation::Unmapped) {
+            LpnLocation::Mapped(entry) => entry,
+            LpnLocation::Unmapped => panic!("unmapped LPN {lpn} has no reverse index entry"),
+        }
+    }
+
+    /// Update the `lpn_list` index of an already mapped `lpn`.
+    ///
+    /// # Panics
+    /// When `lpn` is not mapped.
+    pub(crate) fn update_lpn_list_index(&mut self, lpn: usize, lpn_list_index: u16) {
+        match &mut self.entries[lpn] {
+            LpnLocation::Mapped(entry) => entry.lpn_list_index = lpn_list_index,
+            LpnLocation::Unmapped => panic!("unmapped LPN {lpn} has no reverse index entry"),
+        }
+    }
+}
+
 /// One segment (block) of the FTL, one per segment.
 ///
 /// `use_bits` is a bitmap of `pages_per_segment` bits. `lpn_list` holds the
-/// logical pages mapped into the segment, oldest first. Both are owned `Vec`s
-/// where C used `malloc` (see `page_ftl_segment_data_init`, now
-/// [`core::segment_data_init`]). The last element of `lpn_list` is C's
-/// list head, the most recent page, which the GC walk reads first. The list
-/// reserves room for a whole segment on its first push, and clearing it on
-/// erase keeps that capacity.
+/// logical pages mapped into the segment in no particular order. Both are
+/// owned `Vec`s where C used `malloc` (see `page_ftl_segment_data_init`, now
+/// [`core::segment_data_init`]). The list reserves room for a whole segment
+/// on its first push, and clearing it on erase keeps that capacity.
+/// `PageFtl::lpn_reverse_index` maps each mapped LPN to its current index in
+/// this list, while `segment_of_lpn` resolves the segment from `trans_map`.
 ///
 /// `nr_free_pages` and `nr_valid_pages` are plain counts protected by the
 /// `PageFtlHandle` state mutex, or by the exclusive `&mut PageFtl` borrow in
@@ -297,7 +407,7 @@ pub struct PageFtlSegment {
     pub nr_valid_pages: i32,
     /// Bitmap of programmed pages.
     pub use_bits: Vec<u64>,
-    /// LPNs currently mapped into this segment, oldest first.
+    /// LPNs currently mapped into this segment, in no particular order.
     pub lpn_list: Vec<usize>,
 }
 
@@ -326,13 +436,16 @@ impl PageFtlSegment {
         crate::bits::get_bit(&self.use_bits, page)
     }
 
-    /// Push `lpn` onto this segment's list, reserving room for one whole
-    /// segment on the first push.
-    pub fn push_lpn(&mut self, lpn: usize, pages_per_segment: usize) {
+    /// Push `lpn` onto this segment's list and return its index, reserving room
+    /// for one whole segment on the first push.
+    pub fn push_lpn(&mut self, lpn: usize, pages_per_segment: usize) -> u16 {
         if self.lpn_list.capacity() == 0 {
             self.lpn_list.reserve_exact(pages_per_segment);
         }
+        debug_assert!(self.lpn_list.len() < usize::from(u16::MAX));
+        let lpn_list_index = self.lpn_list.len() as u16;
         self.lpn_list.push(lpn);
+        lpn_list_index
     }
 
     /// Read `nr_free_pages`.
@@ -344,12 +457,13 @@ impl PageFtlSegment {
 
 /// The page FTL: the mapping table, the segment array and the lifecycle state.
 ///
-/// `trans_map` is the page-level L2P table, `segments` the segment array and
-/// `alloc_segnum` the round-robin cursor. `gc_list` names the segments queued
+/// `trans_map` is the page-level L2P table, `lpn_reverse_index` maps each
+/// mapped LPN to its index inside that segment's `lpn_list`, `segments` is
+/// the segment array and `alloc_segnum` the round-robin cursor. `gc_list`
+/// names the segments queued
 /// for collection, most recently queued first, its first element being C's
-/// list head, and `gc_seg_bits` marks which are already queued. All four are
-/// owned where C used `malloc` and freed them in `page_ftl_close`
-/// (`core::close`).
+/// list head, and `gc_seg_bits` marks which are already queued. All are owned
+/// where C used `malloc` and freed them in `page_ftl_close` (`core::close`).
 ///
 /// `gc_thread` is the collector's [`JoinHandle`]. See the module
 /// documentation for C's `gc_mutex` and rwlocks. The journal and checkpoint
@@ -357,6 +471,8 @@ impl PageFtlSegment {
 pub struct PageFtl {
     /// One `u32` physical address per logical page, [`crate::device::PADDR_EMPTY`] when free.
     pub trans_map: Vec<u32>,
+    /// Reverse index from each LPN to its `lpn_list` index.
+    pub(crate) lpn_reverse_index: LpnReverseIndex,
     /// Round-robin cursor for the next segment allocation.
     pub alloc_segnum: u64,
     /// One segment (block) per entry.
@@ -385,6 +501,9 @@ pub struct PageFtl {
     /// Reusable GC copy page buffer and victim LPN snapshot, held for the
     /// FTL's lifetime and cleared on close.
     pub(crate) gc_scratch: gc::GcScratch,
+    /// Test-only count of collector turns that ended parked.
+    #[cfg(test)]
+    pub(crate) collector_parks: ::core::sync::atomic::AtomicUsize,
 }
 
 impl PageFtl {
@@ -394,6 +513,7 @@ impl PageFtl {
     pub fn new() -> PageFtl {
         PageFtl {
             trans_map: Vec::new(),
+            lpn_reverse_index: LpnReverseIndex::default(),
             alloc_segnum: 0,
             segments: Vec::new(),
             dev: OnceCell::new(),
@@ -405,6 +525,8 @@ impl PageFtl {
             journal: None,
             cache: RefCell::new(PageCache::default()),
             gc_scratch: gc::GcScratch::default(),
+            #[cfg(test)]
+            collector_parks: ::core::sync::atomic::AtomicUsize::new(0),
         }
     }
 

@@ -387,7 +387,8 @@ impl RecoveryState {
             let (segnum, _) = codec::paddr_parts(paddr);
             let segment = &mut pgftl.segments[segnum];
             segment.nr_valid_pages += 1;
-            segment.push_lpn(lpn, pages);
+            let lpn_list_index = segment.push_lpn(lpn, pages);
+            pgftl.lpn_reverse_index.insert(lpn, lpn_list_index);
         });
         pgftl.alloc_segnum = self.alloc;
         pgftl.gc_list.clear();

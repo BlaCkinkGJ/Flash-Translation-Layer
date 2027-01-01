@@ -115,6 +115,7 @@ mod tests {
         ramdisk::Ramdisk, Device, Geometry, DEVICE_NR_BUS_BITS, DEVICE_NR_CHIPS_BITS,
         DEVICE_NR_PAGES_BITS, DEVICE_PAGE_SIZE, PADDR_EMPTY,
     };
+    use crate::ftl::page::test_support;
     use crate::ftl::page::PageFtlSegment;
 
     const NR_SEGMENTS: usize = 3;
@@ -139,6 +140,7 @@ mod tests {
             assert!(pgftl.dev_mut().board_mut().allocate_badseg_bitmap());
             let entries = pgftl.dev().total_size() / DEVICE_PAGE_SIZE + 1;
             pgftl.trans_map = vec![PADDR_EMPTY; entries];
+            test_support::init_lpn_reverse_index(&mut pgftl);
             pgftl.segments = (0..NR_SEGMENTS)
                 .map(|_| PageFtlSegment::new(vec![0u64; 1], PAGES_PER_SEGMENT as i32))
                 .collect();

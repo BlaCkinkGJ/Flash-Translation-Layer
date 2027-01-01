@@ -19,6 +19,8 @@ tuning:
     gc_all: 1.0
     # GC triggers once the free-page fraction drops below this.
     gc_threshold: 0.2
+    # Free segments kept for GC live-page relocation.
+    gc_reserve_segments: 1
 
 backend:
   # The file-backed persistent device: 64 blocks of 2048 pages (16MiB each)

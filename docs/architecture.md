@@ -87,13 +87,14 @@ lock.
 ### 2.2 FTL layer
 
 `src/ftl/page/mod.rs` defines the `PageFtl` structure, constants and
-`PageRequest`. Its fields are the L2P table, segments, allocation cursor,
-collector queue, reusable GC scratch storage, reserved segment count, journal
-state and the `OnceCell<Device>` installed once during construction. Segment
-counters are plain fields because every access holds the `PageFtlHandle` state
-mutex or an exclusive `&mut PageFtl` borrow. `src/ftl/block/mod.rs` defines
-`BlockFtl`, its block map, log blocks, segment roles, reserved segment count
-and journal state.
+`PageRequest`. Its fields are the L2P table, the per-LPN reverse index into
+each segment's `lpn_list`, segments, allocation cursor, collector queue,
+reusable GC scratch storage, reserved segment count, journal state and the
+`OnceCell<Device>` installed once during construction. Segment counters are
+plain fields because every access holds the `PageFtlHandle` state mutex or an
+exclusive `&mut PageFtl` borrow. `src/ftl/block/mod.rs` defines `BlockFtl`,
+its block map, log blocks, segment roles, reserved segment count and journal
+state.
 
 `src/ftl/page/interface.rs` provides `PageFtlHandle` for production use. It
 owns `Arc<Mutex<PageFtl>>` and an `AtomicBool` stop flag, and implements `Ftl`
@@ -107,10 +108,10 @@ device flush operation. `page::read`, `page::write`, `page::gc` and `page::map`
 implement the data paths and segment collection. `page::journal` owns the page
 on-device record framing, checkpoint slots, replay and compaction. The
 collector thread holds a clone of the shared `Arc<Mutex<PageFtl>>` state and
-the stop flag, sleeps between passes and locks the state mutex for each pass.
-`ftl::block` owns lifecycle, mapping, log blocks, synchronous merge, trim and
-its own on-device journal. The block module has no background thread and
-implements `Ftl` directly.
+the stop flag, parks between passes, wakes when signalled, and locks the state
+mutex for each pass. `ftl::block` owns lifecycle, mapping, log blocks,
+synchronous merge, trim and its own on-device journal. The block module has no
+background thread and implements `Ftl` directly.
 
 ### 2.3 Device layer
 
@@ -266,10 +267,18 @@ one victim LPN snapshot held on `PageFtl` for the FTL's lifetime instead of
 allocating per live page. Recovery repeats an interrupted erase before
 installing the mapping.
 
-The collector thread sleeps for one-second intervals, checks the per-handle
-stop flag, locks the shared `PageFtl` state mutex, and calls `gc_pass` while
-free pages are under `PAGE_FTL_GC_THRESHOLD`. `PAGE_FTL_IOCTL_TRIM` drives
-`page::gc::gc_from_list` directly under the same state mutex.
+The collector thread parks until a signal, checks the per-handle stop flag, and
+locks the shared `PageFtl` state mutex. It wakes when a write crosses
+`PAGE_FTL_GC_THRESHOLD`, an invalidate queues a segment, or a synchronous
+collection leaves more work. Each turn runs bounded passes, capped by
+`PAGE_FTL_GC_RATIO` with a one-segment floor, until free pages recover above
+the threshold or the GC list empties. User allocation stops at the relocation
+reserve of `PAGE_FTL_GC_RESERVE_SEGMENTS` free segments. A write that reaches
+the reserve runs one bounded collection pass, wakes the collector if work
+remains, and fails with `EFAULT` when free pages are still at or below the
+reserve or the queued victim's live pages do not fit in the remaining free
+pages. `PAGE_FTL_IOCTL_TRIM` drives `page::gc::gc_from_list` directly under the
+same state mutex.
 
 ## 8. Geometry and configuration
 

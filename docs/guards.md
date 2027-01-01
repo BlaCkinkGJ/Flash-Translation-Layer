@@ -53,9 +53,13 @@ corrupting memory.
 | --- | --- | --- |
 | `FLASH_STATIC_ASSERT` | `include/flash.h` | `src/ffi_flash.rs` |
 | zbd sizes | `src/device/zone.rs` | `cargo build --features zone` |
+| `lpn_list_index` `u16` bound | `src/ftl/page/mod.rs` | `cargo build` |
 
-The zbd sizes are pinned by `const _: () = assert!(...)` rather than by a
-named test, which is why that row names the build instead.
+The zbd sizes and the `lpn_list_index` bound are pinned by
+`const _: () = assert!(...)` rather than by a named test, which is why those
+rows name the build instead. The `lpn_list_index` assertion requires
+`pages_per_segment` to fit in `u16`, so a geometry with more than 65535 pages
+per segment fails to compile instead of truncating an index.
 
 Verified by `make test` for the Rust half and `make consumer-check` for the C
 half, which compiles the assertions against the consumer compiler's own
@@ -231,9 +235,10 @@ observed without a kernel device.
 
 Test-only accessors beside those seams are `Device::board_mut` and
 `Board::badseg_bitmap_len` in `src/device/mod.rs`, the `RESERVED_SEGMENTS`
-constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`, and
+constants in `src/ftl/page/journal.rs` and `src/ftl/page/journal/noop.rs`,
 `total_segments_for_user` in `src/ftl/block/journal/engine.rs` and
-`src/ftl/block/journal/noop.rs` for the block fixture.
+`src/ftl/block/journal/noop.rs` for the block fixture, and
+`PageFtl::collector_parks` in `src/ftl/page/mod.rs`.
 
 `page::core::open_without_collector` is the safe setup entry point. The
 production `PageFtlHandle::open` calls it under the state mutex and then
