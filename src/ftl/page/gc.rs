@@ -165,12 +165,7 @@ fn write_valid_page(pgftl: &mut PageFtl, lpn: usize, buffer: &mut [u8]) -> io::R
 
 /// Move every valid page of `segnum` to a free page elsewhere.
 fn valid_page_copy(pgftl: &mut PageFtl, segnum: usize) -> io::Result<()> {
-    let lpns: Vec<usize> = pgftl.segments[segnum]
-        .lpn_list
-        .iter()
-        .rev()
-        .copied()
-        .collect();
+    let lpns: Vec<usize> = pgftl.segments[segnum].lpn_list.clone();
     lpns.into_iter().try_for_each(|lpn| {
         let mut buffer = read_valid_page(pgftl, lpn).inspect_err(|_| {
             pr_err!("read valid page failed");
@@ -373,6 +368,7 @@ mod tests {
             assert_eq!(device_address::from(f.pgftl.trans_map[lpn]).block(), 1);
             assert_page_payload(&mut f, lpn);
         }
+        test_support::assert_lpn_reverse_index_consistent(&f.pgftl);
 
         let mut erased = vec![0xffu8; DEVICE_PAGE_SIZE];
         test_support::read_physical_page(
@@ -421,6 +417,7 @@ mod tests {
         for lpn in 1..PAGES_PER_SEGMENT {
             assert_page_payload(&mut f, lpn);
         }
+        test_support::assert_lpn_reverse_index_consistent(&f.pgftl);
     }
 
     #[test]
@@ -446,6 +443,7 @@ mod tests {
         assert!(!f.gc_bit(0));
         assert_eq!(f.gc_list_len(), 0);
         assert_eq!(gc_from_list(&mut f.pgftl, &mut request, 1.0).unwrap(), 0);
+        test_support::assert_lpn_reverse_index_consistent(&f.pgftl);
     }
 
     #[test]

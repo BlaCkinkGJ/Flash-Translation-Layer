@@ -133,6 +133,7 @@ mod tests {
             let mut pgftl = PageFtl::new();
             pgftl.install_device(dev);
             pgftl.trans_map = vec![PADDR_EMPTY; entries];
+            test_support::init_lpn_reverse_index(&mut pgftl);
             Fixture { pgftl }
         }
     }
@@ -278,6 +279,7 @@ mod tests {
         let mut pgftl = PageFtl::new();
         pgftl.install_device(dev);
         pgftl.trans_map = vec![7u32];
+        test_support::init_lpn_reverse_index(&mut pgftl);
 
         let mut buf = vec![0u8; 16];
         let mut request = PageRequest::new(DeviceDirection::Read, 0, &mut buf);
